@@ -7,6 +7,7 @@ Licensed under the MIT License.
 from __future__ import annotations as _annotations
 
 import hashlib
+import json
 import shutil
 import time
 from enum import StrEnum
@@ -44,6 +45,7 @@ __all__ = (
     "build_candidate_spec",
     "build_submission_spec",
     "evaluate_candidate",
+    "hyperparameter_schema",
     "load_candidate_dataset",
     "materialize_trusted_splits",
     "write_submission",
@@ -298,6 +300,28 @@ def build_submission_spec(
         hyperparameters=hyperparameters or {},
         offline_assets=offline_assets or {},
     )
+
+
+def hyperparameter_schema(model: type[BaseModel]) -> str:
+    """Render a validated configuration model as a compact prompt-ready JSON schema.
+
+    Args:
+        model: Pydantic model that validates one engine's hyperparameters.
+
+    Returns:
+        Sorted JSON of each field's type, default, and bounds, with enum members
+        listed under ``$defs``.
+    """
+    schema = model.model_json_schema()
+    properties: dict[str, Any] = {
+        name: {key: value for key, value in field.items() if key != "title"}
+        for name, field in schema["properties"].items()
+    }
+    if "$defs" in schema:
+        properties["$defs"] = {
+            name: definition.get("enum", definition) for name, definition in schema["$defs"].items()
+        }
+    return json.dumps(properties, separators=(",", ":"), sort_keys=True)
 
 
 def load_candidate_dataset(spec: CandidateSpec, input_root: Path) -> DatasetBundle:

@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pandas as pd
 import pytest
-from sklearn.datasets import load_breast_cancer, load_diabetes
+from sklearn.datasets import load_breast_cancer, load_diabetes, load_wine
 
 from agent_k.datasets import DatasetManifest, discover_dataset
 from agent_k.evaluator import (
@@ -22,12 +22,14 @@ from agent_k.evaluator import (
     evaluate_candidate,
 )
 from agent_k.metrics import MetricId
-from agent_k.tabular import run_candidate
+from agent_k.tabular import describe_hyperparameters, run_candidate
 
 __all__ = ()
 
 
-def _write_data(root: Path, frame: pd.DataFrame) -> tuple[DatasetManifest, Path]:
+def _write_data(
+    root: Path, frame: pd.DataFrame, metric: str | None = None
+) -> tuple[DatasetManifest, Path]:
     root.mkdir()
     data = frame.copy()
     data.insert(0, "row_id", [f"row-{index}" for index in range(len(data))])
@@ -40,7 +42,7 @@ def _write_data(root: Path, frame: pd.DataFrame) -> tuple[DatasetManifest, Path]
     labels.to_csv(root / "sample_submission.csv", index=False)
     labels_path = root.parent / f"{root.name}-hidden.csv"
     labels.to_csv(labels_path, index=False)
-    metric = "auc" if frame["target"].nunique() == 2 else "rmse"
+    metric = metric or ("auc" if frame["target"].nunique() == 2 else "rmse")
     return discover_dataset(root, metric_id=metric), labels_path
 
 
@@ -144,3 +146,131 @@ def test_kumo_small_runs_on_cpu_with_real_breast_cancer_when_assets_available(
     result = run_candidate(spec, input_root, tmp_path / "kumo-output")
 
     assert result.row_count == manifest.predict.row_count
+
+
+def _score(
+    tmp_path: Path,
+    name: str,
+    frame: pd.DataFrame,
+    metric_id: MetricId,
+    hyperparameters: dict[str, object],
+) -> tuple[float, dict[str, object], pd.DataFrame]:
+    input_root = tmp_path / name
+    manifest, labels_path = _write_data(input_root, frame, metric_id.value)
+    spec = build_submission_spec(
+        manifest,
+        candidate_id=name,
+        engine=CandidateEngine.LIGHTGBM,
+        metric_id=metric_id,
+        hyperparameters=hyperparameters,  # type: ignore[arg-type]
+    )
+    output_root = tmp_path / f"{name}-output"
+    result = run_candidate(spec, input_root, output_root)
+    evaluation = evaluate_candidate(
+        EvaluationRequest(
+            candidate_result=result,
+            metric_id=metric_id,
+            prediction_root=str(output_root),
+            trusted_labels_path=str(labels_path),
+            id_columns=manifest.id_columns,
+            target_columns=manifest.target_columns,
+            class_labels=manifest.class_labels,
+        )
+    )
+    assert result.predictions_path is not None
+    predictions = pd.read_csv(output_root / result.predictions_path)
+    return evaluation.score, dict(result.diagnostics), predictions
+
+
+def test_custom_squared_error_matches_builtin_objective_on_real_diabetes(tmp_path: Path) -> None:
+    frame = load_diabetes(as_frame=True).frame
+    _, _, builtin = _score(tmp_path, "builtin", frame, MetricId.RMSE, {"n_estimators": 30})
+    _, _, custom = _score(
+        tmp_path,
+        "custom",
+        frame,
+        MetricId.RMSE,
+        {"n_estimators": 30, "loss": {"loss_id": "squared_error"}},
+    )
+
+    pd.testing.assert_frame_equal(builtin, custom, rtol=1e-6)
+
+
+def test_bounded_gradient_objective_starts_from_training_quantile(tmp_path: Path) -> None:
+    frame = load_diabetes(as_frame=True).frame
+    score, _, _ = _score(
+        tmp_path,
+        "quantile",
+        frame,
+        MetricId.RMSE,
+        {"n_estimators": 60, "loss": {"loss_id": "smooth_quantile", "smoothing": 20.0}},
+    )
+
+    # Predicting the training mean scores about 75; starting from zero scored above 150.
+    assert score < 75.0
+
+
+@pytest.mark.parametrize("loss", [None, {"loss_id": "multiclass_log_loss"}])
+def test_fold_bagging_with_early_stopping_scores_real_wine(
+    tmp_path: Path, loss: dict[str, str] | None
+) -> None:
+    frame = load_wine(as_frame=True).frame.sample(frac=1.0, random_state=3)
+    hyperparameters: dict[str, object] = {
+        "n_estimators": 200,
+        "folds": 3,
+        "early_stopping_rounds": 10,
+        "min_child_samples": 5,
+    }
+    if loss is not None:
+        hyperparameters["loss"] = loss
+    frame["target"] = frame["target"].map({0: "a", 1: "b", 2: "c"})
+
+    score, diagnostics, predictions = _score(
+        tmp_path, "wine", frame, MetricId.LOG_LOSS, hyperparameters
+    )
+
+    best_iterations = diagnostics["best_iterations"]
+    assert isinstance(best_iterations, list) and len(best_iterations) == 3
+    assert all(1 <= int(iteration) <= 200 for iteration in best_iterations)
+    assert score < 0.5
+    probabilities = predictions.drop(columns="row_id").sum(axis=1)
+    assert ((probabilities - 1.0).abs() < 1e-6).all()
+
+
+def test_early_stopping_refits_on_all_training_rows(tmp_path: Path) -> None:
+    frame = load_breast_cancer(as_frame=True).frame.sample(frac=1.0, random_state=3)
+    score, diagnostics, _ = _score(
+        tmp_path,
+        "stopped",
+        frame,
+        MetricId.AUC,
+        {
+            "n_estimators": 300,
+            "early_stopping_rounds": 15,
+            "loss": {"loss_id": "binary_log_loss"},
+        },
+    )
+
+    assert diagnostics["folds"] == 1
+    assert len(diagnostics["best_iterations"]) == 1  # type: ignore[arg-type]
+    assert score > 0.95
+
+
+def test_fold_count_cannot_exceed_smallest_class(tmp_path: Path) -> None:
+    frame = load_breast_cancer(as_frame=True).frame
+    rare = pd.concat((frame[frame["target"] == 0].head(3), frame[frame["target"] == 1].head(60)))
+    with pytest.raises(ValueError, match="smallest class"):
+        _score(
+            tmp_path,
+            "rare",
+            rare.sample(frac=1.0, random_state=1),
+            MetricId.AUC,
+            {"folds": 5},
+        )
+
+
+def test_lightgbm_contract_names_every_accepted_hyperparameter() -> None:
+    contract = describe_hyperparameters(CandidateEngine.LIGHTGBM)
+
+    for name in ("num_leaves", "folds", "early_stopping_rounds", "smooth_quantile", "min_hessian"):
+        assert name in contract

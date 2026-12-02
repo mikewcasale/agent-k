@@ -57,6 +57,14 @@ export type AgentKEvent<T extends AgentKEventType = AgentKEventType> = {
   data: AgentKEventPayload[T];
 };
 
+/**
+ * Every mission event as a union discriminated by `type`, so a `switch` on the
+ * type narrows `data` to that event's payload.
+ */
+export type AgentKStreamEvent = {
+  [T in AgentKEventType]: AgentKEvent<T>;
+}[AgentKEventType];
+
 export type AgentKEventPayload = {
   "state-snapshot": MissionState;
   "state-delta": AgentKPatchOp[];
@@ -72,7 +80,7 @@ export type AgentKEventPayload = {
   "task-start": { taskId: string; phase: MissionPhase; name: string };
   "task-progress": { taskId: string; progress: number; message?: string };
   "task-complete": { taskId: string; success: boolean; result?: unknown };
-  "task-error": { taskId: string; error: string };
+  "task-error": { taskId: string; error: string; message?: string };
 
   "tool-start": {
     taskId: string;

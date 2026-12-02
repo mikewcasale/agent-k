@@ -37,6 +37,19 @@ def test_metric_accepts_kaggle_categorization_accuracy_name() -> None:
     assert parse_metric("Categorization Accuracy") is EvaluationMetric.ACCURACY
 
 
+@pytest.mark.parametrize(
+    ("name", "metric"),
+    [
+        ("Area Under Receiver Operating Characteristic Curve", EvaluationMetric.AUC),
+        ("MulticlassLoss", EvaluationMetric.LOG_LOSS),
+        ("Root Mean Square Error", EvaluationMetric.RMSE),
+        ("Root Mean Square Logarithmic Error", EvaluationMetric.RMSLE),
+    ],
+)
+def test_metric_aliases_cover_kaggle_display_names(name: str, metric: EvaluationMetric) -> None:
+    assert parse_metric(name) is metric
+
+
 def test_mission_rejects_conflicting_constraints() -> None:
     with pytest.raises(ValueError, match="both targeted and excluded"):
         MissionCriteria(

@@ -15,7 +15,7 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Literal
+from typing import Final, Literal
 from urllib.parse import quote, urlparse
 
 import httpx
@@ -33,6 +33,31 @@ from .models import Competition, CompetitionType, EvaluationMetric, LeaderboardE
 
 __all__ = ("KaggleAdapter", "KaggleSettings", "parse_metric", "validate_slug")
 
+_RETRYABLE_STATUS: Final[frozenset[int]] = frozenset({429, 500, 502, 503, 504})
+_METRIC_ALIASES: Final[dict[str, EvaluationMetric]] = {
+    "accuracy": EvaluationMetric.ACCURACY,
+    "categorizationaccuracy": EvaluationMetric.ACCURACY,
+    "areaunderreceiveroperatingcharacteristiccurve": EvaluationMetric.AUC,
+    "areaunderroccurve": EvaluationMetric.AUC,
+    "auc": EvaluationMetric.AUC,
+    "rocauc": EvaluationMetric.AUC,
+    "rocaucscore": EvaluationMetric.AUC,
+    "logloss": EvaluationMetric.LOG_LOSS,
+    "logarithmicloss": EvaluationMetric.LOG_LOSS,
+    "multiclasslogloss": EvaluationMetric.LOG_LOSS,
+    "multiclassloss": EvaluationMetric.LOG_LOSS,
+    "f1": EvaluationMetric.F1,
+    "f1score": EvaluationMetric.F1,
+    "rmse": EvaluationMetric.RMSE,
+    "rootmeansquarederror": EvaluationMetric.RMSE,
+    "rootmeansquareerror": EvaluationMetric.RMSE,
+    "mae": EvaluationMetric.MAE,
+    "meanabsoluteerror": EvaluationMetric.MAE,
+    "rmsle": EvaluationMetric.RMSLE,
+    "rootmeansquaredlogarithmicerror": EvaluationMetric.RMSLE,
+    "rootmeansquarelogarithmicerror": EvaluationMetric.RMSLE,
+}
+
 
 class KaggleSettings(BaseSettings):
     """Credentials read only when constructing a worker adapter."""
@@ -44,6 +69,7 @@ class KaggleSettings(BaseSettings):
     timeout: int = Field(default=60, ge=1)
     max_retries: int = Field(default=3, ge=0, le=10)
     max_download_bytes: int = Field(default=20_000_000_000, ge=1)
+    max_listing_pages: int = Field(default=10, ge=1, le=100)
 
 
 class _CompetitionPayload(BaseModel):
@@ -125,23 +151,39 @@ class KaggleAdapter:
         min_prize: int | None = None,
         active_only: bool = True,
     ) -> AsyncIterator[Competition]:
-        """Yield supported competitions matching explicit discovery criteria."""
-        response = await self._request("GET", "/competitions/list")
-        response.raise_for_status()
-        for item in response.json():
-            try:
-                competition = _parse_competition(_CompetitionPayload.model_validate(item))
-            except ValueError:
-                continue
-            if active_only and not competition.is_active:
-                continue
-            if categories and competition.competition_type.value not in categories:
-                continue
-            if min_prize is not None and (competition.prize_pool or 0) < min_prize:
-                continue
-            if keywords and not any(word.lower() in competition.title.lower() for word in keywords):
-                continue
-            yield competition
+        """Yield supported competitions matching explicit discovery criteria.
+
+        Listing pages are read until one is empty, repeats earlier competitions, or
+        ``max_listing_pages`` is reached. Entries with unsupported metrics are skipped.
+        """
+        seen: set[str] = set()
+        for page in range(1, self.config.max_listing_pages + 1):
+            response = await self._request("GET", f"/competitions/list?page={page}")
+            response.raise_for_status()
+            payload = response.json()
+            items = [item for item in payload if isinstance(item, dict)]
+            references = {str(item.get("ref")) for item in items}
+            if not references - seen:
+                return
+            for item in items:
+                if str(item.get("ref")) in seen:
+                    continue
+                try:
+                    competition = _parse_competition(_CompetitionPayload.model_validate(item))
+                except ValueError:
+                    continue
+                if active_only and not competition.is_active:
+                    continue
+                if categories and competition.competition_type.value not in categories:
+                    continue
+                if min_prize is not None and (competition.prize_pool or 0) < min_prize:
+                    continue
+                if keywords and not any(
+                    word.lower() in competition.title.lower() for word in keywords
+                ):
+                    continue
+                yield competition
+            seen |= references
 
     async def get_competition(self, competition_id: str) -> Competition:
         """Fetch exact metadata; unsupported or unknown metrics fail closed."""
@@ -184,13 +226,16 @@ class KaggleAdapter:
         for row in rows:
             if len(entries) >= limit:
                 break
-            entries.append(
-                LeaderboardEntry(
+            try:
+                entry = LeaderboardEntry(
                     rank=int(row["Rank"]),
                     team_name=row["TeamName"],
                     score=float(row["Score"]),
-                ),
-            )
+                )
+            except (KeyError, TypeError, ValueError):
+                # Unscored or malformed rows carry no evidence and are never estimated.
+                continue
+            entries.append(entry)
         return entries
 
     async def download_data(self, competition_id: str, destination: str) -> list[str]:
@@ -204,33 +249,14 @@ class KaggleAdapter:
         raw = response.json()
         listing = _FileListing.model_validate({"files": raw} if isinstance(raw, list) else raw)
         downloaded: list[str] = []
-        total_bytes = 0
+        remaining = self.config.max_download_bytes
         for item in listing.files:
             path = (root / item.name).resolve()
             if not path.is_relative_to(root) or path == root or Path(item.name).is_absolute():
                 raise ValueError("Download name escapes dataset directory")
             path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            temporary = path.with_suffix(path.suffix + ".partial")
             url = f"{self.config.base_url}/competitions/data/download/{slug}/{quote(item.name)}"
-            try:
-                async with self.client.stream(
-                    "GET",
-                    url,
-                    auth=(self.config.username, self.config.api_key.get_secret_value()),
-                    timeout=self.config.timeout,
-                    follow_redirects=True,
-                ) as stream:
-                    stream.raise_for_status()
-                    with temporary.open("xb") as handle:
-                        temporary.chmod(0o600)
-                        async for chunk in stream.aiter_bytes():
-                            total_bytes += len(chunk)
-                            if total_bytes > self.config.max_download_bytes:
-                                raise ValueError("Download exceeds configured byte limit")
-                            handle.write(chunk)
-                temporary.replace(path)
-            finally:
-                temporary.unlink(missing_ok=True)
+            remaining -= await self._download(url, path, byte_limit=remaining)
             downloaded.append(str(path))
         return downloaded
 
@@ -303,6 +329,55 @@ class KaggleAdapter:
             )
         raise SubmissionError(slug, "Submission receipt not found", submission_id=submission_id)
 
+    async def _download(self, url: str, path: Path, *, byte_limit: int) -> int:
+        """Stream one file to ``path`` atomically, retrying idempotent transient failures.
+
+        Args:
+            url: Authenticated Kaggle download URL.
+            path: Final destination; replaced only after a complete transfer.
+            byte_limit: Bytes still permitted by the mission download budget.
+
+        Returns:
+            The number of bytes written.
+
+        Raises:
+            ValueError: The transfer would exceed the remaining byte budget.
+            httpx.HTTPError: The transfer still fails after the configured retries.
+        """
+        temporary = path.with_suffix(path.suffix + ".partial")
+        attempts = self.config.max_retries + 1
+        for attempt in range(attempts):
+            written = 0
+            temporary.unlink(missing_ok=True)
+            try:
+                async with self.client.stream(
+                    "GET",
+                    url,
+                    auth=(self.config.username, self.config.api_key.get_secret_value()),
+                    timeout=self.config.timeout,
+                    follow_redirects=True,
+                ) as stream:
+                    if stream.status_code in _RETRYABLE_STATUS and attempt + 1 < attempts:
+                        await asyncio.sleep(min(2**attempt, 30))
+                        continue
+                    stream.raise_for_status()
+                    with temporary.open("xb") as handle:
+                        temporary.chmod(0o600)
+                        async for chunk in stream.aiter_bytes():
+                            written += len(chunk)
+                            if written > byte_limit:
+                                raise ValueError("Download exceeds configured byte limit")
+                            handle.write(chunk)
+                temporary.replace(path)
+                return written
+            except httpx.TransportError:
+                if attempt + 1 == attempts:
+                    raise
+                await asyncio.sleep(min(2**attempt, 30))
+            finally:
+                temporary.unlink(missing_ok=True)
+        raise RuntimeError("Download retry loop terminated without a result")
+
     async def _request(
         self,
         method: str,
@@ -325,7 +400,7 @@ class KaggleAdapter:
                     raise
                 await asyncio.sleep(min(2**attempt, 30))
                 continue
-            if response.status_code not in {429, 500, 502, 503, 504}:
+            if response.status_code not in _RETRYABLE_STATUS:
                 return response
             if attempt + 1 == attempts:
                 if response.status_code == 429:
@@ -360,25 +435,9 @@ def validate_slug(value: str) -> str:
 def parse_metric(value: str) -> EvaluationMetric:
     """Normalize known metric names without an accuracy fallback."""
     key = re.sub(r"[^a-z0-9]", "", value.lower())
-    aliases = {
-        "accuracy": EvaluationMetric.ACCURACY,
-        "categorizationaccuracy": EvaluationMetric.ACCURACY,
-        "auc": EvaluationMetric.AUC,
-        "rocauc": EvaluationMetric.AUC,
-        "logloss": EvaluationMetric.LOG_LOSS,
-        "logarithmicloss": EvaluationMetric.LOG_LOSS,
-        "f1": EvaluationMetric.F1,
-        "f1score": EvaluationMetric.F1,
-        "rmse": EvaluationMetric.RMSE,
-        "rootmeansquarederror": EvaluationMetric.RMSE,
-        "mae": EvaluationMetric.MAE,
-        "meanabsoluteerror": EvaluationMetric.MAE,
-        "rmsle": EvaluationMetric.RMSLE,
-        "rootmeansquaredlogarithmicerror": EvaluationMetric.RMSLE,
-    }
-    if key not in aliases:
+    if key not in _METRIC_ALIASES:
         raise ValueError(f"Unsupported competition metric: {value}")
-    return aliases[key]
+    return _METRIC_ALIASES[key]
 
 
 def _parse_competition(payload: _CompetitionPayload) -> Competition:

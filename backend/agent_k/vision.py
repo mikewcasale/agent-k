@@ -9,13 +9,13 @@ from __future__ import annotations as _annotations
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, Literal, cast
 
 import numpy as np
 import pandas as pd
 import torch
 from PIL import Image
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, JsonValue
 from torch import nn
 from torch.optim.swa_utils import update_bn
 from torch.utils.data import DataLoader, Dataset
@@ -32,7 +32,7 @@ from .evaluator import (
 )
 from .metrics import MetricId, PredictionKind, metric_spec, prediction_columns
 
-__all__ = ("run_candidate",)
+__all__ = ("hyperparameter_schema", "run_candidate")
 
 _VISION_PARAMETERS: Final[frozenset[str]] = frozenset(
     {
@@ -55,7 +55,7 @@ class _VisionConfig(BaseModel):
 
     batch_size: int = Field(default=32, ge=1, le=512)
     cpu_threads: int = Field(default=1, ge=1, le=64)
-    device_policy: str = "auto"
+    device_policy: Literal["auto", "cuda_required", "cpu"] = "auto"
     epochs: int = Field(default=5, ge=1, le=100)
     freeze_backbone: bool = False
     image_size: int = Field(default=224, ge=32, le=1_024)
@@ -92,6 +92,23 @@ class _ImageDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
         if self._target is None:
             return tensor, torch.tensor(0)
         return tensor, torch.as_tensor(self._target[index])
+
+
+def hyperparameter_schema(engine: CandidateEngine) -> dict[str, JsonValue]:
+    """Return the JSON Schema enforced on ``CandidateSpec.hyperparameters``.
+
+    Args:
+        engine: Vision engine whose accepted hyperparameters are described.
+
+    Returns:
+        The schema used to brief the evolution model on valid search dimensions.
+
+    Raises:
+        ValueError: The engine is not a vision engine.
+    """
+    if engine is not CandidateEngine.RESNET18:
+        raise ValueError(f"unsupported vision engine: {engine.value}")
+    return cast("dict[str, JsonValue]", _VisionConfig.model_json_schema())
 
 
 def run_candidate(

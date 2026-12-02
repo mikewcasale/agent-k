@@ -35,6 +35,7 @@ from .metrics import MetricId, PredictionKind, metric_spec, prediction_columns
 __all__ = (
     "KumoAssetManifest",
     "KumoFile",
+    "hyperparameter_schema",
     "main",
     "provision_kumo_assets",
     "run_candidate",
@@ -100,6 +101,35 @@ class _KumoConfig(BaseModel):
     max_context_rows: int = Field(default=60_000, ge=2, le=60_000)
     num_estimators: int = Field(default=8, ge=1, le=64)
     size: Literal["small", "medium", "large"] = "small"
+
+
+def hyperparameter_schema(engine: CandidateEngine) -> dict[str, JsonValue]:
+    """Return the JSON Schema enforced on ``CandidateSpec.hyperparameters``.
+
+    Args:
+        engine: Tabular engine whose accepted hyperparameters are described.
+
+    Returns:
+        The schema used to brief the evolution model on valid search dimensions.
+
+    Raises:
+        ValueError: The engine is not a tabular engine.
+    """
+    if engine is CandidateEngine.KUMO:
+        return cast("dict[str, JsonValue]", _KumoConfig.model_json_schema())
+    if engine is not CandidateEngine.LIGHTGBM:
+        raise ValueError(f"unsupported tabular engine: {engine.value}")
+    properties: dict[str, JsonValue] = {name: {} for name in sorted(_LIGHTGBM_PARAMETERS)}
+    properties["loss"] = cast("dict[str, JsonValue]", LossSpec.model_json_schema())
+    return {
+        "type": "object",
+        "description": (
+            "Keys other than 'loss' are passed to the LightGBM scikit-learn estimator. "
+            "'loss' selects a custom gradient/Hessian objective."
+        ),
+        "additionalProperties": False,
+        "properties": properties,
+    }
 
 
 def run_candidate(

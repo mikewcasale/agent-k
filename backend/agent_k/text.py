@@ -9,12 +9,12 @@ from __future__ import annotations as _annotations
 import os
 import time
 from pathlib import Path
-from typing import Any, Final, Literal
+from typing import Any, Final, Literal, cast
 
 import numpy as np
 import pandas as pd
 import torch
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, JsonValue
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model import LogisticRegression, Ridge
 
@@ -28,7 +28,12 @@ from .evaluator import (
 )
 from .metrics import MetricId, PredictionKind, metric_spec, prediction_columns
 
-__all__ = ("run_candidate", "run_tfidf_candidate", "run_transformer_candidate")
+__all__ = (
+    "hyperparameter_schema",
+    "run_candidate",
+    "run_tfidf_candidate",
+    "run_transformer_candidate",
+)
 
 _TFIDF_PARAMETERS: Final[frozenset[str]] = frozenset(
     {
@@ -75,11 +80,30 @@ class _TransformerConfig(BaseModel):
 
     batch_size: int = Field(default=16, ge=1, le=256)
     cpu_threads: int = Field(default=1, ge=1, le=64)
-    device_policy: str = "auto"
+    device_policy: Literal["auto", "cuda_required", "cpu"] = "auto"
     epochs: int = Field(default=3, ge=1, le=20)
     learning_rate: float = Field(default=2e-5, gt=0.0, le=1e-2)
     max_length: int = Field(default=256, ge=8, le=4_096)
     weight_decay: float = Field(default=0.01, ge=0.0, le=1.0)
+
+
+def hyperparameter_schema(engine: CandidateEngine) -> dict[str, JsonValue]:
+    """Return the JSON Schema enforced on ``CandidateSpec.hyperparameters``.
+
+    Args:
+        engine: Text engine whose accepted hyperparameters are described.
+
+    Returns:
+        The schema used to brief the evolution model on valid search dimensions.
+
+    Raises:
+        ValueError: The engine is not a text engine.
+    """
+    if engine is CandidateEngine.TFIDF_LINEAR:
+        return cast("dict[str, JsonValue]", _TfidfConfig.model_json_schema())
+    if engine is CandidateEngine.TRANSFORMER:
+        return cast("dict[str, JsonValue]", _TransformerConfig.model_json_schema())
+    raise ValueError(f"unsupported text engine: {engine.value}")
 
 
 def run_candidate(

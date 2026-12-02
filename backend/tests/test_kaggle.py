@@ -6,9 +6,13 @@ Licensed under the MIT License.
 
 from __future__ import annotations as _annotations
 
-import pytest
+import base64
 
-from agent_k.kaggle import parse_metric, validate_slug
+import httpx
+import pytest
+from pydantic import SecretStr
+
+from agent_k.kaggle import KaggleAuth, KaggleSettings, parse_metric, validate_slug
 from agent_k.models import EvaluationMetric, MissionCriteria
 
 __all__ = ()
@@ -42,3 +46,38 @@ def test_mission_rejects_conflicting_constraints() -> None:
         MissionCriteria(
             target_domains=frozenset({"tabular"}), exclude_domains=frozenset({"tabular"})
         )
+
+
+def test_settings_require_one_complete_credential_form(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("KAGGLE_API_TOKEN", "KAGGLE_KEY", "KAGGLE_API_KEY", "KAGGLE_USERNAME"):
+        monkeypatch.delenv(name, raising=False)
+    with pytest.raises(ValueError, match="KAGGLE_API_TOKEN"):
+        KaggleSettings(_env_file=None, username="competitor")  # type: ignore[call-arg]
+
+
+def test_access_token_is_sent_as_bearer_only_to_the_kaggle_host() -> None:
+    auth = KaggleAuth(
+        KaggleSettings(_env_file=None, api_token=SecretStr("KGAT_example"))  # type: ignore[call-arg]
+    )
+    api_request = httpx.Request("GET", "https://www.kaggle.com/api/v1/competitions/list")
+    storage_request = httpx.Request("GET", "https://storage.googleapis.com/kaggle/train.csv")
+
+    next(auth.auth_flow(api_request))
+    next(auth.auth_flow(storage_request))
+
+    assert api_request.headers["Authorization"] == "Bearer KGAT_example"
+    assert "Authorization" not in storage_request.headers
+
+
+def test_legacy_credentials_use_basic_authentication() -> None:
+    auth = KaggleAuth(
+        KaggleSettings(  # type: ignore[call-arg]
+            _env_file=None, username="competitor", api_key=SecretStr("legacy-key")
+        )
+    )
+    request = httpx.Request("GET", "https://www.kaggle.com/api/v1/competitions/list")
+
+    next(auth.auth_flow(request))
+
+    expected = base64.b64encode(b"competitor:legacy-key").decode()
+    assert request.headers["Authorization"] == f"Basic {expected}"

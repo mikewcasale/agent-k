@@ -60,6 +60,7 @@ _MISSION_ENVIRONMENT = frozenset(
         "DOCKER_CONTEXT",
         "DOCKER_HOST",
         "HF_HOME",
+        "KAGGLE_API_TOKEN",
         "KAGGLE_KEY",
         "KAGGLE_USERNAME",
         "LANG",

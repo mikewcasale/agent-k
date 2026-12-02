@@ -30,7 +30,7 @@ __all__ = (
     "ConvergenceError",
     "PopulationExtinctError",
     "FitnessEvaluationError",
-    "MemoryError",
+    "MemoryStoreError",
     "CheckpointError",
     "MemoryCapacityError",
     "GraphError",
@@ -246,11 +246,11 @@ class FitnessEvaluationError(EvolutionError):
         )
 
 
-class MemoryError(AgentKError):
+class MemoryStoreError(AgentKError):
     """Base exception for memory-related errors."""
 
 
-class CheckpointError(MemoryError):
+class CheckpointError(MemoryStoreError):
     """Raised when checkpoint operations fail."""
 
     def __init__(self, checkpoint_name: str, operation: str, message: str) -> None:
@@ -262,7 +262,7 @@ class CheckpointError(MemoryError):
         )
 
 
-class MemoryCapacityError(MemoryError):
+class MemoryCapacityError(MemoryStoreError):
     """Raised when memory capacity is exceeded."""
 
     def __init__(self, current_size: int, max_size: int) -> None:

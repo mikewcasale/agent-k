@@ -23,6 +23,9 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
 from pydantic import BaseModel, Field
+from pydantic_ai.exceptions import AgentRunError, FallbackExceptionGroup
+from pydantic_ai.settings import ModelSettings
+from pydantic_ai.usage import UsageLimits
 from pydantic_graph import BaseNode, End, GraphRunContext
 
 from .config import Settings, load_settings
@@ -53,7 +56,7 @@ from .kaggle import KaggleAdapter, KaggleSettings
 from .lobbyist import LobbyistDeps, lobbyist_agent
 from .metrics import MetricDirection, MetricId
 from .models import Competition, MissionCriteria, Submission
-from .providers import get_model
+from .providers import resolve_model
 from .sandbox import SandboxLimits, SandboxRequest, run_candidate_sandbox
 from .scientist import ResearchReport, ScientistDeps, scientist_agent
 from .stores import (
@@ -67,6 +70,8 @@ from .stores import (
 from .tracking import MissionTracker
 
 if TYPE_CHECKING:
+    from pydantic_ai.models import Model
+
     from .runner import WorkerApiClient
 
 __all__ = (
@@ -92,6 +97,7 @@ class MissionState(BaseModel):
     manifest: DatasetManifest | None = None
     splits: PreparedSplitSet | None = None
     research: ResearchReport | None = None
+    profile_recommendations: tuple[str, ...] = ()
     baseline_spec: CandidateSpec | None = None
     baseline: EvaluationResult | None = None
     reference_baseline: EvaluationResult | None = None
@@ -163,7 +169,9 @@ class MissionContext:
         result = await lobbyist_agent.run(
             state.criteria.model_dump_json(),
             deps=deps,
-            model=get_model(self.settings.model),
+            model=self._agent_model(),
+            model_settings=self._agent_settings(),
+            usage_limits=self._usage_limits(),
         )
         state.competition = deps.observed[result.output.competition_id]
 
@@ -172,8 +180,10 @@ class MissionContext:
         competition = _competition(state)
         dataset_root = self.workdir / "dataset"
         await self.adapter.download_data(competition.id, str(dataset_root))
-        _extract_archives(dataset_root)
-        manifest = discover_dataset(dataset_root, metric_id=_metric(competition).value)
+        await asyncio.to_thread(_extract_archives, dataset_root)
+        manifest = await asyncio.to_thread(
+            discover_dataset, dataset_root, metric_id=_metric(competition).value
+        )
         splits = await asyncio.to_thread(
             materialize_trusted_splits,
             manifest,
@@ -182,23 +192,41 @@ class MissionContext:
             self.workdir / "trusted",
         )
         state.manifest, state.splits = manifest, splits
-        training = read_table(
-            Path(splits.validation.candidate_input_root) / splits.validation.manifest.train.path
+        training = await asyncio.to_thread(
+            read_table,
+            Path(splits.validation.candidate_input_root) / splits.validation.manifest.train.path,
         )
-        profile = profile_training_data(training)
-        deps = ScientistDeps(self.http_client, self.adapter, competition, profile)
+        profile = await asyncio.to_thread(profile_training_data, training)
+        state.profile_recommendations = profile.recommendations
         if state.research is not None:
             return
-        result = await scientist_agent.run(
-            json.dumps(
+        deps = ScientistDeps(self.http_client, self.adapter, competition, profile)
+        try:
+            result = await scientist_agent.run(
+                "Research techniques for this competition and report cited, testable findings.",
+                deps=deps,
+                model=self._agent_model(),
+                model_settings=self._agent_settings(),
+                usage_limits=self._usage_limits(),
+            )
+        except (AgentRunError, FallbackExceptionGroup) as exc:
+            # Research is advisory: measured baselines and evolution do not depend on it.
+            await self.emitter.emit(
+                "task-error",
                 {
-                    "competition": competition.model_dump(mode="json"),
-                    "profile": profile.model_dump(),
-                }
-            ),
-            deps=deps,
-            model=get_model(self.settings.model),
-        )
+                    "taskId": "research-agent",
+                    "error": f"{type(exc).__name__}: {str(exc)[:1000]}",
+                    "message": "Research agent failed; continuing with training-profile guidance",
+                },
+            )
+            state.research = ResearchReport(
+                summary=(
+                    "The research agent did not produce a validated report; only "
+                    "training-profile guidance is available."
+                ),
+                recommendations=profile.recommendations,
+            )
+            return
         state.research = result.output
 
     async def prototype(self, state: MissionState) -> None:
@@ -275,6 +303,7 @@ class MissionContext:
             minimum_iterations=state.criteria.min_evolution_iterations,
             minimum_improvements=state.criteria.min_improvements_required,
             model_specs=state.criteria.evolution_models or (self.settings.model,),
+            guidance=_guidance(state),
             parallel_evaluations=self.settings.evaluation_parallelism,
             evaluation_timeout_seconds=self.settings.evaluation_timeout_seconds,
         )
@@ -338,11 +367,13 @@ class MissionContext:
         archive_root.mkdir(exist_ok=True)
         if self.data_artifact is None and state.splits is not None:
             data_path = archive_root / "dataset.tar.gz"
-            _archive_paths(data_path, self.workdir, ("dataset", "inputs", "trusted"))
+            await asyncio.to_thread(
+                _archive_paths, data_path, self.workdir, ("dataset", "inputs", "trusted")
+            )
             reference = await self.tracker.upload(data_path, role="dataset-checkpoint")
             self.data_artifact = {
                 "artifactId": str(reference.artifact_id),
-                "sha256": _digest(data_path),
+                "sha256": await asyncio.to_thread(_digest, data_path),
                 "sizeBytes": data_path.stat().st_size,
             }
         state_file = self.workdir / "mission.json"
@@ -356,7 +387,7 @@ class MissionContext:
             names.append(str(Path(state.seed_program).relative_to(self.workdir)))
         if state.native_checkpoint:
             names.append(str(Path(state.native_checkpoint).relative_to(self.workdir)))
-        _archive_paths(runtime, self.workdir, tuple(dict.fromkeys(names)))
+        await asyncio.to_thread(_archive_paths, runtime, self.workdir, tuple(dict.fromkeys(names)))
         reference = await self.tracker.upload(runtime, role="runtime-checkpoint")
         payload = {
             "workspaceRoot": str(self.workdir),
@@ -364,7 +395,7 @@ class MissionContext:
             "dataArtifact": self.data_artifact,
             "runtimeArtifact": {
                 "artifactId": str(reference.artifact_id),
-                "sha256": _digest(runtime),
+                "sha256": await asyncio.to_thread(_digest, runtime),
                 "sizeBytes": runtime.stat().st_size,
             },
         }
@@ -414,6 +445,16 @@ class MissionContext:
         raise MissionInterrupted(
             action, directive.reason, final_event_sequence=self.tracker.sequence
         )
+
+    def _agent_model(self) -> Model | str:
+        return resolve_model(self.settings.model, self.settings.fallback_models)
+
+    def _agent_settings(self) -> ModelSettings:
+        return ModelSettings(timeout=float(self.settings.agent_timeout_seconds))
+
+    def _usage_limits(self) -> UsageLimits:
+        limit = self.settings.agent_request_limit
+        return UsageLimits(request_limit=limit, tool_calls_limit=limit * 2)
 
     def _evaluation_context(
         self, state: MissionState, spec: CandidateSpec, *, acceptance: bool = False
@@ -970,6 +1011,15 @@ def _dataset(state: MissionState) -> tuple[DatasetManifest, PreparedSplitSet]:
     if state.manifest is None or state.splits is None:
         raise ValueError("Mission has no discovered dataset and trusted splits")
     return state.manifest, state.splits
+
+
+def _guidance(state: MissionState) -> tuple[str, ...]:
+    """Bound profile and research hints to the evolution settings contract."""
+    research = state.research.guidance() if state.research else ()
+    hints = dict.fromkeys(
+        " ".join(item.split())[:600] for item in (*state.profile_recommendations, *research)
+    )
+    return tuple(hint for hint in hints if hint)[:16]
 
 
 def _metric(competition: Competition) -> MetricId:

@@ -34,6 +34,36 @@ class DatasetProfile(BaseModel):
     columns: tuple[ColumnProfile, ...]
     recommendations: tuple[str, ...]
 
+    def describe(self, *, max_columns: int = 40) -> str:
+        """Summarize the profile in bounded prompt text.
+
+        Args:
+            max_columns: Largest number of individual columns to list; the columns
+                with the most missing values and distinct values are listed first.
+
+        Returns:
+            Row and column counts, dtype frequencies, and the listed columns.
+        """
+        dtypes: dict[str, int] = {}
+        for column in self.columns:
+            dtypes[column.dtype] = dtypes.get(column.dtype, 0) + 1
+        ranked = sorted(
+            self.columns,
+            key=lambda column: (-column.missing_fraction, -column.unique_count, column.name),
+        )
+        listed = "; ".join(
+            f"{column.name[:60]} [{column.dtype}, missing={column.missing_fraction:.3f}, "
+            f"unique={column.unique_count}]"
+            for column in ranked[:max_columns]
+        )
+        omitted = max(0, len(self.columns) - max_columns)
+        return (
+            f"{self.rows} rows; {len(self.columns)} columns; dtypes: "
+            + ", ".join(f"{name}={count}" for name, count in sorted(dtypes.items()))
+            + f". Columns: {listed}"
+            + (f"; {omitted} more columns omitted." if omitted else ".")
+        )
+
 
 def profile_training_data(frame: pd.DataFrame) -> DatasetProfile:
     """Summarize training data without examining validation or acceptance rows."""

@@ -28,6 +28,9 @@ class Settings(BaseSettings):
 
     environment: str = "development"
     model: str = "devstral:local"
+    fallback_models: tuple[str, ...] = ()
+    agent_request_limit: int = Field(default=30, ge=1, le=500)
+    agent_timeout_seconds: int = Field(default=180, ge=5, le=3600)
     database_url: SecretStr | None = None
     s3_bucket: str | None = None
     s3_region: str = "us-east-1"

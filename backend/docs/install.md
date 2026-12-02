@@ -92,6 +92,9 @@ Mission subprocesses also use:
 | Variable | Purpose |
 | --- | --- |
 | `AGENT_K_MODEL` | Pydantic-AI model specification |
+| `AGENT_K_FALLBACK_MODELS` | JSON array of model specifications tried in order after a provider failure |
+| `AGENT_K_AGENT_REQUEST_LIMIT` | Model requests allowed per discovery or research agent run; default `30` |
+| `AGENT_K_AGENT_TIMEOUT_SECONDS` | Timeout for one agent model request; default `180` |
 | `AGENT_K_KUMO_CACHE` | Read-only Kumo manifest and Hugging Face cache |
 | `AGENT_K_TRANSFORMER_CACHE` | Complete read-only transformer model/tokenizer directory |
 | `AGENT_K_VISION_WEIGHTS` | Read-only ResNet18 state-dictionary file |
@@ -102,6 +105,11 @@ Mission subprocesses also use:
 | `AGENT_K_ALLOW_SUBMISSIONS` | Release gate; defaults to `false` |
 | `KAGGLE_USERNAME`, `KAGGLE_KEY` | Kaggle API credentials |
 | Provider-specific API variables | Credentials for the model selected by `AGENT_K_MODEL` |
+
+Discovery and research agents accept any Pydantic-AI model specification. OpenEvolve requires an
+OpenAI-compatible endpoint, so evolution models must use the `openai`, `openrouter`, `anthropic`,
+`google-gla`, `groq`, `deepseek`, `mistral`, or `devstral` provider prefix with that provider's API
+key variable set on the worker.
 
 Only configure cache variables for assets that exist on the worker. Worker startup rejects a
 configured missing path. Kumo uses CUDA by default; configure explicit devices and the NVIDIA

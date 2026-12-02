@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from pydantic_ai import Agent, ModelRetry, RunContext
 from pydantic_ai.toolsets import FunctionToolset
 
+from .exceptions import CompetitionError
 from .interfaces import PlatformAdapter
 from .models import Competition, MissionCriteria
 
@@ -47,7 +48,12 @@ lobbyist_toolset: FunctionToolset[LobbyistDeps] = FunctionToolset(id="lobbyist")
 
 @lobbyist_toolset.tool
 async def discover(ctx: RunContext[LobbyistDeps]) -> list[Competition]:
-    """Find real competitions satisfying the user's hard constraints."""
+    """Find real competitions satisfying the user's hard constraints.
+
+    Raises:
+        CompetitionError: No observed competition satisfies the criteria, so
+            the run stops instead of asking the model to choose from nothing.
+    """
     criteria = ctx.deps.criteria
     found: list[Competition] = []
     async for competition in ctx.deps.platform_adapter.search_competitions(
@@ -66,6 +72,11 @@ async def discover(ctx: RunContext[LobbyistDeps]) -> list[Competition]:
         ctx.deps.observed[competition.id] = competition
         if len(found) >= 50:
             break
+    if not found:
+        raise CompetitionError(
+            "No active competition satisfies the mission criteria",
+            recoverable=False,
+        )
     return found
 
 
@@ -77,6 +88,7 @@ lobbyist_agent: Agent[LobbyistDeps, DiscoveryResult] = Agent(
     toolsets=[lobbyist_toolset],
     name="lobbyist",
     retries=2,
+    output_retries=4,
 )
 
 

@@ -17,11 +17,15 @@ Pydantic Graph defined in `agent_k.lycurgus`:
 
 1. Discovery authenticates to Kaggle and resolves a competition.
 2. Research downloads the actual competition files, discovers their structure, and creates trusted
-   validation and acceptance splits.
+   validation and acceptance splits. The research agent is advisory: when it fails or exhausts its
+   request budget, the mission records a `task-error` event and continues with guidance derived
+   from the training-only profile.
 3. Prototype evaluates a generic baseline, preferring LightGBM for tabular problems. Kumo may run
    as a challenger when enabled.
 4. Evolution executes native OpenEvolve search, publishes per-iteration checkpoints, and never
-   accesses hidden acceptance labels from candidate code.
+   accesses hidden acceptance labels from candidate code. The search prompt states the metric, the
+   required prediction columns, the JSON Schema of the engine's accepted hyperparameters, and the
+   profile and research guidance, all labelled as unverified until measured.
 5. Submission independently evaluates the selected program, prepares an immutable artifact, and
    submits only when service and mission authorization both allow it.
 

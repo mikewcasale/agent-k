@@ -16,12 +16,13 @@ import shutil
 import uuid
 from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any, Final
 
 from openevolve.evaluation_result import EvaluationResult as NativeEvaluationResult
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, StringConstraints
 
 from .evaluator import (
+    CandidateEngine,
     CandidateResult,
     CandidateSpec,
     EvaluationRequest,
@@ -29,13 +30,15 @@ from .evaluator import (
     PreparedSplit,
     evaluate_candidate,
 )
-from .metrics import MetricDirection
+from .metrics import MetricDirection, metric_spec, prediction_columns
+from .providers import openai_compatible_endpoint
 from .sandbox import SandboxLimits, SandboxRequest, run_candidate_sandbox_sync
 
 __all__ = (
     "EvolutionContext",
     "EvolutionOutcome",
     "EvolutionSettings",
+    "describe_candidate_contract",
     "evaluate",
     "evaluate_program",
     "evaluate_stage1",
@@ -44,7 +47,19 @@ __all__ = (
     "write_seed_program",
 )
 
-_CONTEXT_ENVIRONMENT = "AGENT_K_EVOLUTION_CONTEXT"
+_CONTEXT_ENVIRONMENT: Final[str] = "AGENT_K_EVOLUTION_CONTEXT"
+_SYSTEM_MESSAGE: Final[str] = (
+    "Improve the supplied ML training program using validation feedback. "
+    "Keep the configured {engine} engine and problem type fixed. "
+    "Use LightGBM for tree models; evolve actual custom loss gradients and Hessians. "
+    "Preserve the prediction/result artifact contract. No network or hidden labels exist "
+    "in the sandbox. Only fully scored predictions are valid. For enabled Kumo candidates "
+    "keep pretrained weights fixed; vary context, estimators, preprocessing, and blending."
+)
+
+type _Guidance = Annotated[
+    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=600)
+]
 
 
 class EvolutionSettings(BaseModel):
@@ -55,6 +70,7 @@ class EvolutionSettings(BaseModel):
     minimum_iterations: int = Field(default=1, ge=1, le=200)
     minimum_improvements: int = Field(default=0, ge=0)
     model_specs: tuple[str, ...]
+    guidance: tuple[_Guidance, ...] = Field(default=(), max_length=16)
     parallel_evaluations: int = Field(default=1, ge=1, le=16)
     evaluation_timeout_seconds: int = Field(default=1200, ge=1)
 
@@ -115,6 +131,44 @@ if __name__ == "__main__":
 ''',
         encoding="utf-8",
     )
+
+
+def describe_candidate_contract(spec: CandidateSpec) -> str:
+    """Describe the measurable task and the sandbox API a candidate may rely on.
+
+    Args:
+        spec: Candidate contract for the validation split; contains no hidden labels.
+
+    Returns:
+        Prompt text stating the problem, metric, required prediction columns, the
+        JSON Schema of accepted hyperparameters, and the in-sandbox helper API.
+    """
+    metric = metric_spec(spec.metric_id)
+    columns = prediction_columns(spec.metric_id, spec.target_columns, spec.class_labels)
+    shown = ", ".join(columns[:20]) + (" ..." if len(columns) > 20 else "")
+    lines = [
+        f"Problem: {spec.problem_type.value}; metric: {spec.metric_id.value} "
+        f"({metric.direction.value}); prediction kind: {metric.prediction_kind.value}.",
+        f"Training rows: {spec.train_row_count}; rows to predict: {spec.predict_row_count}; "
+        f"feature columns: {len(spec.feature_columns)}; targets: {', '.join(spec.target_columns)}.",
+    ]
+    if spec.class_labels:
+        lines.append(f"Classes: {len(spec.class_labels)}.")
+    lines.extend(
+        (
+            f"Required prediction columns: {shown}.",
+            f"spec.hyperparameters for the {spec.engine.value} engine must satisfy this JSON "
+            "Schema; unknown keys and out-of-range values fail the evaluation: "
+            + json.dumps(_hyperparameter_schema(spec.engine), separators=(",", ":")),
+            "A candidate may instead build predictions itself with "
+            "agent_k.evaluator.load_candidate_dataset(spec, input_root), whose result exposes "
+            "train_features, train_targets, predict_features, and predict_ids, and then call "
+            "agent_k.evaluator.write_candidate_predictions(spec, predict_ids, predictions, "
+            "output_root, started=<time.monotonic() at program start>) to produce the result. Fit every "
+            "transformation on training rows only.",
+        )
+    )
+    return "\n".join(lines)
 
 
 def evaluate_program(program_path: Path, context: EvolutionContext) -> EvaluationResult:
@@ -293,14 +347,7 @@ async def run_evolution(
     config.evaluator.max_retries = 0
     config.evaluator.parallel_evaluations = settings.parallel_evaluations
     config.llm.models = [_model_config(spec) for spec in settings.model_specs]
-    config.prompt.system_message = (
-        "Improve the supplied ML training program using validation feedback. "
-        f"Keep the configured {context.spec.engine.value} engine and problem type fixed. "
-        "Use LightGBM for tree models; evolve actual custom loss gradients and Hessians. "
-        "Preserve the prediction/result artifact contract. No network or hidden labels exist "
-        "in the sandbox. Only fully scored predictions are valid. For enabled Kumo candidates "
-        "keep pretrained weights fixed; vary context, estimators, preprocessing, and blending."
-    )
+    config.prompt.system_message = _system_message(context.spec, settings.guidance)
     evolver = OpenEvolve(
         initial_program_path=str(initial_program),
         evaluation_file=str(evaluator_file),
@@ -414,31 +461,44 @@ def _quality(score: float, direction: MetricDirection) -> float:
     return score if direction is MetricDirection.MAXIMIZE else -score
 
 
+def _system_message(spec: CandidateSpec, guidance: tuple[str, ...]) -> str:
+    sections = [
+        _SYSTEM_MESSAGE.format(engine=spec.engine.value),
+        describe_candidate_contract(spec),
+    ]
+    if guidance:
+        sections.append(
+            "Unverified guidance from training-only profiling and research; adopt an idea "
+            "only when the measured validation score improves:\n"
+            + "\n".join(f"- {item}" for item in guidance)
+        )
+    return "\n\n".join(sections)
+
+
+def _hyperparameter_schema(engine: CandidateEngine) -> dict[str, JsonValue]:
+    if engine in {CandidateEngine.LIGHTGBM, CandidateEngine.KUMO}:
+        from . import tabular
+
+        return tabular.hyperparameter_schema(engine)
+    if engine is CandidateEngine.RESNET18:
+        from . import vision
+
+        return vision.hyperparameter_schema(engine)
+    from . import text
+
+    return text.hyperparameter_schema(engine)
+
+
 def _model_config(spec: str) -> Any:
     from openevolve.config import LLMModelConfig
 
-    from .providers import DEVSTRAL_BASE_URL, DEVSTRAL_MODEL_ID
-
-    if spec.startswith("openrouter:"):
-        name, base, key = (
-            spec[11:],
-            "https://openrouter.ai/api/v1",
-            os.environ["OPENROUTER_API_KEY"],
-        )
-    elif spec.startswith("openai:"):
-        name, base, key = spec[7:], "https://api.openai.com/v1", os.environ["OPENAI_API_KEY"]
-    elif spec.startswith("devstral:"):
-        suffix = spec[9:]
-        name = DEVSTRAL_MODEL_ID if suffix == "local" or suffix.startswith("http") else suffix
-        base = (
-            suffix
-            if suffix.startswith("http")
-            else os.getenv("DEVSTRAL_BASE_URL", DEVSTRAL_BASE_URL)
-        )
-        configured = os.getenv("DEVSTRAL_BASE_URL", DEVSTRAL_BASE_URL)
-        key = (
-            os.getenv("DEVSTRAL_API_KEY", "not-required") if base == configured else "not-required"
-        )
-    else:
-        raise ValueError("Evolution requires an OpenAI-compatible openai/openrouter/devstral model")
-    return LLMModelConfig(name=name, api_base=base, api_key=key, weight=1.0)
+    try:
+        endpoint = openai_compatible_endpoint(spec)
+    except ValueError as exc:
+        raise ValueError(f"Evolution model {spec!r} is not usable: {exc}") from exc
+    return LLMModelConfig(
+        name=endpoint.model,
+        api_base=endpoint.base_url,
+        api_key=endpoint.api_key,
+        weight=1.0,
+    )

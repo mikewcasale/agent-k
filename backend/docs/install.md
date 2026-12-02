@@ -100,7 +100,8 @@ Mission subprocesses also use:
 | `AGENT_K_PHASE_TIMEOUT_SECONDS` | Mission phase timeout |
 | `AGENT_K_EVOLUTION_ITERATIONS` | OpenEvolve iteration limit |
 | `AGENT_K_ALLOW_SUBMISSIONS` | Release gate; defaults to `false` |
-| `KAGGLE_USERNAME`, `KAGGLE_KEY` | Kaggle API credentials |
+| `KAGGLE_API_TOKEN` | Kaggle access token, sent as a bearer credential; preferred |
+| `KAGGLE_USERNAME`, `KAGGLE_KEY` | Legacy Kaggle API credentials, used when no access token is set |
 | Provider-specific API variables | Credentials for the model selected by `AGENT_K_MODEL` |
 
 Only configure cache variables for assets that exist on the worker. Worker startup rejects a

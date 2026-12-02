@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Final, Literal, cast
 
@@ -18,7 +19,7 @@ import lightgbm as lgb
 import numpy as np
 import pandas as pd
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
-from sklearn.model_selection import train_test_split
+from sklearn.model_selection import KFold, StratifiedKFold, train_test_split
 
 from .data import DatasetBundle
 from .datasets import TaskKind
@@ -26,6 +27,7 @@ from .evaluator import (
     CandidateEngine,
     CandidateResult,
     CandidateSpec,
+    hyperparameter_schema,
     load_candidate_dataset,
     write_candidate_predictions,
 )
@@ -35,6 +37,7 @@ from .metrics import MetricId, PredictionKind, metric_spec, prediction_columns
 __all__ = (
     "KumoAssetManifest",
     "KumoFile",
+    "describe_hyperparameters",
     "main",
     "provision_kumo_assets",
     "run_candidate",
@@ -45,10 +48,14 @@ __all__ = (
 _KUMO_REPOSITORY: Final[str] = "nvidia/Kumo-Tabular"
 _KUMO_REVISION: Final[str] = "v1.0.1"
 
+_HOLDOUT_FRACTION: Final[float] = 0.15
+
 _LIGHTGBM_PARAMETERS: Final[frozenset[str]] = frozenset(
     {
         "boosting_type",
         "colsample_bytree",
+        "early_stopping_rounds",
+        "folds",
         "learning_rate",
         "max_bin",
         "max_depth",
@@ -86,6 +93,21 @@ class KumoAssetManifest(BaseModel):
     files: tuple[KumoFile, ...]
 
 
+class _TrainingPlan(BaseModel):
+    """Validated training-only resampling controls for LightGBM candidates."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    early_stopping_rounds: int = Field(default=0, ge=0, le=1_000)
+    folds: int = Field(default=1, ge=1, le=10)
+
+
+type _Partition = tuple[np.ndarray[Any, Any], np.ndarray[Any, Any] | None]
+type _EvalMetric = (
+    str | Callable[[np.ndarray[Any, Any], np.ndarray[Any, Any]], tuple[str, float, bool]]
+)
+
+
 class _KumoConfig(BaseModel):
     """Validated Kumo inference controls."""
 
@@ -115,6 +137,32 @@ def run_candidate(
     raise ValueError(f"unsupported tabular engine: {spec.engine.value}")
 
 
+def describe_hyperparameters(engine: CandidateEngine) -> str:
+    """Describe the hyperparameters a tabular engine accepts, for evolution prompts.
+
+    Args:
+        engine: Tabular engine whose ``CandidateSpec.hyperparameters`` are described.
+
+    Returns:
+        A compact contract listing accepted names; unknown names fail the candidate.
+    """
+    if engine is CandidateEngine.KUMO:
+        return f"Kumo hyperparameters (JSON schema): {hyperparameter_schema(_KumoConfig)}"
+    if engine is not CandidateEngine.LIGHTGBM:
+        raise ValueError(f"unsupported tabular engine: {engine.value}")
+    estimator = sorted(_LIGHTGBM_PARAMETERS - set(_TrainingPlan.model_fields))
+    return (
+        f"LightGBM estimator hyperparameters: {', '.join(estimator)}. "
+        f"Training-only resampling (JSON schema): {hyperparameter_schema(_TrainingPlan)}; "
+        "folds >= 2 averages one model per fold, and early_stopping_rounds > 0 stops on "
+        "held-out training rows. "
+        f"Optional custom objective under the 'loss' key (JSON schema): "
+        f"{hyperparameter_schema(LossSpec)}; classification requires binary_log_loss or "
+        "multiclass_log_loss to match the class count. Regression objectives start from a "
+        "training-target constant, and delta, epsilon, and smoothing are in target units."
+    )
+
+
 def run_lightgbm_candidate(
     spec: CandidateSpec,
     input_root: Path,
@@ -123,11 +171,12 @@ def run_lightgbm_candidate(
     """Train LightGBM models and emit metric-appropriate predictions."""
     started = time.monotonic()
     bundle = load_candidate_dataset(spec, input_root)
-    prediction_frame, categorical_count, loss = _lightgbm_prediction_frame(spec, bundle)
+    prediction_frame, categorical_count, loss, training = _lightgbm_prediction_frame(spec, bundle)
     diagnostics: dict[str, JsonValue] = {
         "engine": CandidateEngine.LIGHTGBM.value,
         "custom_loss": loss.loss_id.value if loss is not None else None,
         "categorical_feature_count": categorical_count,
+        **training,
     }
     return write_candidate_predictions(
         spec,
@@ -142,12 +191,13 @@ def run_lightgbm_candidate(
 def _lightgbm_prediction_frame(
     spec: CandidateSpec,
     bundle: DatasetBundle,
-) -> tuple[pd.DataFrame, int, LossSpec | None]:
+) -> tuple[pd.DataFrame, int, LossSpec | None, dict[str, JsonValue]]:
     train_features, predict_features, categorical = _prepare_lightgbm_features(
         bundle.train_features,
         bundle.predict_features,
     )
-    parameters, loss = _lightgbm_parameters(spec)
+    parameters, loss, plan = _lightgbm_parameters(spec)
+    best_iterations: list[int] = []
     outputs: dict[str, np.ndarray[Any, Any]] = {}
     if spec.problem_type.task is TaskKind.CLASSIFICATION:
         if len(spec.target_columns) != 1:
@@ -161,6 +211,8 @@ def _lightgbm_prediction_frame(
             categorical,
             parameters,
             loss,
+            plan,
+            best_iterations,
         )
     else:
         outputs = _fit_lightgbm_regressors(
@@ -171,10 +223,17 @@ def _lightgbm_prediction_frame(
             categorical,
             parameters,
             loss,
+            plan,
+            best_iterations,
         )
     columns = prediction_columns(spec.metric_id, spec.target_columns, spec.class_labels)
     prediction_frame = pd.DataFrame({column: outputs[column] for column in columns})
-    return prediction_frame, len(categorical), loss
+    training: dict[str, JsonValue] = {
+        "folds": plan.folds,
+        "early_stopping_rounds": plan.early_stopping_rounds,
+        "best_iterations": cast("list[JsonValue]", best_iterations),
+    }
+    return prediction_frame, len(categorical), loss, training
 
 
 def run_kumo_candidate(
@@ -267,7 +326,7 @@ def run_kumo_candidate(
                 "hyperparameters": _kumo_lightgbm_parameters(spec, config),
             }
         )
-        lightgbm_frame, _, _ = _lightgbm_prediction_frame(lightgbm_spec, bundle)
+        lightgbm_frame, _, _, _ = _lightgbm_prediction_frame(lightgbm_spec, bundle)
         prediction_frame = _blend_prediction_frames(
             prediction_frame,
             lightgbm_frame,
@@ -413,11 +472,19 @@ def _probabilities_to_labels(
 
 def _lightgbm_parameters(
     spec: CandidateSpec,
-) -> tuple[dict[str, Any], LossSpec | None]:
+) -> tuple[dict[str, Any], LossSpec | None, _TrainingPlan]:
     unknown = set(spec.hyperparameters) - {*_LIGHTGBM_PARAMETERS, "loss"}
     if unknown:
         raise ValueError(f"unsupported LightGBM hyperparameters: {sorted(unknown)}")
-    parameters = {key: value for key, value in spec.hyperparameters.items() if key != "loss"}
+    plan_fields = set(_TrainingPlan.model_fields)
+    plan = _TrainingPlan.model_validate(
+        {key: value for key, value in spec.hyperparameters.items() if key in plan_fields}
+    )
+    parameters = {
+        key: value
+        for key, value in spec.hyperparameters.items()
+        if key != "loss" and key not in plan_fields
+    }
     defaults: dict[str, Any] = {
         "n_estimators": 100,
         "learning_rate": 0.05,
@@ -435,7 +502,7 @@ def _lightgbm_parameters(
         if not isinstance(raw_loss, dict):
             raise ValueError("LightGBM loss must be an object")
         loss = LossSpec.model_validate(raw_loss, strict=False)
-    return defaults, loss
+    return defaults, loss, plan
 
 
 def _fit_lightgbm_classifier(
@@ -446,6 +513,8 @@ def _fit_lightgbm_classifier(
     categorical: list[str],
     parameters: dict[str, Any],
     loss: LossSpec | None,
+    plan: _TrainingPlan,
+    best_iterations: list[int],
 ) -> dict[str, np.ndarray[Any, Any]]:
     labels = spec.class_labels
     observed = set(target)
@@ -464,21 +533,26 @@ def _fit_lightgbm_classifier(
         parameters["objective"] = build_lightgbm_objective(loss)
         if len(labels) > 2:
             parameters["num_class"] = len(labels)
-    model = lgb.LGBMClassifier(**parameters)
-    model.fit(train, encoded, categorical_feature=categorical)
+    metric: _EvalMetric = "binary_logloss" if len(labels) == 2 else "multi_logloss"
+    if custom:
+        metric = _log_loss_metric(len(labels))
+
+    def predict_probabilities(model: lgb.LGBMModel) -> np.ndarray[Any, Any]:
+        return _classifier_probabilities(cast("lgb.LGBMClassifier", model), predict, custom)
+
+    probabilities = _fit_lightgbm_ensemble(
+        lambda overrides: lgb.LGBMClassifier(**{**parameters, **overrides}),
+        train,
+        encoded,
+        categorical,
+        _partitions(len(train), plan, spec.seed, strata=encoded),
+        plan,
+        metric,
+        predict_probabilities,
+        best_iterations,
+    )
     kind = metric_spec(spec.metric_id).prediction_kind
     columns = prediction_columns(spec.metric_id, spec.target_columns, labels)
-    if custom:
-        margins = np.asarray(model.predict(predict, raw_score=True), dtype=np.float64)
-        if len(labels) == 2:
-            positive = 1.0 / (1.0 + np.exp(-np.clip(margins, -40.0, 40.0)))
-            probabilities = np.column_stack((1.0 - positive, positive))
-        else:
-            shifted = margins - margins.max(axis=1, keepdims=True)
-            exponentials = np.exp(shifted)
-            probabilities = exponentials / exponentials.sum(axis=1, keepdims=True)
-    else:
-        probabilities = np.asarray(model.predict_proba(predict), dtype=np.float64)
     if kind is PredictionKind.PROBABILITY:
         if len(labels) == 2:
             return {columns[0]: probabilities[:, 1]}
@@ -495,21 +569,179 @@ def _fit_lightgbm_regressors(
     categorical: list[str],
     parameters: dict[str, Any],
     loss: LossSpec | None,
+    plan: _TrainingPlan,
+    best_iterations: list[int],
 ) -> dict[str, np.ndarray[Any, Any]]:
     if loss is not None:
         parameters["objective"] = build_lightgbm_objective(loss)
+    metric = _regression_metric(absolute=spec.metric_id is MetricId.MAE)
+    partitions = _partitions(len(train), plan, spec.seed, strata=None)
     outputs: dict[str, np.ndarray[Any, Any]] = {}
     for target in spec.target_columns:
         values = pd.to_numeric(targets[target], errors="raise").to_numpy(dtype=np.float64)
         if not np.isfinite(values).all():
             raise ValueError(f"training target contains non-finite values: {target}")
-        model = lgb.LGBMRegressor(**parameters)
-        model.fit(train, values, categorical_feature=categorical)
-        prediction = np.asarray(model.predict(predict), dtype=np.float64)
+        prediction = _fit_lightgbm_ensemble(
+            lambda overrides: lgb.LGBMRegressor(**{**parameters, **overrides}),
+            train,
+            values,
+            categorical,
+            partitions,
+            plan,
+            metric,
+            lambda model: np.asarray(model.predict(predict), dtype=np.float64),
+            best_iterations,
+            center=_regression_center(loss),
+        )
         if spec.metric_id is MetricId.RMSLE:
             prediction = np.maximum(prediction, 0.0)
         outputs[target] = prediction
     return outputs
+
+
+def _partitions(
+    rows: int,
+    plan: _TrainingPlan,
+    seed: int,
+    *,
+    strata: np.ndarray[Any, Any] | None,
+) -> list[_Partition]:
+    """Split training rows only; validation and acceptance rows never reach a candidate."""
+    indices = np.arange(rows)
+    if plan.folds == 1 and plan.early_stopping_rounds == 0:
+        return [(indices, None)]
+    if plan.folds == 1:
+        fit, holdout = train_test_split(
+            indices,
+            test_size=_HOLDOUT_FRACTION,
+            random_state=seed,
+            shuffle=True,
+            stratify=strata,
+        )
+        return [(np.sort(fit), np.sort(holdout))]
+    if rows < plan.folds * 2:
+        raise ValueError(f"{plan.folds} folds require at least {plan.folds * 2} training rows")
+    if strata is None:
+        splitter = KFold(n_splits=plan.folds, shuffle=True, random_state=seed)
+        return [(fit, holdout) for fit, holdout in splitter.split(indices)]
+    if np.bincount(strata).min() < plan.folds:
+        raise ValueError("folds exceeds the number of training rows in the smallest class")
+    stratified = StratifiedKFold(n_splits=plan.folds, shuffle=True, random_state=seed)
+    return [(fit, holdout) for fit, holdout in stratified.split(indices, strata)]
+
+
+def _fit_lightgbm_ensemble(
+    build: Callable[[dict[str, Any]], lgb.LGBMModel],
+    train: pd.DataFrame,
+    target: np.ndarray[Any, Any],
+    categorical: list[str],
+    partitions: list[_Partition],
+    plan: _TrainingPlan,
+    metric: _EvalMetric,
+    predict: Callable[[lgb.LGBMModel], np.ndarray[Any, Any]],
+    best_iterations: list[int],
+    *,
+    center: Callable[[np.ndarray[Any, Any]], float] | None = None,
+) -> np.ndarray[Any, Any]:
+    """Average fold models, or refit on every row at the early-stopped iteration."""
+    predictions: list[np.ndarray[Any, Any]] = []
+
+    def fit(
+        model: lgb.LGBMModel,
+        rows: np.ndarray[Any, Any],
+        holdout: np.ndarray[Any, Any] | None,
+    ) -> float:
+        offset = 0.0
+        options: dict[str, Any] = {}
+        if center is not None:
+            offset = center(target[rows])
+            options["init_score"] = np.full(len(rows), offset)
+        if holdout is not None:
+            options["eval_set"] = [(train.iloc[holdout], target[holdout])]
+            options["eval_metric"] = metric
+            options["callbacks"] = [lgb.early_stopping(plan.early_stopping_rounds, verbose=False)]
+            if center is not None:
+                options["eval_init_score"] = [np.full(len(holdout), offset)]
+        model.fit(train.iloc[rows], target[rows], categorical_feature=categorical, **options)
+        return offset
+
+    everything = np.arange(len(train))
+    for fit_rows, holdout_rows in partitions:
+        model = build({})
+        stopping = holdout_rows is not None and plan.early_stopping_rounds > 0
+        offset = fit(model, fit_rows, holdout_rows if stopping else None)
+        if stopping:
+            best = int(model.best_iteration_ or model.n_estimators_)
+            best_iterations.append(best)
+            if plan.folds == 1:
+                model = build({"n_estimators": best})
+                offset = fit(model, everything, None)
+        predictions.append(predict(model) + offset)
+    return np.mean(predictions, axis=0)
+
+
+def _regression_center(loss: LossSpec | None) -> Callable[[np.ndarray[Any, Any]], float] | None:
+    """Choose the constant a custom objective starts from.
+
+    LightGBM boosts built-in objectives from the target average but starts custom
+    objectives at zero, which bounded-gradient losses cannot recover from.
+    """
+    if loss is None:
+        return None
+    if loss.loss_id is LossId.SMOOTH_QUANTILE:
+        return lambda values: float(np.quantile(values, loss.quantile))
+    if loss.loss_id in {LossId.PSEUDO_HUBER, LossId.SMOOTH_L1}:
+        return lambda values: float(np.median(values))
+    return lambda values: float(np.mean(values))
+
+
+def _classifier_probabilities(
+    model: lgb.LGBMClassifier,
+    predict: pd.DataFrame,
+    custom: bool,
+) -> np.ndarray[Any, Any]:
+    if not custom:
+        return np.asarray(model.predict_proba(predict), dtype=np.float64)
+    return _margins_to_probabilities(
+        np.asarray(model.predict(predict, raw_score=True), dtype=np.float64)
+    )
+
+
+def _margins_to_probabilities(margins: np.ndarray[Any, Any]) -> np.ndarray[Any, Any]:
+    if margins.ndim == 1:
+        positive = 1.0 / (1.0 + np.exp(-np.clip(margins, -40.0, 40.0)))
+        return np.column_stack((1.0 - positive, positive))
+    shifted = margins - margins.max(axis=1, keepdims=True)
+    exponentials = np.exp(shifted)
+    return cast("np.ndarray[Any, Any]", exponentials / exponentials.sum(axis=1, keepdims=True))
+
+
+def _log_loss_metric(class_count: int) -> _EvalMetric:
+    """Score raw margins from a custom objective on training-only holdout rows."""
+
+    def evaluate(
+        truth: np.ndarray[Any, Any], margins: np.ndarray[Any, Any]
+    ) -> tuple[str, float, bool]:
+        raw = np.asarray(margins, dtype=np.float64)
+        if class_count > 2 and raw.ndim == 1:
+            raw = raw.reshape(class_count, -1).T
+        probabilities = _margins_to_probabilities(raw)
+        chosen = probabilities[np.arange(len(truth)), np.asarray(truth, dtype=np.int64)]
+        return "log_loss", float(-np.log(np.clip(chosen, 1e-15, 1.0)).mean()), False
+
+    return evaluate
+
+
+def _regression_metric(*, absolute: bool) -> _EvalMetric:
+    def evaluate(
+        truth: np.ndarray[Any, Any], predictions: np.ndarray[Any, Any]
+    ) -> tuple[str, float, bool]:
+        residual = np.asarray(predictions, dtype=np.float64) - np.asarray(truth, dtype=np.float64)
+        if absolute:
+            return "mae", float(np.abs(residual).mean()), False
+        return "mse", float(np.square(residual).mean()), False
+
+    return evaluate
 
 
 def _configure_offline_huggingface(

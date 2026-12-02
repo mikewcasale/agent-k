@@ -23,12 +23,18 @@ from .evaluator import (
     CandidateEngine,
     CandidateResult,
     CandidateSpec,
+    hyperparameter_schema,
     load_candidate_dataset,
     write_candidate_predictions,
 )
 from .metrics import MetricId, PredictionKind, metric_spec, prediction_columns
 
-__all__ = ("run_candidate", "run_tfidf_candidate", "run_transformer_candidate")
+__all__ = (
+    "describe_hyperparameters",
+    "run_candidate",
+    "run_tfidf_candidate",
+    "run_transformer_candidate",
+)
 
 _TFIDF_PARAMETERS: Final[frozenset[str]] = frozenset(
     {
@@ -80,6 +86,24 @@ class _TransformerConfig(BaseModel):
     learning_rate: float = Field(default=2e-5, gt=0.0, le=1e-2)
     max_length: int = Field(default=256, ge=8, le=4_096)
     weight_decay: float = Field(default=0.01, ge=0.0, le=1.0)
+
+
+def describe_hyperparameters(engine: CandidateEngine) -> str:
+    """Describe the hyperparameters a text engine accepts, for evolution prompts.
+
+    Args:
+        engine: Text engine whose ``CandidateSpec.hyperparameters`` are described.
+
+    Returns:
+        A compact JSON-schema contract; unknown names fail the candidate.
+    """
+    if engine is CandidateEngine.TFIDF_LINEAR:
+        config: type[BaseModel] = _TfidfConfig
+    elif engine is CandidateEngine.TRANSFORMER:
+        config = _TransformerConfig
+    else:
+        raise ValueError(f"unsupported text engine: {engine.value}")
+    return f"{engine.value} hyperparameters (JSON schema): {hyperparameter_schema(config)}"
 
 
 def run_candidate(

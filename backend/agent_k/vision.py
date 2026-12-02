@@ -27,12 +27,13 @@ from .evaluator import (
     CandidateEngine,
     CandidateResult,
     CandidateSpec,
+    hyperparameter_schema,
     load_candidate_dataset,
     write_candidate_predictions,
 )
 from .metrics import MetricId, PredictionKind, metric_spec, prediction_columns
 
-__all__ = ("run_candidate",)
+__all__ = ("describe_hyperparameters", "run_candidate")
 
 _VISION_PARAMETERS: Final[frozenset[str]] = frozenset(
     {
@@ -92,6 +93,11 @@ class _ImageDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
         if self._target is None:
             return tensor, torch.tensor(0)
         return tensor, torch.as_tensor(self._target[index])
+
+
+def describe_hyperparameters() -> str:
+    """Describe the hyperparameters the ResNet18 engine accepts, for evolution prompts."""
+    return f"resnet18 hyperparameters (JSON schema): {hyperparameter_schema(_VisionConfig)}"
 
 
 def run_candidate(

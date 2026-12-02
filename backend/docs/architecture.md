@@ -28,6 +28,19 @@ Pydantic Graph defined in `agent_k.lycurgus`:
 The worker reports the `mission-complete` event before committing a terminal job. The store rejects
 a completion whose terminal event, sequence, mission identifier, or artifacts do not match.
 
+## LightGBM candidates
+
+LightGBM candidates accept two training-only resampling controls beside the estimator
+hyperparameters. `folds` averages one model per fold of the training rows. `early_stopping_rounds`
+stops boosting on held-out training rows; with a single fold the model is refit on every training
+row at the stopped iteration. Neither control reads validation or acceptance rows, and both default
+to the single fixed-length fit used by the baseline.
+
+Custom regression objectives start boosting from a constant computed on the training target: the
+mean for squared losses, the median for pseudo-Huber and smooth L1, and the configured quantile for
+the smooth quantile loss. LightGBM applies no such starting point to custom objectives by itself,
+so the custom squared-error objective now reproduces the built-in one.
+
 ## Kumo Tabular integration
 
 `agent_k.tabular` integrates NVIDIA Kumo Tabular through

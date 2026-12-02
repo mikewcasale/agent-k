@@ -6,14 +6,15 @@ Licensed under the MIT License.
 
 from __future__ import annotations as _annotations
 
-from typing import TYPE_CHECKING
+from collections import Counter
+from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
 if TYPE_CHECKING:
     import pandas as pd
 
-__all__ = ("ColumnProfile", "DatasetProfile", "profile_training_data")
+__all__ = ("ColumnProfile", "DatasetProfile", "profile_training_data", "summarize_profile")
 
 
 class ColumnProfile(BaseModel):
@@ -56,3 +57,32 @@ def profile_training_data(frame: pd.DataFrame) -> DatasetProfile:
     hints.append("Fit categorical vocabularies on training rows and handle unknown categories.")
     hints.append("Evaluate a LightGBM custom gradient and Hessian against the fixed baseline.")
     return DatasetProfile(rows=len(frame), columns=columns, recommendations=tuple(hints))
+
+
+def summarize_profile(profile: DatasetProfile, *, max_columns: int = 60) -> dict[str, Any]:
+    """Build a prompt-sized view of a profile that stays bounded for wide tables.
+
+    Args:
+        profile: Training-only profile of the candidate-visible table.
+        max_columns: Largest number of individual columns to describe.
+
+    Returns:
+        Aggregate counts for every column and details for the columns most likely
+        to need preprocessing: those with missing values first, then low cardinality.
+    """
+    ranked = sorted(
+        profile.columns,
+        key=lambda column: (-column.missing_fraction, column.unique_count, column.name),
+    )
+    return {
+        "rows": profile.rows,
+        "column_count": len(profile.columns),
+        "dtype_counts": dict(Counter(column.dtype for column in profile.columns)),
+        "columns_with_missing_values": sum(
+            column.missing_fraction > 0 for column in profile.columns
+        ),
+        "constant_columns": sum(column.unique_count <= 1 for column in profile.columns),
+        "columns": [column.model_dump() for column in ranked[:max_columns]],
+        "columns_omitted": max(0, len(profile.columns) - max_columns),
+        "recommendations": list(profile.recommendations),
+    }

@@ -1,9 +1,9 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef } from "react";
+import { useCallback, useEffect, useRef } from "react";
 import { useAgentKState } from "@/hooks/use-agent-k-state";
 import { initialArtifactData, useArtifact } from "@/hooks/use-artifact";
-import type { MissionState } from "@/lib/types/agent-k";
+import type { AgentKPatchOp } from "@/lib/types/agent-k";
 import type { AgentKEvent, AgentKEventType } from "@/lib/types/events";
 import { artifactDefinitions } from "./artifact";
 import { useDataStream } from "./data-stream-provider";
@@ -36,6 +36,18 @@ const AGENT_K_EVENT_TYPES: Set<AgentKEventType> = new Set([
   "mission-complete",
 ]);
 
+function isAgentKEvent(part: { type: string }): part is AgentKEvent {
+  return AGENT_K_EVENT_TYPES.has(part.type as AgentKEventType);
+}
+
+function extractPatches(data: unknown): AgentKPatchOp[] {
+  if (Array.isArray(data)) {
+    return data;
+  }
+  const patches = (data as { patches?: unknown } | null)?.patches;
+  return Array.isArray(patches) ? patches : [];
+}
+
 export function DataStreamHandler() {
   const { dataStream, setDataStream } = useDataStream();
   const { artifact, setArtifact, setMetadata } = useArtifact();
@@ -43,176 +55,170 @@ export function DataStreamHandler() {
 
   const thinkingBuffer = useRef<Map<string, string>>(new Map());
 
-  const isAgentKEvent = useMemo(
-    () =>
-      (part: { type: string }): part is AgentKEvent =>
-        AGENT_K_EVENT_TYPES.has(part.type as AgentKEventType),
-    []
-  );
-
   const handleEvent = useCallback(
     (event: AgentKEvent) => {
-      const timestamp = (event as any).timestamp ?? new Date().toISOString();
+      const timestamp = event.timestamp ?? new Date().toISOString();
       switch (event.type) {
         case "state-snapshot":
-          dispatch({ type: "SET_STATE", payload: event.data as MissionState });
+          dispatch({ type: "SET_STATE", payload: event.data });
           break;
 
         case "state-delta":
           dispatch({
             type: "APPLY_PATCH",
-            payload: Array.isArray((event as any).data)
-              ? (event as any).data
-              : ((event as any).data?.patches ?? []),
+            payload: extractPatches(event.data),
           });
           break;
 
         case "phase-start":
           dispatch({
             type: "PHASE_START",
-            payload: { ...(event.data as any), timestamp },
+            payload: { ...event.data, timestamp },
           });
           break;
 
         case "phase-complete":
           dispatch({
             type: "PHASE_COMPLETE",
-            payload: { ...(event.data as any), timestamp },
+            payload: { ...event.data, timestamp },
           });
           break;
 
-        case "phase-error": {
-          const data = event.data as any;
+        case "phase-error":
           dispatch({
             type: "PHASE_COMPLETE",
             payload: {
-              phase: data.phase,
+              phase: event.data.phase,
               success: false,
               durationMs: 0,
               timestamp,
             },
           });
           break;
-        }
 
         case "task-start":
           dispatch({
             type: "TASK_START",
-            payload: { ...(event.data as any), timestamp },
+            payload: { ...event.data, timestamp },
           });
           break;
 
         case "task-progress":
-          dispatch({ type: "TASK_PROGRESS", payload: event.data as any });
+          dispatch({ type: "TASK_PROGRESS", payload: event.data });
           break;
 
         case "task-complete":
           dispatch({
             type: "TASK_COMPLETE",
-            payload: { ...(event.data as any), timestamp },
+            payload: { ...event.data, timestamp },
           });
           break;
 
-        case "tool-start": {
-          const data = event.data as any;
+        case "task-error":
+          dispatch({
+            type: "TASK_COMPLETE",
+            payload: {
+              taskId: event.data.taskId,
+              success: false,
+              result: { error: event.data.error, message: event.data.message },
+              timestamp,
+            },
+          });
+          break;
+
+        case "tool-start":
           dispatch({
             type: "TOOL_START",
             payload: {
-              taskId: data.taskId,
+              taskId: event.data.taskId,
               toolCall: {
-                id: data.toolCallId,
-                type: data.toolType,
-                operation: data.operation,
-                params: data.params,
+                id: event.data.toolCallId,
+                type: event.data.toolType,
+                operation: event.data.operation,
+                params: event.data.params,
                 startedAt: timestamp,
                 thinking: "",
               },
             },
           });
           break;
-        }
 
         case "tool-thinking": {
-          const data = event.data as any;
-          const { taskId, toolCallId, chunk } = data;
+          const { taskId, toolCallId, chunk } = event.data;
           const key = `${taskId}:${toolCallId}`;
-          const current = thinkingBuffer.current.get(key) || "";
-          thinkingBuffer.current.set(key, current + chunk);
-          appendToolThinking(
-            taskId,
-            toolCallId,
-            thinkingBuffer.current.get(key) ?? ""
-          );
+          const thinking = (thinkingBuffer.current.get(key) ?? "") + chunk;
+          thinkingBuffer.current.set(key, thinking);
+          appendToolThinking(taskId, toolCallId, thinking);
           break;
         }
 
-        case "tool-result": {
-          const data = event.data as any;
-          const resultKey = `${data.taskId}:${data.toolCallId}`;
-          thinkingBuffer.current.delete(resultKey);
+        case "tool-result":
+          thinkingBuffer.current.delete(
+            `${event.data.taskId}:${event.data.toolCallId}`
+          );
           dispatch({
             type: "TOOL_RESULT",
-            payload: { ...data, timestamp },
+            payload: { ...event.data, timestamp },
           });
           break;
-        }
 
-        case "tool-error": {
-          const data = event.data as any;
-          const errorKey = `${data.taskId}:${data.toolCallId}`;
-          thinkingBuffer.current.delete(errorKey);
+        case "tool-error":
+          thinkingBuffer.current.delete(
+            `${event.data.taskId}:${event.data.toolCallId}`
+          );
           dispatch({
             type: "TOOL_ERROR",
-            payload: { ...data, timestamp },
+            payload: { ...event.data, timestamp },
           });
           break;
-        }
 
         case "generation-complete":
-          dispatch({ type: "GENERATION_COMPLETE", payload: event.data as any });
+          dispatch({ type: "GENERATION_COMPLETE", payload: event.data });
           break;
 
         case "submission-result":
-          dispatch({ type: "SUBMISSION_RESULT", payload: event.data as any });
+          dispatch({ type: "SUBMISSION_RESULT", payload: event.data });
           break;
 
         case "convergence-detected":
-          dispatch({
-            type: "CONVERGENCE_DETECTED",
-            payload: event.data as any,
-          });
+          dispatch({ type: "CONVERGENCE_DETECTED", payload: event.data });
           break;
 
         case "memory-store":
         case "memory-retrieve":
           dispatch({
             type: "MEMORY_OPERATION",
-            payload: { ...(event.data as any), operation: event.type },
+            payload: { ...event.data, operation: event.type },
           });
           break;
 
         case "checkpoint-created":
           dispatch({
             type: "CHECKPOINT_CREATED",
-            payload: { ...(event.data as any), timestamp },
+            payload: { ...event.data, timestamp },
           });
           break;
 
         case "error-occurred":
-          dispatch({ type: "ERROR_OCCURRED", payload: event.data as any });
+          dispatch({ type: "ERROR_OCCURRED", payload: event.data });
           break;
 
         case "recovery-complete":
-          dispatch({ type: "RECOVERY_COMPLETE", payload: event.data as any });
+          dispatch({ type: "RECOVERY_COMPLETE", payload: event.data });
           break;
 
         case "mission-complete":
-          dispatch({ type: "MISSION_COMPLETE", payload: event.data as any });
+          dispatch({ type: "MISSION_COMPLETE", payload: event.data });
+          break;
+
+        case "generation-start":
+        case "fitness-update":
+        case "recovery-attempt":
+          // Progress is rendered from the matching completion events.
           break;
 
         default:
-          // eslint-disable-next-line no-console
-          console.warn("Unknown Agent K event:", event.type);
+          console.warn("Unknown Agent K event:", event satisfies never);
       }
     },
     [dispatch, appendToolThinking]
@@ -227,9 +233,8 @@ export function DataStreamHandler() {
     setDataStream([]);
 
     for (const delta of newDeltas) {
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      if (isAgentKEvent(delta as any)) {
-        handleEvent(delta as unknown as AgentKEvent);
+      if (isAgentKEvent(delta)) {
+        handleEvent(delta);
         continue;
       }
 
@@ -255,7 +260,7 @@ export function DataStreamHandler() {
           case "data-id":
             return {
               ...draftArtifact,
-              documentId: (delta as any).data?.toString?.() ?? "",
+              documentId: String(delta.data ?? ""),
               status: "streaming",
             };
 
@@ -295,7 +300,6 @@ export function DataStreamHandler() {
   }, [
     artifact,
     dataStream,
-    isAgentKEvent,
     setArtifact,
     setDataStream,
     setMetadata,

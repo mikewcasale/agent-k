@@ -15,18 +15,27 @@ Expired attempts cannot mutate a replacement attempt.
 `agent_k.worker` claims one job and launches a fresh mission subprocess. `agent_k.mission` runs the
 Pydantic Graph defined in `agent_k.lycurgus`:
 
-1. Discovery authenticates to Kaggle and resolves a competition.
+1. Discovery authenticates to Kaggle and resolves a competition. Hard constraints are applied to
+   the paged competition listing before any model call; the discovery agent chooses only when more
+   than one observed competition remains.
 2. Research downloads the actual competition files, discovers their structure, and creates trusted
-   validation and acceptance splits.
+   validation and acceptance splits. The research agent is advisory: when its provider or tools
+   fail, the mission continues with guidance derived from the training profile and records why.
 3. Prototype evaluates a generic baseline, preferring LightGBM for tabular problems. Kumo may run
    as a challenger when enabled.
 4. Evolution executes native OpenEvolve search, publishes per-iteration checkpoints, and never
-   accesses hidden acceptance labels from candidate code.
+   accesses hidden acceptance labels from candidate code. Its prompt states the measured objective
+   and baseline, the hyperparameters the configured engine accepts, and research recommendations
+   labeled as unverified.
 5. Submission independently evaluates the selected program, prepares an immutable artifact, and
    submits only when service and mission authorization both allow it.
 
 The worker reports the `mission-complete` event before committing a terminal job. The store rejects
 a completion whose terminal event, sequence, mission identifier, or artifacts do not match.
+
+Discovery and research resolve `AGENT_K_MODEL` followed by `AGENT_K_FALLBACK_MODELS` into one
+ordered chain. A later model is used only after a provider API failure, and every run is bounded by
+a request limit and a per-request timeout.
 
 ## LightGBM candidates
 

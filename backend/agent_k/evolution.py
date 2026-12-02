@@ -14,14 +14,16 @@ import json
 import os
 import shutil
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 from openevolve.evaluation_result import EvaluationResult as NativeEvaluationResult
 from pydantic import BaseModel, ConfigDict, Field
 
+from .datasets import DataModality
 from .evaluator import (
+    CandidateEngine,
     CandidateResult,
     CandidateSpec,
     EvaluationRequest,
@@ -36,15 +38,19 @@ __all__ = (
     "EvolutionContext",
     "EvolutionOutcome",
     "EvolutionSettings",
+    "build_system_message",
     "evaluate",
     "evaluate_program",
     "evaluate_stage1",
     "evaluate_stage2",
     "run_evolution",
+    "validate_model_specs",
     "write_seed_program",
 )
 
 _CONTEXT_ENVIRONMENT = "AGENT_K_EVOLUTION_CONTEXT"
+_GUIDANCE_ITEMS: Final[int] = 12
+_GUIDANCE_CHARACTERS: Final[int] = 600
 
 
 class EvolutionSettings(BaseModel):
@@ -57,6 +63,8 @@ class EvolutionSettings(BaseModel):
     model_specs: tuple[str, ...]
     parallel_evaluations: int = Field(default=1, ge=1, le=16)
     evaluation_timeout_seconds: int = Field(default=1200, ge=1)
+    guidance: tuple[str, ...] = ()
+    """Advisory research recommendations; never treated as measured evidence."""
 
 
 class EvolutionContext(BaseModel):
@@ -115,6 +123,52 @@ if __name__ == "__main__":
 ''',
         encoding="utf-8",
     )
+
+
+def build_system_message(
+    spec: CandidateSpec,
+    baseline: EvaluationResult,
+    settings: EvolutionSettings,
+) -> str:
+    """Compose the mutation prompt from the candidate contract and advisory research.
+
+    Args:
+        spec: Validation candidate contract whose engine and problem stay fixed.
+        baseline: Trusted validation score the search must beat.
+        settings: Search settings carrying bounded research guidance.
+
+    Returns:
+        Instructions naming the measured objective, the accepted hyperparameters,
+        and research recommendations labeled as unverified.
+    """
+    direction = "higher" if baseline.direction is MetricDirection.MAXIMIZE else "lower"
+    sections = [
+        "Improve the supplied ML training program using validation feedback. "
+        f"Keep the configured {spec.engine.value} engine and "
+        f"{spec.problem_type.value} problem type fixed. "
+        "Use LightGBM for tree models; evolve actual custom loss gradients and Hessians. "
+        "Preserve the prediction/result artifact contract. No network or hidden labels exist "
+        "in the sandbox. Only fully scored predictions are valid. For enabled Kumo candidates "
+        "keep pretrained weights fixed; vary context, estimators, preprocessing, and blending.",
+        f"Objective: the trusted validation metric is {spec.metric_id.value}; {direction} is "
+        f"better. The baseline scores {baseline.score:.6g} on {baseline.row_count} validation "
+        "rows and is reported back as metric_value. Training data has "
+        f"{spec.train_row_count} rows and {len(spec.feature_columns)} feature columns.",
+        "Contract: set values in the `parameters` dictionary before the spec is rebuilt; "
+        "names outside the accepted set fail validation and score as invalid. "
+        + _hyperparameter_contract(spec.engine, spec.problem_type.modality),
+    ]
+    guidance = [
+        " ".join(item.split())[:_GUIDANCE_CHARACTERS]
+        for item in settings.guidance[:_GUIDANCE_ITEMS]
+        if item.strip()
+    ]
+    if guidance:
+        sections.append(
+            "Unverified research suggestions to test, never to assume: "
+            + " ".join(f"({index}) {item}" for index, item in enumerate(guidance, start=1))
+        )
+    return "\n\n".join(sections)
 
 
 def evaluate_program(program_path: Path, context: EvolutionContext) -> EvaluationResult:
@@ -269,8 +323,7 @@ async def run_evolution(
     from openevolve import OpenEvolve
     from openevolve.config import Config
 
-    if not settings.model_specs:
-        raise ValueError("At least one evolution model must be configured")
+    validate_model_specs(settings.model_specs)
     output = Path(context.workdir) / "native"
     output.mkdir(parents=True, exist_ok=True)
     context_path = Path(context.workdir) / "context.json"
@@ -293,14 +346,7 @@ async def run_evolution(
     config.evaluator.max_retries = 0
     config.evaluator.parallel_evaluations = settings.parallel_evaluations
     config.llm.models = [_model_config(spec) for spec in settings.model_specs]
-    config.prompt.system_message = (
-        "Improve the supplied ML training program using validation feedback. "
-        f"Keep the configured {context.spec.engine.value} engine and problem type fixed. "
-        "Use LightGBM for tree models; evolve actual custom loss gradients and Hessians. "
-        "Preserve the prediction/result artifact contract. No network or hidden labels exist "
-        "in the sandbox. Only fully scored predictions are valid. For enabled Kumo candidates "
-        "keep pretrained weights fixed; vary context, estimators, preprocessing, and blending."
-    )
+    config.prompt.system_message = build_system_message(context.spec, baseline, settings)
     evolver = OpenEvolve(
         initial_program_path=str(initial_program),
         evaluation_file=str(evaluator_file),
@@ -388,6 +434,27 @@ async def run_evolution(
     )
 
 
+def validate_model_specs(specs: Sequence[str]) -> None:
+    """Reject evolution models that cannot be reached before a mission spends its budget.
+
+    Args:
+        specs: Ordered model specifications for the native search.
+
+    Raises:
+        ValueError: No model is configured, a provider is unsupported, or a
+            required provider credential is absent from the environment.
+    """
+    if not specs:
+        raise ValueError("At least one evolution model must be configured")
+    for spec in specs:
+        try:
+            _model_config(spec)
+        except KeyError as exc:
+            raise ValueError(
+                f"Evolution model {spec!r} requires the {exc.args[0]} environment variable"
+            ) from exc
+
+
 async def _publish_new_checkpoints(
     output: Path,
     observed: set[Path],
@@ -412,6 +479,21 @@ def _checkpoint_iteration(path: Path) -> int:
 
 def _quality(score: float, direction: MetricDirection) -> float:
     return score if direction is MetricDirection.MAXIMIZE else -score
+
+
+def _hyperparameter_contract(engine: CandidateEngine, modality: DataModality) -> str:
+    # Engine modules load their ML frameworks, so only the configured one is imported.
+    if modality is DataModality.TABULAR:
+        from .tabular import describe_hyperparameters as describe_tabular
+
+        return describe_tabular(engine)
+    if modality is DataModality.TEXT:
+        from .text import describe_hyperparameters as describe_text
+
+        return describe_text(engine)
+    from .vision import describe_hyperparameters as describe_vision
+
+    return describe_vision()
 
 
 def _model_config(spec: str) -> Any:

@@ -22,7 +22,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
+import logfire
 from pydantic import BaseModel, Field
+from pydantic_ai import ModelSettings, UsageLimits
+from pydantic_ai.exceptions import AgentRunError, FallbackExceptionGroup
 from pydantic_graph import BaseNode, End, GraphRunContext
 
 from .config import Settings, load_settings
@@ -46,16 +49,17 @@ from .evolution import (
     EvolutionSettings,
     evaluate_program,
     run_evolution,
+    validate_model_specs,
     write_seed_program,
 )
-from .hints import profile_training_data
+from .hints import profile_training_data, summarize_profile
 from .kaggle import KaggleAdapter, KaggleSettings
-from .lobbyist import LobbyistDeps, lobbyist_agent
+from .lobbyist import LobbyistDeps, lobbyist_agent, search_candidates
 from .metrics import MetricDirection, MetricId
 from .models import Competition, MissionCriteria, Submission
-from .providers import get_model
+from .providers import resolve_model
 from .sandbox import SandboxLimits, SandboxRequest, run_candidate_sandbox
-from .scientist import ResearchReport, ScientistDeps, scientist_agent
+from .scientist import ResearchReport, ScientistDeps, profile_report, scientist_agent
 from .stores import (
     ArtifactReference,
     ControlAction,
@@ -67,6 +71,8 @@ from .stores import (
 from .tracking import MissionTracker
 
 if TYPE_CHECKING:
+    from pydantic_ai.models import Model
+
     from .runner import WorkerApiClient
 
 __all__ = (
@@ -141,14 +147,15 @@ class MissionContext:
             return
         started = time.monotonic()
         await self.emitter.emit_phase_start(name, [f"Complete {name} using validated evidence"])
-        try:
-            async with asyncio.timeout(self.settings.phase_timeout_seconds):
-                await operation(state)
-        except MissionInterrupted:
-            raise
-        except Exception as exc:
-            await self.emitter.emit_phase_error(name, str(exc), recoverable=False)
-            raise
+        with logfire.span("mission_phase {phase}", phase=name, mission_id=str(state.mission_id)):
+            try:
+                async with asyncio.timeout(self.settings.phase_timeout_seconds):
+                    await operation(state)
+            except MissionInterrupted:
+                raise
+            except Exception as exc:
+                await self.emitter.emit_phase_error(name, str(exc), recoverable=False)
+                raise
         state.phases_completed.append(name)
         await self.emitter.emit_phase_complete(name, True, int((time.monotonic() - started) * 1000))
         await self.checkpoint(state)
@@ -160,10 +167,18 @@ class MissionContext:
             state.competition = await self.adapter.get_competition(self.job.command.competition_id)
             return
         deps = LobbyistDeps(self.adapter, state.criteria)
+        candidates = await search_candidates(deps)
+        if not candidates:
+            raise ValueError("No active competition satisfies the mission criteria")
+        if len(candidates) == 1:
+            state.competition = candidates[0]
+            return
         result = await lobbyist_agent.run(
             state.criteria.model_dump_json(),
             deps=deps,
-            model=get_model(self.settings.model),
+            model=self._agent_model(),
+            model_settings=self._agent_model_settings(),
+            usage_limits=self._agent_usage_limits(),
         )
         state.competition = deps.observed[result.output.competition_id]
 
@@ -182,23 +197,42 @@ class MissionContext:
             self.workdir / "trusted",
         )
         state.manifest, state.splits = manifest, splits
-        training = read_table(
-            Path(splits.validation.candidate_input_root) / splits.validation.manifest.train.path
+        if state.research is not None:
+            return
+        training = await asyncio.to_thread(
+            read_table,
+            Path(splits.validation.candidate_input_root) / splits.validation.manifest.train.path,
         )
         profile = profile_training_data(training)
         deps = ScientistDeps(self.http_client, self.adapter, competition, profile)
-        if state.research is not None:
-            return
-        result = await scientist_agent.run(
-            json.dumps(
+        try:
+            result = await scientist_agent.run(
+                json.dumps(
+                    {
+                        "competition": competition.model_dump(mode="json"),
+                        "problem_type": manifest.problem_type.value,
+                        "profile": summarize_profile(profile),
+                    }
+                ),
+                deps=deps,
+                model=self._agent_model(),
+                model_settings=self._agent_model_settings(),
+                usage_limits=self._agent_usage_limits(),
+            )
+        except (AgentRunError, FallbackExceptionGroup, httpx.HTTPError) as exc:
+            # Research is advisory: measured baselines and evolution do not depend on it.
+            reason = type(exc).__name__
+            logfire.warn("research_agent_unavailable", error_type=reason)
+            await self.emitter.emit(
+                "task-error",
                 {
-                    "competition": competition.model_dump(mode="json"),
-                    "profile": profile.model_dump(),
-                }
-            ),
-            deps=deps,
-            model=get_model(self.settings.model),
-        )
+                    "taskId": "research-agent",
+                    "error": reason,
+                    "message": "Research agent failed; continuing with training-profile guidance",
+                },
+            )
+            state.research = profile_report(profile, reason=reason)
+            return
         state.research = result.output
 
     async def prototype(self, state: MissionState) -> None:
@@ -275,6 +309,7 @@ class MissionContext:
             minimum_iterations=state.criteria.min_evolution_iterations,
             minimum_improvements=state.criteria.min_improvements_required,
             model_specs=state.criteria.evolution_models or (self.settings.model,),
+            guidance=state.research.recommendations if state.research else (),
             parallel_evaluations=self.settings.evaluation_parallelism,
             evaluation_timeout_seconds=self.settings.evaluation_timeout_seconds,
         )
@@ -414,6 +449,15 @@ class MissionContext:
         raise MissionInterrupted(
             action, directive.reason, final_event_sequence=self.tracker.sequence
         )
+
+    def _agent_model(self) -> Model | str:
+        return resolve_model(self.settings.model, *self.settings.fallback_models)
+
+    def _agent_model_settings(self) -> ModelSettings:
+        return ModelSettings(timeout=self.settings.agent_request_timeout_seconds)
+
+    def _agent_usage_limits(self) -> UsageLimits:
+        return UsageLimits(request_limit=self.settings.agent_request_limit)
 
     def _evaluation_context(
         self, state: MissionState, spec: CandidateSpec, *, acceptance: bool = False
@@ -850,6 +894,8 @@ async def run_mission(job: JobLease, client: WorkerApiClient, workdir: Path) -> 
             raise ValueError(
                 "A previous submission may have succeeded; reconcile its receipt before resuming"
             )
+        if "evolution" not in state.phases_completed:
+            validate_model_specs(state.criteria.evolution_models or (settings.model,))
         first: DiscoveryNode | SubmissionNode = (
             SubmissionNode() if state.submission else DiscoveryNode()
         )

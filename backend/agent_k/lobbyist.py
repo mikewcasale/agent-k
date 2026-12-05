@@ -7,6 +7,7 @@ Licensed under the MIT License.
 from __future__ import annotations as _annotations
 
 from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Final
 
@@ -24,6 +25,7 @@ __all__ = (
     "CompetitionSummary",
     "DiscoveryResult",
     "LobbyistDeps",
+    "default_candidate",
     "discover",
     "lobbyist_agent",
     "lobbyist_toolset",
@@ -118,6 +120,31 @@ async def search_candidates(deps: LobbyistDeps) -> list[Competition]:
         if len(found) >= MAX_CANDIDATES:
             break
     return found
+
+
+def default_candidate(candidates: Sequence[Competition]) -> Competition:
+    """Choose among eligible competitions by a stated rule when no model can.
+
+    Args:
+        candidates: Competitions that already satisfy the mission's hard constraints.
+
+    Returns:
+        The competition with the most time remaining, then the larger prize pool,
+        then the lower identifier, so the choice is reproducible.
+
+    Raises:
+        ValueError: No candidate is available.
+    """
+    if not candidates:
+        raise ValueError("No eligible competition is available to select")
+    return min(
+        candidates,
+        key=lambda competition: (
+            -competition.days_remaining,
+            -(competition.prize_pool or 0),
+            competition.id,
+        ),
+    )
 
 
 @lobbyist_toolset.tool

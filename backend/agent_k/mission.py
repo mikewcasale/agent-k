@@ -54,7 +54,7 @@ from .evolution import (
 )
 from .hints import profile_training_data, summarize_profile
 from .kaggle import KaggleAdapter, KaggleSettings
-from .lobbyist import LobbyistDeps, lobbyist_agent, search_candidates
+from .lobbyist import LobbyistDeps, default_candidate, lobbyist_agent, search_candidates
 from .metrics import MetricDirection, MetricId
 from .models import Competition, MissionCriteria, Submission
 from .providers import resolve_model
@@ -187,13 +187,30 @@ class MissionContext:
         if len(candidates) == 1:
             state.competition = candidates[0]
             return
-        result = await lobbyist_agent.run(
-            state.criteria.model_dump_json(),
-            deps=deps,
-            model=self._agent_model(),
-            model_settings=self._agent_model_settings(),
-            usage_limits=self._agent_usage_limits(),
-        )
+        try:
+            result = await lobbyist_agent.run(
+                state.criteria.model_dump_json(),
+                deps=deps,
+                model=self._agent_model(),
+                model_settings=self._agent_model_settings(),
+                usage_limits=self._agent_usage_limits(),
+            )
+        except (AgentRunError, FallbackExceptionGroup, httpx.HTTPError) as exc:
+            # Every candidate already satisfies the hard constraints, so a model
+            # outage narrows the choice to a stated rule instead of ending the mission.
+            reason = type(exc).__name__
+            logfire.warn("discovery_agent_unavailable", error_type=reason)
+            await self.emitter.emit(
+                "task-error",
+                {
+                    "taskId": "discovery-score",
+                    "error": reason,
+                    "message": "Discovery agent failed; selected the eligible competition "
+                    "with the most time remaining",
+                },
+            )
+            state.competition = default_candidate(candidates)
+            return
         state.competition = deps.observed[result.output.competition_id]
 
     async def research(self, state: MissionState) -> None:

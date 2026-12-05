@@ -27,7 +27,7 @@ from agent_k.evolution import (
     validate_model_specs,
 )
 from agent_k.hints import profile_training_data, summarize_profile
-from agent_k.lobbyist import CompetitionSummary, _summarize, lobbyist_agent
+from agent_k.lobbyist import CompetitionSummary, _summarize, default_candidate, lobbyist_agent
 from agent_k.metrics import MetricDirection, MetricId
 from agent_k.models import Competition, CompetitionType, EvaluationMetric
 from agent_k.providers import resolve_model
@@ -96,6 +96,30 @@ def test_competition_summary_bounds_description_for_model_context() -> None:
     assert summary.description is not None and len(summary.description) <= 403
     assert summary.tags == ("finance", "tabular")
     assert summary.days_remaining == 30
+
+
+def test_default_candidate_prefers_time_then_prize_then_identifier() -> None:
+    def competition(slug: str, days: int, prize: int | None) -> Competition:
+        return Competition(
+            id=slug,
+            title=slug,
+            competition_type=CompetitionType.FEATURED,
+            metric=EvaluationMetric.AUC,
+            deadline=datetime.now(UTC) + timedelta(days=days, hours=1),
+            prize_pool=prize,
+        )
+
+    candidates = [
+        competition("short", 10, 100_000),
+        competition("long-small", 40, None),
+        competition("long-b", 40, 50_000),
+        competition("long-a", 40, 50_000),
+    ]
+
+    assert default_candidate(candidates).id == "long-a"
+    assert default_candidate(candidates[:2]).id == "long-small"
+    with pytest.raises(ValueError, match="No eligible"):
+        default_candidate([])
 
 
 def test_citation_matching_ignores_scheme_case_and_trailing_slash() -> None:

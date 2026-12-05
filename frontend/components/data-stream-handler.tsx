@@ -285,7 +285,7 @@ export function DataStreamHandler() {
           case "data-id":
             return {
               ...draftArtifact,
-              documentId: (delta as any).data?.toString?.() ?? "",
+              documentId: delta.data,
               status: "streaming",
             };
 

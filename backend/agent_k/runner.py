@@ -9,12 +9,11 @@ from __future__ import annotations as _annotations
 import argparse
 import asyncio
 import hashlib
-import inspect
 import json
 import os
 import sys
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any, Literal
 
@@ -481,16 +480,22 @@ async def _run_candidate(spec_path: Path, output_path: Path) -> int:
     started = asyncio.get_running_loop().time()
     try:
         modality = spec.problem_type.modality.value
+        run_candidate: Callable[[CandidateSpec, Path, Path], CandidateResult]
         if modality == "tabular":
-            from .tabular import run_candidate
+            from .tabular import run_candidate as run_tabular
+
+            run_candidate = run_tabular
         elif modality == "vision":
-            from .vision import run_candidate
+            from .vision import run_candidate as run_vision
+
+            run_candidate = run_vision
         elif modality == "text":
-            from .text import run_candidate
+            from .text import run_candidate as run_text
+
+            run_candidate = run_text
         else:
             raise ValueError(f"Unsupported candidate modality: {modality}")
-        outcome = run_candidate(spec, input_root=input_root, output_root=output_root)
-        result = await outcome if inspect.isawaitable(outcome) else outcome
+        result = run_candidate(spec, input_root, output_root)
     except Exception as error:
         result = CandidateResult(
             candidate_id=spec.candidate_id,

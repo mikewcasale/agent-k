@@ -102,6 +102,11 @@ from agent_k.evaluator import CandidateSpec
 # EVOLVE-BLOCK-START
 # Tune preprocessing, model parameters, and true LightGBM gradient/Hessian losses.
 # Never use validation labels or emit a claimed metric as a substitute for predictions.
+def engineer_features(train, predict, targets):
+    """Tabular feature engineering over pandas frames; fit every statistic on train only."""
+    return train, predict
+
+
 def main():
     spec = CandidateSpec.model_validate_json(Path("/run/input/spec.json").read_text())
     parameters = dict(spec.hyperparameters)
@@ -110,11 +115,16 @@ def main():
     )
     if spec.problem_type.modality.value == "tabular":
         from agent_k.tabular import run_candidate
-    elif spec.problem_type.modality.value == "vision":
-        from agent_k.vision import run_candidate
+
+        result = run_candidate(
+            spec, Path("/run/input"), Path("/run/output"), transform=engineer_features
+        )
     else:
-        from agent_k.text import run_candidate
-    result = run_candidate(spec, Path("/run/input"), Path("/run/output"))
+        if spec.problem_type.modality.value == "vision":
+            from agent_k.vision import run_candidate
+        else:
+            from agent_k.text import run_candidate
+        result = run_candidate(spec, Path("/run/input"), Path("/run/output"))
     Path("/run/output/result.json").write_text(result.model_dump_json())
 # EVOLVE-BLOCK-END
 

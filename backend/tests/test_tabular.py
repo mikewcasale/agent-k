@@ -21,8 +21,9 @@ from agent_k.evaluator import (
     build_submission_spec,
     evaluate_candidate,
 )
+from agent_k.evolution import write_seed_program
 from agent_k.metrics import MetricId
-from agent_k.tabular import describe_hyperparameters, run_candidate
+from agent_k.tabular import FeatureTransform, describe_hyperparameters, run_candidate
 
 __all__ = ()
 
@@ -154,6 +155,8 @@ def _score(
     frame: pd.DataFrame,
     metric_id: MetricId,
     hyperparameters: dict[str, object],
+    *,
+    transform: FeatureTransform | None = None,
 ) -> tuple[float, dict[str, object], pd.DataFrame]:
     input_root = tmp_path / name
     manifest, labels_path = _write_data(input_root, frame, metric_id.value)
@@ -165,7 +168,7 @@ def _score(
         hyperparameters=hyperparameters,  # type: ignore[arg-type]
     )
     output_root = tmp_path / f"{name}-output"
-    result = run_candidate(spec, input_root, output_root)
+    result = run_candidate(spec, input_root, output_root, transform=transform)
     evaluation = evaluate_candidate(
         EvaluationRequest(
             candidate_result=result,
@@ -272,5 +275,121 @@ def test_fold_count_cannot_exceed_smallest_class(tmp_path: Path) -> None:
 def test_lightgbm_contract_names_every_accepted_hyperparameter() -> None:
     contract = describe_hyperparameters(CandidateEngine.LIGHTGBM)
 
-    for name in ("num_leaves", "folds", "early_stopping_rounds", "smooth_quantile", "min_hessian"):
+    for name in (
+        "num_leaves",
+        "folds",
+        "early_stopping_rounds",
+        "seeds",
+        "target_transform",
+        "scale_pos_weight",
+        "engineer_features",
+        "smooth_quantile",
+        "min_hessian",
+    ):
         assert name in contract
+
+
+def test_rmsle_trains_on_log_targets_by_default_on_real_diabetes(tmp_path: Path) -> None:
+    frame = load_diabetes(as_frame=True).frame
+    raw, _, _ = _score(tmp_path, "raw", frame, MetricId.RMSLE, {"target_transform": "identity"})
+    logarithmic, diagnostics, predictions = _score(tmp_path, "log", frame, MetricId.RMSLE, {})
+    _, unchanged, _ = _score(tmp_path, "rmse", frame, MetricId.RMSE, {})
+
+    assert diagnostics["target_transform"] == "log1p"
+    assert unchanged["target_transform"] == "identity"
+    # Measured on this split: 0.4421 on raw targets, 0.4300 on log1p targets.
+    assert logarithmic < raw
+    assert (predictions["target"] >= 0.0).all()
+
+
+def test_log_target_transform_rejects_targets_at_or_below_minus_one(tmp_path: Path) -> None:
+    frame = load_diabetes(as_frame=True).frame
+    frame["target"] = frame["target"] - 200.0
+
+    with pytest.raises(ValueError, match="above -1"):
+        _score(tmp_path, "negative", frame, MetricId.RMSE, {"target_transform": "log1p"})
+
+
+def test_seed_averaging_fits_distinct_models_on_real_diabetes(tmp_path: Path) -> None:
+    frame = load_diabetes(as_frame=True).frame
+    sampling = {"n_estimators": 40, "subsample": 0.7, "subsample_freq": 1}
+    _, _, single = _score(tmp_path, "single", frame, MetricId.RMSE, sampling)
+    score, diagnostics, averaged = _score(
+        tmp_path, "averaged", frame, MetricId.RMSE, {**sampling, "seeds": 3}
+    )
+
+    assert diagnostics["seeds"] == 3
+    assert not single["target"].equals(averaged["target"])
+    assert 0.0 < score < 75.0
+
+
+def test_seed_program_feature_hook_reproduces_the_unengineered_baseline(tmp_path: Path) -> None:
+    program = tmp_path / "seed.py"
+    write_seed_program(program)
+    namespace: dict[str, object] = {"__name__": "seed"}
+    exec(compile(program.read_text(encoding="utf-8"), str(program), "exec"), namespace)
+    hook = namespace["engineer_features"]
+    frame = load_diabetes(as_frame=True).frame
+
+    _, _, plain = _score(tmp_path, "plain", frame, MetricId.RMSE, {"n_estimators": 30})
+    _, diagnostics, hooked = _score(
+        tmp_path,
+        "hooked",
+        frame,
+        MetricId.RMSE,
+        {"n_estimators": 30},
+        transform=hook,  # type: ignore[arg-type]
+    )
+
+    assert diagnostics["engineered_features"] is True
+    pd.testing.assert_frame_equal(plain, hooked)
+
+
+def test_engineered_features_train_on_real_breast_cancer(tmp_path: Path) -> None:
+    def engineer(
+        train: pd.DataFrame, predict: pd.DataFrame, targets: pd.DataFrame
+    ) -> tuple[pd.DataFrame, pd.DataFrame]:
+        assert list(targets.columns) == ["target"] and len(targets) == len(train)
+        center = train["mean radius"].mean()
+        frames = []
+        for frame in (train, predict):
+            frame = frame.drop(columns=["mean perimeter"])
+            frame["radius_ratio"] = frame["worst radius"] / frame["mean radius"]
+            frame["radius_centered"] = frame["mean radius"] - center
+            frames.append(frame)
+        return frames[0], frames[1]
+
+    score, diagnostics, _ = _score(
+        tmp_path,
+        "engineered",
+        load_breast_cancer(as_frame=True).frame.sample(frac=1.0, random_state=3),
+        MetricId.AUC,
+        {"n_estimators": 50},
+        transform=engineer,
+    )
+
+    assert diagnostics["feature_count"] == 31
+    assert score > 0.95
+
+
+@pytest.mark.parametrize(
+    ("engineer", "message"),
+    [
+        (lambda train, predict, targets: (train.head(10), predict), "keep every"),
+        (lambda train, predict, targets: (train, predict.iloc[:, :3]), "identical"),
+        (lambda train, predict, targets: (train.iloc[:, :0], predict.iloc[:, :0]), "uniquely"),
+        (lambda train, predict, targets: train, "data frames"),
+    ],
+)
+def test_feature_hook_contract_violations_fail_the_candidate(
+    tmp_path: Path, engineer: FeatureTransform, message: str
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        _score(
+            tmp_path,
+            "broken",
+            load_diabetes(as_frame=True).frame,
+            MetricId.RMSE,
+            {"n_estimators": 5},
+            transform=engineer,
+        )

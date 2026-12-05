@@ -43,7 +43,19 @@ LightGBM candidates accept two training-only resampling controls beside the esti
 hyperparameters. `folds` averages one model per fold of the training rows. `early_stopping_rounds`
 stops boosting on held-out training rows; with a single fold the model is refit on every training
 row at the stopped iteration. Neither control reads validation or acceptance rows, and both default
-to the single fixed-length fit used by the baseline.
+to the single fixed-length fit used by the baseline. `seeds` averages models that differ only in
+their random state, which matters once row or column subsampling is enabled.
+
+Regression candidates train on `log1p` targets and invert their predictions when
+`target_transform` is `log1p`. The default, `auto`, selects it for RMSLE only, where squared error
+on log targets is the competition metric; every other metric keeps raw targets.
+
+The seed program defines `engineer_features(train, predict, targets)`, which evolution may rewrite
+to add, replace, or drop feature columns before the engine trains. The candidate fails unless both
+returned frames keep their rows and share identical, uniquely named columns. The hook runs inside
+the sandbox, sees training labels only, and is scored like any other change: on hidden validation
+labels. Because the seed program calls into the candidate image, the image must be rebuilt and
+re-pinned whenever `agent_k.tabular` changes.
 
 Custom regression objectives start boosting from a constant computed on the training target: the
 mean for squared losses, the median for pseudo-Huber and smooth L1, and the configured quantile for

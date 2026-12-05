@@ -35,6 +35,7 @@ from .losses import LossId, LossSpec, build_lightgbm_objective
 from .metrics import MetricId, PredictionKind, metric_spec, prediction_columns
 
 __all__ = (
+    "FeatureTransform",
     "KumoAssetManifest",
     "KumoFile",
     "describe_hyperparameters",
@@ -49,26 +50,48 @@ _KUMO_REPOSITORY: Final[str] = "nvidia/Kumo-Tabular"
 _KUMO_REVISION: Final[str] = "v1.0.1"
 
 _HOLDOUT_FRACTION: Final[float] = 0.15
+_MAX_ENGINEERED_FEATURES: Final[int] = 5_000
 
 _LIGHTGBM_PARAMETERS: Final[frozenset[str]] = frozenset(
     {
         "boosting_type",
+        "cat_l2",
+        "cat_smooth",
+        "class_weight",
+        "colsample_bynode",
         "colsample_bytree",
         "early_stopping_rounds",
+        "extra_trees",
         "folds",
         "learning_rate",
         "max_bin",
+        "max_cat_to_onehot",
         "max_depth",
         "min_child_samples",
+        "min_child_weight",
+        "min_data_per_group",
         "min_split_gain",
         "n_estimators",
         "num_leaves",
+        "path_smooth",
         "reg_alpha",
         "reg_lambda",
+        "scale_pos_weight",
+        "seeds",
         "subsample",
         "subsample_freq",
+        "target_transform",
     }
 )
+
+type FeatureTransform = Callable[
+    [pd.DataFrame, pd.DataFrame, pd.DataFrame], tuple[pd.DataFrame, pd.DataFrame]
+]
+"""Candidate feature engineering over ``(train_features, predict_features, train_targets)``.
+
+Returns the engineered training and prediction features. Both frames keep their
+row order and count and share identical columns. Targets are training labels only.
+"""
 
 
 class KumoFile(BaseModel):
@@ -100,6 +123,8 @@ class _TrainingPlan(BaseModel):
 
     early_stopping_rounds: int = Field(default=0, ge=0, le=1_000)
     folds: int = Field(default=1, ge=1, le=10)
+    seeds: int = Field(default=1, ge=1, le=8)
+    target_transform: Literal["auto", "identity", "log1p"] = "auto"
 
 
 type _Partition = tuple[np.ndarray[Any, Any], np.ndarray[Any, Any] | None]
@@ -128,12 +153,27 @@ def run_candidate(
     spec: CandidateSpec,
     input_root: Path,
     output_root: Path,
+    *,
+    transform: FeatureTransform | None = None,
 ) -> CandidateResult:
-    """Run the selected tabular engine inside an offline candidate sandbox."""
+    """Run the selected tabular engine inside an offline candidate sandbox.
+
+    Args:
+        spec: Candidate contract naming the engine, metric, and hyperparameters.
+        input_root: Mounted candidate inputs; hidden labels are never present.
+        output_root: Directory receiving the prediction artifact.
+        transform: Optional feature engineering applied before the engine trains.
+
+    Returns:
+        Metadata describing the written prediction artifact.
+
+    Raises:
+        ValueError: The engine is unsupported or the transform breaks its contract.
+    """
     if spec.engine is CandidateEngine.LIGHTGBM:
-        return run_lightgbm_candidate(spec, input_root, output_root)
+        return run_lightgbm_candidate(spec, input_root, output_root, transform=transform)
     if spec.engine is CandidateEngine.KUMO:
-        return run_kumo_candidate(spec, input_root, output_root)
+        return run_kumo_candidate(spec, input_root, output_root, transform=transform)
     raise ValueError(f"unsupported tabular engine: {spec.engine.value}")
 
 
@@ -153,9 +193,16 @@ def describe_hyperparameters(engine: CandidateEngine) -> str:
     estimator = sorted(_LIGHTGBM_PARAMETERS - set(_TrainingPlan.model_fields))
     return (
         f"LightGBM estimator hyperparameters: {', '.join(estimator)}. "
-        f"Training-only resampling (JSON schema): {hyperparameter_schema(_TrainingPlan)}; "
-        "folds >= 2 averages one model per fold, and early_stopping_rounds > 0 stops on "
-        "held-out training rows. "
+        f"Training plan (JSON schema): {hyperparameter_schema(_TrainingPlan)}; "
+        "folds >= 2 averages one model per fold, early_stopping_rounds > 0 stops on "
+        "held-out training rows, and seeds >= 2 averages models that differ only in "
+        "random_state, which helps once subsample or colsample_bytree is below 1. "
+        "target_transform applies to regression: log1p trains on log1p(target) and "
+        "inverts predictions, and auto selects it for rmsle only. "
+        "Feature engineering: engineer_features(train, predict, targets) may add, replace, "
+        "or drop feature columns; it must return both frames with identical columns and "
+        "unchanged row order, fit every statistic on train only, and treat targets as "
+        "training labels. "
         f"Optional custom objective under the 'loss' key (JSON schema): "
         f"{hyperparameter_schema(LossSpec)}; classification requires binary_log_loss or "
         "multiclass_log_loss to match the class count. Regression objectives start from a "
@@ -167,11 +214,15 @@ def run_lightgbm_candidate(
     spec: CandidateSpec,
     input_root: Path,
     output_root: Path,
+    *,
+    transform: FeatureTransform | None = None,
 ) -> CandidateResult:
     """Train LightGBM models and emit metric-appropriate predictions."""
     started = time.monotonic()
     bundle = load_candidate_dataset(spec, input_root)
-    prediction_frame, categorical_count, loss, training = _lightgbm_prediction_frame(spec, bundle)
+    prediction_frame, categorical_count, loss, training = _lightgbm_prediction_frame(
+        spec, bundle, transform
+    )
     diagnostics: dict[str, JsonValue] = {
         "engine": CandidateEngine.LIGHTGBM.value,
         "custom_loss": loss.loss_id.value if loss is not None else None,
@@ -191,10 +242,10 @@ def run_lightgbm_candidate(
 def _lightgbm_prediction_frame(
     spec: CandidateSpec,
     bundle: DatasetBundle,
+    transform: FeatureTransform | None = None,
 ) -> tuple[pd.DataFrame, int, LossSpec | None, dict[str, JsonValue]]:
     train_features, predict_features, categorical = _prepare_lightgbm_features(
-        bundle.train_features,
-        bundle.predict_features,
+        *_engineer_features(bundle, transform)
     )
     parameters, loss, plan = _lightgbm_parameters(spec)
     best_iterations: list[int] = []
@@ -230,9 +281,14 @@ def _lightgbm_prediction_frame(
     prediction_frame = pd.DataFrame({column: outputs[column] for column in columns})
     training: dict[str, JsonValue] = {
         "folds": plan.folds,
+        "seeds": plan.seeds,
         "early_stopping_rounds": plan.early_stopping_rounds,
         "best_iterations": cast("list[JsonValue]", best_iterations),
+        "feature_count": len(train_features.columns),
+        "engineered_features": transform is not None,
     }
+    if spec.problem_type.task is TaskKind.REGRESSION:
+        training["target_transform"] = _target_transform(spec, plan)
     return prediction_frame, len(categorical), loss, training
 
 
@@ -240,6 +296,8 @@ def run_kumo_candidate(
     spec: CandidateSpec,
     input_root: Path,
     output_root: Path,
+    *,
+    transform: FeatureTransform | None = None,
 ) -> CandidateResult:
     """Run offline pretrained Kumo Tabular inference with eight estimators by default."""
     started = time.monotonic()
@@ -248,7 +306,9 @@ def run_kumo_candidate(
         raise ValueError("Kumo Tabular supports exactly one target")
     config = _KumoConfig.model_validate(spec.hyperparameters)
     _configure_offline_huggingface(spec, input_root, config)
-    if len(spec.feature_columns) > 500:
+    train_features, predict_features = _engineer_features(bundle, transform)
+    features = [str(column) for column in train_features.columns]
+    if len(features) > 500:
         raise ValueError("Kumo candidates support at most 500 feature columns")
 
     try:
@@ -266,9 +326,13 @@ def run_kumo_candidate(
         torch.set_num_threads(config.cpu_threads)
 
     target = spec.target_columns[0]
-    context = _sample_kumo_context(bundle.train, spec, config)
-    context_frame = context.loc[:, [*spec.feature_columns, target]].copy()
-    query_frame = bundle.predict.loc[:, list(spec.feature_columns)].copy()
+    training = pd.concat(
+        (train_features.reset_index(drop=True), bundle.train[[target]].reset_index(drop=True)),
+        axis=1,
+    )
+    context = _sample_kumo_context(training, spec, config)
+    context_frame = context.loc[:, [*features, target]].copy()
+    query_frame = predict_features.loc[:, features].reset_index(drop=True)
     if spec.problem_type.task is TaskKind.CLASSIFICATION:
         context_frame[target] = context_frame[target].astype("string")
         query_frame[target] = pd.Series(
@@ -326,7 +390,7 @@ def run_kumo_candidate(
                 "hyperparameters": _kumo_lightgbm_parameters(spec, config),
             }
         )
-        lightgbm_frame, _, _, _ = _lightgbm_prediction_frame(lightgbm_spec, bundle)
+        lightgbm_frame, _, _, _ = _lightgbm_prediction_frame(lightgbm_spec, bundle, transform)
         prediction_frame = _blend_prediction_frames(
             prediction_frame,
             lightgbm_frame,
@@ -352,6 +416,37 @@ def run_kumo_candidate(
         output_root,
         started=started,
         diagnostics=diagnostics,
+    )
+
+
+def _engineer_features(
+    bundle: DatasetBundle,
+    transform: FeatureTransform | None,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Apply candidate feature engineering and enforce its row and column contract."""
+    train, predict = bundle.train_features, bundle.predict_features
+    if transform is None:
+        return train, predict
+    engineered = transform(train.copy(), predict.copy(), bundle.train_targets.copy())
+    if (
+        not isinstance(engineered, tuple)
+        or len(engineered) != 2
+        or not all(isinstance(frame, pd.DataFrame) for frame in engineered)
+    ):
+        raise ValueError("engineer_features must return (train, predict) data frames")
+    engineered_train, engineered_predict = engineered
+    if len(engineered_train) != len(train) or len(engineered_predict) != len(predict):
+        raise ValueError("engineer_features must keep every training and prediction row")
+    columns = [str(column) for column in engineered_train.columns]
+    if columns != [str(column) for column in engineered_predict.columns]:
+        raise ValueError("engineer_features must return identical train and predict columns")
+    if not columns or len(set(columns)) != len(columns):
+        raise ValueError("engineer_features must return uniquely named feature columns")
+    if len(columns) > _MAX_ENGINEERED_FEATURES:
+        raise ValueError(f"engineer_features returned over {_MAX_ENGINEERED_FEATURES} columns")
+    return (
+        engineered_train.set_axis(columns, axis=1).reset_index(drop=True),
+        engineered_predict.set_axis(columns, axis=1).reset_index(drop=True),
     )
 
 
@@ -550,6 +645,7 @@ def _fit_lightgbm_classifier(
         metric,
         predict_probabilities,
         best_iterations,
+        seed=spec.seed,
     )
     kind = metric_spec(spec.metric_id).prediction_kind
     columns = prediction_columns(spec.metric_id, spec.target_columns, labels)
@@ -576,11 +672,16 @@ def _fit_lightgbm_regressors(
         parameters["objective"] = build_lightgbm_objective(loss)
     metric = _regression_metric(absolute=spec.metric_id is MetricId.MAE)
     partitions = _partitions(len(train), plan, spec.seed, strata=None)
+    logarithmic = _target_transform(spec, plan) == "log1p"
     outputs: dict[str, np.ndarray[Any, Any]] = {}
     for target in spec.target_columns:
         values = pd.to_numeric(targets[target], errors="raise").to_numpy(dtype=np.float64)
         if not np.isfinite(values).all():
             raise ValueError(f"training target contains non-finite values: {target}")
+        if logarithmic:
+            if values.min() <= -1.0:
+                raise ValueError(f"log1p target transform requires targets above -1: {target}")
+            values = np.log1p(values)
         prediction = _fit_lightgbm_ensemble(
             lambda overrides: lgb.LGBMRegressor(**{**parameters, **overrides}),
             train,
@@ -591,8 +692,11 @@ def _fit_lightgbm_regressors(
             metric,
             lambda model: np.asarray(model.predict(predict), dtype=np.float64),
             best_iterations,
+            seed=spec.seed,
             center=_regression_center(loss),
         )
+        if logarithmic:
+            prediction = np.expm1(prediction)
         if spec.metric_id is MetricId.RMSLE:
             prediction = np.maximum(prediction, 0.0)
         outputs[target] = prediction
@@ -641,9 +745,10 @@ def _fit_lightgbm_ensemble(
     predict: Callable[[lgb.LGBMModel], np.ndarray[Any, Any]],
     best_iterations: list[int],
     *,
+    seed: int,
     center: Callable[[np.ndarray[Any, Any]], float] | None = None,
 ) -> np.ndarray[Any, Any]:
-    """Average fold models, or refit on every row at the early-stopped iteration."""
+    """Average fold and seed models, or refit on every row at the early-stopped iteration."""
     predictions: list[np.ndarray[Any, Any]] = []
 
     def fit(
@@ -666,18 +771,27 @@ def _fit_lightgbm_ensemble(
         return offset
 
     everything = np.arange(len(train))
-    for fit_rows, holdout_rows in partitions:
-        model = build({})
-        stopping = holdout_rows is not None and plan.early_stopping_rounds > 0
-        offset = fit(model, fit_rows, holdout_rows if stopping else None)
-        if stopping:
-            best = int(model.best_iteration_ or model.n_estimators_)
-            best_iterations.append(best)
-            if plan.folds == 1:
-                model = build({"n_estimators": best})
-                offset = fit(model, everything, None)
-        predictions.append(predict(model) + offset)
+    for member in range(plan.seeds):
+        seeded = {"random_state": seed + member} if member else {}
+        for fit_rows, holdout_rows in partitions:
+            model = build(seeded)
+            stopping = holdout_rows is not None and plan.early_stopping_rounds > 0
+            offset = fit(model, fit_rows, holdout_rows if stopping else None)
+            if stopping:
+                best = int(model.best_iteration_ or model.n_estimators_)
+                best_iterations.append(best)
+                if plan.folds == 1:
+                    model = build({**seeded, "n_estimators": best})
+                    offset = fit(model, everything, None)
+            predictions.append(predict(model) + offset)
     return np.mean(predictions, axis=0)
+
+
+def _target_transform(spec: CandidateSpec, plan: _TrainingPlan) -> Literal["identity", "log1p"]:
+    """Resolve the regression target scale; RMSLE is squared error on log1p targets."""
+    if plan.target_transform == "auto":
+        return "log1p" if spec.metric_id is MetricId.RMSLE else "identity"
+    return plan.target_transform
 
 
 def _regression_center(loss: LossSpec | None) -> Callable[[np.ndarray[Any, Any]], float] | None:

@@ -14,8 +14,10 @@ from pydantic import BaseModel, ConfigDict, Field
 from pydantic_ai import Agent, ModelRetry, RunContext
 from pydantic_ai.toolsets import FunctionToolset
 
+from .events import EventEmitter
 from .interfaces import PlatformAdapter
 from .models import Competition, MissionCriteria
+from .tracking import ReportedToolset, ToolTask
 
 __all__ = (
     "MAX_CANDIDATES",
@@ -48,6 +50,8 @@ class LobbyistDeps:
     observed: dict[str, Competition] = field(default_factory=dict)
     skipped: Counter[str] = field(default_factory=Counter)
     """Otherwise eligible competitions AGENT-K cannot enter, counted by reason."""
+    emitter: EventEmitter | None = None
+    """Mission event stream that receives tool activity, when one is attached."""
 
 
 class DiscoveryResult(BaseModel):
@@ -128,7 +132,11 @@ lobbyist_agent: Agent[LobbyistDeps, DiscoveryResult] = Agent(
     deps_type=LobbyistDeps,
     output_type=DiscoveryResult,
     instructions=LOBBYIST_SYSTEM_PROMPT,
-    toolsets=[lobbyist_toolset],
+    toolsets=[
+        ReportedToolset(
+            lobbyist_toolset, tasks={"discover": ToolTask("discovery-search", "kaggle_mcp")}
+        )
+    ],
     name="lobbyist",
     retries=2,
     output_retries=4,

@@ -174,7 +174,7 @@ class MissionContext:
                 )
             state.competition = competition
             return
-        deps = LobbyistDeps(self.adapter, state.criteria)
+        deps = LobbyistDeps(self.adapter, state.criteria, emitter=self.emitter)
         candidates = await search_candidates(deps)
         if not candidates:
             skipped = "; ".join(
@@ -218,7 +218,9 @@ class MissionContext:
             Path(splits.validation.candidate_input_root) / splits.validation.manifest.train.path,
         )
         profile = profile_training_data(training)
-        deps = ScientistDeps(self.http_client, self.adapter, competition, profile)
+        deps = ScientistDeps(
+            self.http_client, self.adapter, competition, profile, emitter=self.emitter
+        )
         try:
             result = await scientist_agent.run(
                 json.dumps(

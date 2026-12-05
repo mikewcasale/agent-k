@@ -16,10 +16,12 @@ from pydantic import BaseModel, ConfigDict, Field, HttpUrl
 from pydantic_ai import Agent, ModelRetry, RunContext
 from pydantic_ai.toolsets import FunctionToolset
 
+from .events import EventEmitter
 from .exceptions import AgentKError
 from .hints import DatasetProfile
 from .interfaces import PlatformAdapter
 from .models import Competition, CompetitionPage, LeaderboardEntry
+from .tracking import ReportedToolset, ToolTask
 
 __all__ = (
     "ResearchFinding",
@@ -81,6 +83,8 @@ class ScientistDeps:
     observed_urls: set[str] = field(default_factory=set)
     observed_pages: dict[str, str] = field(default_factory=dict)
     """Competition page text returned to the model, keyed by page name."""
+    emitter: EventEmitter | None = None
+    """Mission event stream that receives tool activity, when one is attached."""
 
 
 class _Paper(BaseModel):
@@ -170,7 +174,16 @@ scientist_agent: Agent[ScientistDeps, ResearchReport] = Agent(
     deps_type=ScientistDeps,
     output_type=ResearchReport,
     instructions=SCIENTIST_SYSTEM_PROMPT,
-    toolsets=[scientist_toolset],
+    toolsets=[
+        ReportedToolset(
+            scientist_toolset,
+            tasks={
+                "competition_pages": ToolTask("research-leaderboard", "kaggle_mcp"),
+                "leaderboard": ToolTask("research-leaderboard", "kaggle_mcp"),
+                "search_papers": ToolTask("research-techniques", "web_search"),
+            },
+        )
+    ],
     name="scientist",
     retries=2,
     output_retries=4,

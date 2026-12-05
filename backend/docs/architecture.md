@@ -37,6 +37,12 @@ Discovery and research resolve `AGENT_K_MODEL` followed by `AGENT_K_FALLBACK_MOD
 ordered chain. A later model is used only after a provider API failure, and every run is bounded by
 a request limit and a per-request timeout.
 
+Each agent's tools run inside a reporting toolset that emits `tool-start` followed by `tool-result`
+or `tool-error` against the browser's task plan. The events carry bounded previews of arguments and
+results, never full tool output, and a tool still runs when an event cannot be delivered. Research
+reads the competition's published evaluation, rules, and data pages before the leaderboard and
+papers; it may report external data as allowed only by quoting an observed page verbatim.
+
 ## LightGBM candidates
 
 LightGBM candidates accept two training-only resampling controls beside the estimator

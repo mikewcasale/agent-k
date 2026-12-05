@@ -12,7 +12,14 @@ import httpx
 import pytest
 from pydantic import SecretStr
 
-from agent_k.kaggle import KaggleAuth, KaggleSettings, parse_metric, validate_slug
+from agent_k.kaggle import (
+    KaggleAuth,
+    KaggleSettings,
+    _plain_text,
+    _SubmissionPayload,
+    parse_metric,
+    validate_slug,
+)
 from agent_k.models import EvaluationMetric, MissionCriteria
 
 __all__ = ()
@@ -81,3 +88,37 @@ def test_legacy_credentials_use_basic_authentication() -> None:
 
     expected = base64.b64encode(b"competitor:legacy-key").decode()
     assert request.headers["Authorization"] == f"Basic {expected}"
+
+
+@pytest.mark.parametrize(
+    ("fields", "state", "score"),
+    [
+        ({"status": "PENDING", "publicScore": ""}, "pending", None),
+        ({"status": "COMPLETE", "publicScore": "0.78229"}, "complete", 0.78229),
+        ({"status": "SubmissionStatus.COMPLETE", "publicScore": "0.5"}, "complete", 0.5),
+        ({"status": "SUBMISSION_STATUS_ERROR"}, "error", None),
+        ({"status": 1, "publicScore": 0.5}, "complete", 0.5),
+        ({"hasPublicScore": True, "publicScore": 0.91}, "complete", 0.91),
+        ({"errorDescription": "Wrong number of rows"}, "error", None),
+        ({"publicScore": "nan"}, "pending", None),
+        ({}, "pending", None),
+    ],
+)
+def test_submission_state_follows_current_and_legacy_response_fields(
+    fields: dict[str, object], state: str, score: float | None
+) -> None:
+    payload = _SubmissionPayload.model_validate({"ref": 41, "fileName": "submission.csv", **fields})
+
+    assert payload.state() == state
+    assert payload.publicScore == score
+
+
+def test_page_markup_reduces_to_bounded_visible_text() -> None:
+    text = _plain_text(
+        "<h2>Rules</h2><script>track()</script><p>External data:&nbsp;<b>not</b> allowed.</p>"
+        + "<p>filler</p>" * 5_000
+    )
+
+    assert text.startswith("Rules External data: not allowed.")
+    assert "track()" not in text
+    assert len(text) <= 6_003

@@ -24,7 +24,7 @@ from agent_k.lobbyist import CompetitionSummary, _summarize, lobbyist_agent
 from agent_k.metrics import MetricDirection, MetricId
 from agent_k.models import Competition, CompetitionType, EvaluationMetric
 from agent_k.providers import resolve_model
-from agent_k.scientist import _normalize_url, profile_report, scientist_agent
+from agent_k.scientist import _normalize_url, _quotes_observed_page, profile_report, scientist_agent
 
 __all__ = ()
 
@@ -96,6 +96,16 @@ def test_citation_matching_ignores_scheme_case_and_trailing_slash() -> None:
         "https://ArXiv.org/abs/2301.00001v1/"
     )
     assert _normalize_url("https://arxiv.org/abs/1") != _normalize_url("https://arxiv.org/abs/2")
+
+
+def test_external_data_claim_requires_a_verbatim_observed_rule() -> None:
+    pages = {"rules": "You may use external data\n that is publicly   available at no cost."}
+
+    assert _quotes_observed_page("external data that is PUBLICLY available", pages)
+    assert not _quotes_observed_page("External data is permitted by the host.", pages)
+    assert not _quotes_observed_page("external data", pages)
+    assert not _quotes_observed_page(None, pages)
+    assert not _quotes_observed_page("external data that is publicly available", {})
 
 
 def test_profile_summary_stays_bounded_for_real_training_tables() -> None:

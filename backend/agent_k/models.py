@@ -18,6 +18,7 @@ from .types import CompetitionId, MetricDirection
 
 __all__ = (
     "Competition",
+    "CompetitionPage",
     "CompetitionType",
     "EvaluationMetric",
     "LeaderboardEntry",
@@ -102,6 +103,16 @@ class Competition(BaseModel):
         default_factory=frozenset, description="Competition tags/categories"
     )
     url: str | None = Field(default=None, description="Full URL to competition page")
+    code_submission_only: bool = Field(
+        default=False, description="Whether only notebook submissions are accepted"
+    )
+    submissions_disabled: bool = Field(
+        default=False, description="Whether the host has closed submissions"
+    )
+    entered: bool | None = Field(
+        default=None,
+        description="Whether the authenticated account accepted the rules, when reported",
+    )
 
     @field_validator("deadline")
     @classmethod
@@ -123,6 +134,14 @@ class Competition(BaseModel):
         """Days until deadline (negative if passed)."""
         delta = self.deadline - datetime.now(UTC)
         return delta.days
+
+
+class CompetitionPage(BaseModel):
+    """Bounded plain text of one published competition page."""
+
+    model_config = ConfigDict(frozen=True)
+    name: str = Field(..., min_length=1, description="Page name, such as rules or evaluation")
+    content: str = Field(..., description="Page text with markup removed")
 
 
 class LeaderboardEntry(BaseModel):

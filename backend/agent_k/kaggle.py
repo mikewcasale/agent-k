@@ -10,19 +10,22 @@ import asyncio
 import base64
 import csv
 import io
+import math
 import re
 import zipfile
 from collections.abc import AsyncIterator, Generator
 from dataclasses import dataclass, field
 from datetime import datetime
+from html.parser import HTMLParser
 from pathlib import Path
-from typing import Any, Final, Literal, Self
+from typing import Annotated, Any, Final, Literal, Self
 from urllib.parse import quote, urlparse
 
 import httpx
 from pydantic import (
     AliasChoices,
     BaseModel,
+    BeforeValidator,
     ConfigDict,
     Field,
     SecretStr,
@@ -39,12 +42,21 @@ from .exceptions import (
     RateLimitError,
     SubmissionError,
 )
-from .models import Competition, CompetitionType, EvaluationMetric, LeaderboardEntry, Submission
+from .models import (
+    Competition,
+    CompetitionPage,
+    CompetitionType,
+    EvaluationMetric,
+    LeaderboardEntry,
+    Submission,
+)
 
 __all__ = ("KaggleAdapter", "KaggleAuth", "KaggleSettings", "parse_metric", "validate_slug")
 
 _TITLE_LIMIT: Final[int] = 500
 _DESCRIPTION_LIMIT: Final[int] = 10_000
+_PAGE_LIMIT: Final[int] = 20
+_PAGE_CHARACTERS: Final[int] = 6_000
 _RETRYABLE_STATUSES: Final[frozenset[int]] = frozenset({429, 500, 502, 503, 504})
 _LISTING: Final[TypeAdapter[list[dict[str, Any]]]] = TypeAdapter(list[dict[str, Any]])
 
@@ -101,6 +113,22 @@ class KaggleAuth(httpx.Auth):
         yield request
 
 
+def _parse_score(value: Any) -> Any:
+    """Read a score Kaggle sends as a number or a string that is empty when unscored."""
+    if isinstance(value, str):
+        value = value.strip() or None
+    if value is None:
+        return None
+    try:
+        score = float(value)
+    except (TypeError, ValueError):
+        return None
+    return score if math.isfinite(score) else None
+
+
+type _Score = Annotated[float | None, BeforeValidator(_parse_score)]
+
+
 class _CompetitionPayload(BaseModel):
     model_config = ConfigDict(extra="ignore")
     ref: str
@@ -114,6 +142,9 @@ class _CompetitionPayload(BaseModel):
     maxDailySubmissions: int = 5
     tags: list[str | _TagPayload] = Field(default_factory=list)
     url: str | None = None
+    isKernelsSubmissionsOnly: bool = False
+    submissionsDisabled: bool = False
+    userHasEntered: bool | None = None
 
 
 class _TagPayload(BaseModel):
@@ -141,12 +172,49 @@ class _SubmissionReceipt(BaseModel):
 
 
 class _SubmissionPayload(BaseModel):
+    """One submission as Kaggle reports it, across current and legacy response shapes.
+
+    Current responses carry a ``status`` name and scores as strings that are empty
+    until evaluation finishes. Legacy responses flag a score with ``hasPublicScore``.
+    """
+
+    model_config = ConfigDict(extra="ignore")
     ref: str | int
-    fileName: str
+    fileName: str = ""
+    status: str | int | None = None
     hasPublicScore: bool = False
-    publicScore: float | None = None
-    privateScore: float | None = None
+    publicScore: _Score = None
+    privateScore: _Score = None
     errorDescription: str | None = None
+
+    def state(self) -> Literal["pending", "complete", "error"]:
+        """Report a terminal state only when Kaggle states one."""
+        if isinstance(self.status, int):
+            name = {1: "complete", 2: "error"}.get(self.status, "pending")
+        else:
+            name = (self.status or "").replace(".", "_").rsplit("_", maxsplit=1)[-1].lower()
+        if self.errorDescription or name == "error":
+            return "error"
+        if name == "complete" or self.hasPublicScore or self.publicScore is not None:
+            return "complete"
+        return "pending"
+
+
+class _SubmissionLimits(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    numAllowedNow: int = Field(ge=0)
+
+
+class _PagePayload(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    name: str = Field(min_length=1, max_length=200)
+    content: str = ""
+    isPublished: bool = True
+
+
+class _PageListing(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    pages: list[_PagePayload] = Field(default_factory=list)
 
 
 class _LeaderboardRow(BaseModel):
@@ -230,8 +298,20 @@ class KaggleAdapter:
                 return
 
     async def get_competition(self, competition_id: str) -> Competition:
-        """Fetch exact metadata; unsupported or unknown metrics fail closed."""
+        """Fetch exact metadata; unsupported or unknown metrics fail closed.
+
+        The direct lookup is tried first. A listing search remains the fallback for
+        accounts or deployments where the lookup is unavailable.
+        """
         slug = validate_slug(competition_id)
+        direct = await self._request("GET", f"/competitions/get/{slug}")
+        if direct.status_code == 200:
+            try:
+                payload = _CompetitionPayload.model_validate(direct.json())
+            except ValueError:
+                payload = None
+            if payload is not None and validate_slug(payload.ref) == slug:
+                return _parse_competition(payload)
         response = await self._request("GET", "/competitions/list", params={"search": slug})
         response.raise_for_status()
         for item in _listing_items(response, "competitions"):
@@ -281,6 +361,50 @@ class KaggleAdapter:
                 # Teams without a parseable public score are omitted, never estimated.
                 continue
         return entries
+
+    async def get_competition_pages(self, competition_id: str) -> list[CompetitionPage]:
+        """Read the published rules, evaluation, and data pages as bounded plain text.
+
+        Args:
+            competition_id: Competition slug or canonical URL.
+
+        Returns:
+            Published pages with markup removed, each truncated for model context.
+
+        Raises:
+            CompetitionRulesNotAcceptedError: Kaggle requires accepting the rules first.
+            httpx.HTTPStatusError: Kaggle rejects the request.
+        """
+        slug = validate_slug(competition_id)
+        response = await self._request("GET", f"/competitions/{slug}/pages")
+        self._check_rules(response, slug)
+        response.raise_for_status()
+        body = response.json()
+        listing = _PageListing.model_validate({"pages": body} if isinstance(body, list) else body)
+        return [
+            CompetitionPage(name=page.name, content=_plain_text(page.content))
+            for page in listing.pages[:_PAGE_LIMIT]
+            if page.isPublished and page.content.strip()
+        ]
+
+    async def get_submission_allowance(self, competition_id: str) -> int | None:
+        """Report how many more submissions Kaggle accepts today, when it says so.
+
+        Args:
+            competition_id: Competition slug or canonical URL.
+
+        Returns:
+            The remaining allowance, or ``None`` when Kaggle does not report one.
+            An unknown allowance is never treated as exhausted.
+        """
+        slug = validate_slug(competition_id)
+        response = await self._request("GET", f"/competitions/{slug}/submissions/limits")
+        if response.status_code != 200:
+            return None
+        try:
+            return _SubmissionLimits.model_validate(response.json()).numAllowedNow
+        except ValueError:
+            return None
 
     async def download_data(self, competition_id: str, destination: str) -> list[str]:
         """Download files beneath a private destination using atomic replacement."""
@@ -355,19 +479,18 @@ class KaggleAdapter:
         response = await self._request("GET", f"/competitions/submissions/list/{slug}")
         response.raise_for_status()
         for raw in _listing_items(response, "submissions"):
-            item = _SubmissionPayload.model_validate(raw)
+            try:
+                item = _SubmissionPayload.model_validate(raw)
+            except ValidationError:
+                # One malformed row must not hide the receipt being reconciled.
+                continue
             if str(item.ref) != submission_id:
                 continue
-            status: Literal["pending", "complete", "error"] = "pending"
-            if item.errorDescription:
-                status = "error"
-            elif item.hasPublicScore:
-                status = "complete"
             return Submission(
                 id=submission_id,
                 competition_id=slug,
                 file_name=item.fileName,
-                status=status,
+                status=item.state(),
                 public_score=item.publicScore,
                 private_score=item.privateScore,
                 error_message=item.errorDescription,
@@ -469,6 +592,38 @@ def _listing_items(response: httpx.Response, key: str) -> list[dict[str, Any]]:
     return _LISTING.validate_python(body)
 
 
+class _TextExtractor(HTMLParser):
+    """Collect visible text, dropping script and style content."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.parts: list[str] = []
+        self._hidden = 0
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in {"script", "style"}:
+            self._hidden += 1
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in {"script", "style"} and self._hidden:
+            self._hidden -= 1
+
+    def handle_data(self, data: str) -> None:
+        if not self._hidden:
+            self.parts.append(data)
+
+
+def _plain_text(content: str) -> str:
+    """Reduce page markup to whitespace-normalized text bounded for model context."""
+    extractor = _TextExtractor()
+    extractor.feed(content)
+    extractor.close()
+    text = " ".join(" ".join(extractor.parts).split())
+    if len(text) > _PAGE_CHARACTERS:
+        return text[:_PAGE_CHARACTERS].rstrip() + "..."
+    return text
+
+
 def _retry_delay(response: httpx.Response, attempt: int) -> float:
     """Honor a numeric ``Retry-After`` up to one minute, else back off exponentially."""
     raw = response.headers.get("Retry-After", "")
@@ -542,4 +697,7 @@ def _parse_competition(payload: _CompetitionPayload) -> Competition:
         max_daily_submissions=payload.maxDailySubmissions,
         tags=tags,
         url=payload.url,
+        code_submission_only=payload.isKernelsSubmissionsOnly,
+        submissions_disabled=payload.submissionsDisabled,
+        entered=payload.userHasEntered,
     )

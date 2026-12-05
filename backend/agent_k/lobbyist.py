@@ -6,6 +6,7 @@ Licensed under the MIT License.
 
 from __future__ import annotations as _annotations
 
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Final
 
@@ -45,6 +46,8 @@ class LobbyistDeps:
     platform_adapter: PlatformAdapter
     criteria: MissionCriteria
     observed: dict[str, Competition] = field(default_factory=dict)
+    skipped: Counter[str] = field(default_factory=Counter)
+    """Otherwise eligible competitions AGENT-K cannot enter, counted by reason."""
 
 
 class DiscoveryResult(BaseModel):
@@ -81,6 +84,10 @@ async def search_candidates(deps: LobbyistDeps) -> list[Competition]:
 
     Returns:
         At most ``MAX_CANDIDATES`` competitions, each recorded in ``deps.observed``.
+
+    Competitions that accept only notebook submissions, have closed submissions, or
+    whose rules the account has not accepted are counted in ``deps.skipped``: a
+    mission there could neither download data nor submit a prediction file.
     """
     criteria = deps.criteria
     found: list[Competition] = []
@@ -95,6 +102,12 @@ async def search_candidates(deps: LobbyistDeps) -> list[Competition]:
         if criteria.exclude_domains & competition.tags:
             continue
         if criteria.target_domains and not criteria.target_domains & competition.tags:
+            continue
+        if competition.code_submission_only or competition.submissions_disabled:
+            deps.skipped["file submissions are not accepted"] += 1
+            continue
+        if competition.entered is False:
+            deps.skipped["the competition rules have not been accepted"] += 1
             continue
         found.append(competition)
         deps.observed[competition.id] = competition

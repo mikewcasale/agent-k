@@ -164,12 +164,26 @@ class MissionContext:
         """Select an observed competition or resolve the explicitly supplied slug."""
         await self.adapter.authenticate()
         if self.job.command.competition_id:
-            state.competition = await self.adapter.get_competition(self.job.command.competition_id)
+            competition = await self.adapter.get_competition(self.job.command.competition_id)
+            if self._submission_enabled(state) and (
+                competition.code_submission_only or competition.submissions_disabled
+            ):
+                raise ValueError(
+                    f"{competition.id} accepts no prediction-file submissions; "
+                    "disable submission or choose another competition"
+                )
+            state.competition = competition
             return
         deps = LobbyistDeps(self.adapter, state.criteria)
         candidates = await search_candidates(deps)
         if not candidates:
-            raise ValueError("No active competition satisfies the mission criteria")
+            skipped = "; ".join(
+                f"{count} excluded because {reason}" for reason, count in deps.skipped.items()
+            )
+            raise ValueError(
+                "No active competition satisfies the mission criteria"
+                + (f" ({skipped})" if skipped else "")
+            )
         if len(candidates) == 1:
             state.competition = candidates[0]
             return
@@ -347,7 +361,7 @@ class MissionContext:
             state.submission_sha256 = _digest(artifact)
             state.submission_state = "prepared"
             await self.checkpoint(state)
-        if not (self.settings.allow_submissions and state.criteria.allow_submission):
+        if not self._submission_enabled(state):
             state.submission_state = "disabled"
             return
         if state.evolution is None:
@@ -356,6 +370,11 @@ class MissionContext:
             raise ValueError("Minimum evolution iteration requirement was not met")
         if state.evolution.improvements < state.criteria.min_improvements_required:
             raise ValueError("Minimum validated improvement requirement was not met")
+        if await self.adapter.get_submission_allowance(_competition(state).id) == 0:
+            # The artifact stays prepared, so a later resume submits it unchanged.
+            raise ValueError(
+                "Kaggle reports no submissions remaining today; resume after the limit resets"
+            )
         state.submission_state = "uncertain"
         await self.checkpoint(state)
         state.submission = await self.adapter.submit(
@@ -449,6 +468,9 @@ class MissionContext:
         raise MissionInterrupted(
             action, directive.reason, final_event_sequence=self.tracker.sequence
         )
+
+    def _submission_enabled(self, state: MissionState) -> bool:
+        return self.settings.allow_submissions and state.criteria.allow_submission
 
     def _agent_model(self) -> Model | str:
         return resolve_model(self.settings.model, *self.settings.fallback_models)

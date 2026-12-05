@@ -19,7 +19,7 @@ from pydantic_ai.toolsets import FunctionToolset
 from .exceptions import AgentKError
 from .hints import DatasetProfile
 from .interfaces import PlatformAdapter
-from .models import Competition, LeaderboardEntry
+from .models import Competition, CompetitionPage, LeaderboardEntry
 
 __all__ = (
     "ResearchFinding",
@@ -33,15 +33,20 @@ __all__ = (
 _LEADERBOARD_LIMIT: Final[int] = 50
 _PAPER_LIMIT: Final[int] = 5
 _SUMMARY_LIMIT: Final[int] = 1200
+_PAGE_LIMIT: Final[int] = 6
+_PAGE_PRIORITY: Final[tuple[str, ...]] = ("evaluation", "rules", "data-description", "description")
+_EVIDENCE_MINIMUM: Final[int] = 20
 
 SCIENTIST_SYSTEM_PROMPT = """Research the supplied competition and training-only profile.
+Read the competition pages first: they state the exact metric, the data, and the rules.
 Use leaderboard and paper tools for evidence. Cite only observed URLs. Recommend
 generic techniques appropriate to the six supported classification/regression
 problem types. Prefer LightGBM and test a real custom gradient/Hessian objective.
 For tabular data, consider fixed pretrained NVIDIA Kumo beside LightGBM, subject
 to external-data rules and resource limits. Do not claim measured improvement
 before independent evaluation. Never use acceptance labels or infer a public rank
-from local fitness. External data is disallowed unless rules explicitly permit it.
+from local fitness. External data is disallowed unless an observed rules page
+explicitly permits it; quote that sentence verbatim as the external-data evidence.
 """
 
 
@@ -74,6 +79,8 @@ class ScientistDeps:
     competition: Competition
     profile: DatasetProfile
     observed_urls: set[str] = field(default_factory=set)
+    observed_pages: dict[str, str] = field(default_factory=dict)
+    """Competition page text returned to the model, keyed by page name."""
 
 
 class _Paper(BaseModel):
@@ -83,6 +90,25 @@ class _Paper(BaseModel):
 
 
 scientist_toolset: FunctionToolset[ScientistDeps] = FunctionToolset(id="scientist")
+
+
+@scientist_toolset.tool
+async def competition_pages(ctx: RunContext[ScientistDeps]) -> list[CompetitionPage] | str:
+    """Read the competition's published evaluation, rules, and data pages."""
+    try:
+        pages = await ctx.deps.platform_adapter.get_competition_pages(ctx.deps.competition.id)
+    except (httpx.HTTPError, AgentKError, ValueError) as exc:
+        logfire.warn("competition_pages_unavailable", error_type=type(exc).__name__)
+        return "Competition pages are unavailable; do not assume rules that were not observed."
+    ranked = sorted(
+        pages,
+        key=lambda page: (
+            _PAGE_PRIORITY.index(page.name) if page.name in _PAGE_PRIORITY else len(_PAGE_PRIORITY)
+        ),
+    )[:_PAGE_LIMIT]
+    for page in ranked:
+        ctx.deps.observed_pages[page.name] = page.content
+    return ranked
 
 
 @scientist_toolset.tool
@@ -171,8 +197,13 @@ def _validate_evidence(ctx: RunContext[ScientistDeps], report: ResearchReport) -
             "Every research citation must be a URL returned by the paper search tool; "
             "omit findings that have no observed source"
         )
-    if report.external_data_allowed:
-        raise ModelRetry("No external-data rules have been verified by this research toolset")
+    if report.external_data_allowed and not _quotes_observed_page(
+        report.external_data_evidence, ctx.deps.observed_pages
+    ):
+        raise ModelRetry(
+            "External data may be reported as allowed only with a verbatim sentence from an "
+            "observed competition page as external_data_evidence; otherwise report it as disallowed"
+        )
     return report
 
 
@@ -190,6 +221,14 @@ def profile_report(profile: DatasetProfile, *, reason: str) -> ResearchReport:
         summary=f"Model-authored research is unavailable ({reason}); using profile guidance only.",
         recommendations=profile.recommendations,
     )
+
+
+def _quotes_observed_page(evidence: str | None, pages: dict[str, str]) -> bool:
+    """Check that a claimed rule is a verbatim excerpt of a page the model was shown."""
+    quote = " ".join((evidence or "").split()).casefold()
+    if len(quote) < _EVIDENCE_MINIMUM:
+        return False
+    return any(quote in " ".join(text.split()).casefold() for text in pages.values())
 
 
 def _normalize_url(url: str) -> str:

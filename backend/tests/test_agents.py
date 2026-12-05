@@ -6,6 +6,7 @@ Licensed under the MIT License.
 
 from __future__ import annotations as _annotations
 
+import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -18,7 +19,13 @@ from sklearn.datasets import load_breast_cancer, load_diabetes
 from agent_k.config import Settings
 from agent_k.datasets import discover_dataset
 from agent_k.evaluator import CandidateEngine, EvaluationResult, build_submission_spec
-from agent_k.evolution import EvolutionSettings, build_system_message, validate_model_specs
+from agent_k.evolution import (
+    EvolutionSettings,
+    _fitness,
+    _rescale_checkpoint,
+    build_system_message,
+    validate_model_specs,
+)
 from agent_k.hints import profile_training_data, summarize_profile
 from agent_k.lobbyist import CompetitionSummary, _summarize, lobbyist_agent
 from agent_k.metrics import MetricDirection, MetricId
@@ -175,6 +182,51 @@ def test_evolution_prompt_states_objective_contract_and_labeled_guidance(tmp_pat
     assert "Unverified" not in build_system_message(
         spec, baseline, EvolutionSettings(model_specs=("devstral:local",))
     )
+
+
+def test_fitness_resolves_relative_improvement_at_any_metric_scale() -> None:
+    minimize, maximize = MetricDirection.MINIMIZE, MetricDirection.MAXIMIZE
+
+    assert _fitness(30_000.0, minimize, 30_000.0) == pytest.approx(0.65)
+    # A 3% lower error is visible at OpenEvolve's four reported decimals at every scale.
+    for baseline in (0.08, 53.25, 30_000.0):
+        gain = _fitness(baseline * 0.97, minimize, baseline) - _fitness(
+            baseline, minimize, baseline
+        )
+        assert gain == pytest.approx(0.00533, abs=1e-5)
+    assert _fitness(29_000.0, minimize, None) - _fitness(30_000.0, minimize, None) < 1e-6
+    assert _fitness(0.0, minimize, 0.0) == pytest.approx(1.0)
+    assert _fitness(0.9, maximize, 0.5) == pytest.approx(0.93)
+    assert 0.3 <= _fitness(-0.2, maximize, None) <= _fitness(1e12, minimize, 5.0) + 1e-9
+    assert _fitness(1e12, minimize, 5.0) > 0.05
+
+
+def test_resumed_checkpoint_fitness_is_restated_from_recorded_metrics(tmp_path: Path) -> None:
+    programs = tmp_path / "programs"
+    programs.mkdir()
+    scored = {"combined_score": 0.30002, "metric_value": 26.625, "full_evaluation": 1.0}
+    (programs / "scored.json").write_text(json.dumps({"id": "scored", "metrics": scored}))
+    partial = {"combined_score": 0.05, "valid": 0.0, "full_evaluation": 0.0}
+    (programs / "partial.json").write_text(json.dumps({"id": "partial", "metrics": partial}))
+    (programs / "torn.json").write_text("{")
+    baseline = EvaluationResult(
+        candidate_id="baseline",
+        metric_id=MetricId.RMSE,
+        direction=MetricDirection.MINIMIZE,
+        score=53.25,
+        row_count=92,
+        predictions_sha256="0" * 64,
+        validated_columns=("row_id", "target"),
+        duration_seconds=1.0,
+    )
+
+    _rescale_checkpoint(tmp_path, baseline)
+
+    restated = json.loads((programs / "scored.json").read_text())["metrics"]
+    assert restated["combined_score"] == pytest.approx(0.3 + 0.7 * (2 / 3))
+    assert restated["metric_value"] == 26.625
+    assert json.loads((programs / "partial.json").read_text())["metrics"] == partial
+    assert not list(programs.glob(".*.tmp"))
 
 
 def test_unreachable_evolution_models_fail_before_the_mission_starts(

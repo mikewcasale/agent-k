@@ -77,6 +77,8 @@ class EvolutionContext(BaseModel):
     workdir: str
     limits: SandboxLimits = Field(default_factory=SandboxLimits)
     gpu_devices: tuple[str, ...] = ()
+    baseline_score: float | None = None
+    """Trusted baseline metric that scales search fitness; never shown to candidates."""
 
 
 class EvolutionOutcome(BaseModel):
@@ -162,7 +164,9 @@ def build_system_message(
         "keep pretrained weights fixed; vary context, estimators, preprocessing, and blending.",
         f"Objective: the trusted validation metric is {spec.metric_id.value}; {direction} is "
         f"better. The baseline scores {baseline.score:.6g} on {baseline.row_count} validation "
-        "rows and is reported back as metric_value. Training data has "
+        "rows and is reported back as metric_value; combined_score is "
+        f"{_fitness(baseline.score, baseline.direction, baseline.score):.4f} at that baseline "
+        "and rises as the metric improves. Training data has "
         f"{spec.train_row_count} rows and {len(spec.feature_columns)} feature columns.",
         "Contract: set values in the `parameters` dictionary before the spec is rebuilt; "
         "names outside the accepted set fail validation and score as invalid. "
@@ -281,13 +285,9 @@ def evaluate(program_path: str) -> NativeEvaluationResult:
             Path(os.environ[_CONTEXT_ENVIRONMENT]).read_bytes(),
         )
         result = evaluate_program(Path(program_path), context)
-        quality = (
-            result.score if result.direction is MetricDirection.MAXIMIZE else 1 / (1 + result.score)
-        )
-        fitness = 0.3 + 0.7 * max(0.0, min(1.0, quality))
         return NativeEvaluationResult(
             metrics={
-                "combined_score": fitness,
+                "combined_score": _fitness(result.score, result.direction, context.baseline_score),
                 "metric_value": result.score,
                 "valid": 1.0,
                 "full_evaluation": 1.0,
@@ -336,6 +336,7 @@ async def run_evolution(
     validate_model_specs(settings.model_specs)
     output = Path(context.workdir) / "native"
     output.mkdir(parents=True, exist_ok=True)
+    context = context.model_copy(update={"baseline_score": baseline.score})
     context_path = Path(context.workdir) / "context.json"
     context_path.write_text(context.model_dump_json(), encoding="utf-8")
     context_path.chmod(0o600)
@@ -375,6 +376,7 @@ async def run_evolution(
     try:
         resumed_iteration = 0
         if checkpoint_path:
+            _rescale_checkpoint(checkpoint_path, baseline)
             evolver.database.load(str(checkpoint_path))
             resumed_iteration = int(evolver.database.last_iteration)
         remaining = max(0, settings.iterations - resumed_iteration)
@@ -483,12 +485,52 @@ async def _publish_new_checkpoints(
         observed.add(checkpoint)
 
 
+def _rescale_checkpoint(checkpoint: Path, baseline: EvaluationResult) -> None:
+    """Restate stored fitness on the current scale so resumed and new scores compare.
+
+    Fitness is derived from the trusted metric each program already recorded, so a
+    checkpoint written under an earlier scale keeps its ranking.
+    """
+    for path in checkpoint.glob("programs/*.json"):
+        try:
+            program = json.loads(path.read_text(encoding="utf-8"))
+            metrics = program["metrics"]
+            if metrics.get("full_evaluation") != 1.0:
+                continue
+            fitness = _fitness(float(metrics["metric_value"]), baseline.direction, baseline.score)
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        if metrics.get("combined_score") == fitness:
+            continue
+        metrics["combined_score"] = fitness
+        temporary = path.with_name(f".{path.name}.tmp")
+        temporary.write_text(json.dumps(program), encoding="utf-8")
+        temporary.replace(path)
+
+
 def _checkpoint_iteration(path: Path) -> int:
     return int(path.name.rsplit("_", maxsplit=1)[1])
 
 
 def _quality(score: float, direction: MetricDirection) -> float:
     return score if direction is MetricDirection.MAXIMIZE else -score
+
+
+def _fitness(score: float, direction: MetricDirection, baseline: float | None) -> float:
+    """Map a trusted metric onto OpenEvolve's bounded fitness, above every invalid result.
+
+    Minimized metrics are scaled by the baseline, which scores 0.65, so a relative
+    change reads the same at any magnitude. OpenEvolve reports fitness to four
+    decimals and treats differences under 1e-6 as no change; the reciprocal of a
+    large raw error moved less than that for a real improvement.
+    """
+    if direction is MetricDirection.MAXIMIZE:
+        quality = score
+    elif baseline is not None and baseline > 0.0 and score >= 0.0:
+        quality = baseline / (baseline + score)
+    else:
+        quality = 1.0 / (1.0 + max(score, 0.0))
+    return 0.3 + 0.7 * max(0.0, min(1.0, quality))
 
 
 def _hyperparameter_contract(engine: CandidateEngine, modality: DataModality) -> str:

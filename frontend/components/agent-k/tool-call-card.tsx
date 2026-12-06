@@ -16,9 +16,17 @@ import type React from "react";
 import { useState } from "react";
 import { CodeBlock } from "@/components/elements/code-block";
 import { useAgentKState } from "@/hooks/use-agent-k-state";
-import type { ToolCall, ToolType } from "@/lib/types/agent-k";
+import type { CodeExecutorCall, ToolCall, ToolType } from "@/lib/types/agent-k";
 import { cn } from "@/lib/utils";
 import { formatDuration } from "@/lib/utils/time";
+
+function isCodeExecutorCall(toolCall: ToolCall): toolCall is CodeExecutorCall {
+  return (
+    toolCall.type === "code_executor" &&
+    "code" in toolCall &&
+    typeof toolCall.code === "string"
+  );
+}
 
 const toolIcons: Record<ToolType, React.ElementType> = {
   web_search: Search,
@@ -172,15 +180,12 @@ export function ToolCallCard({ toolCall }: ToolCallCardProps) {
                 </div>
               )}
 
-              {toolCall.type === "code_executor" && "code" in toolCall && (
+              {isCodeExecutorCall(toolCall) && (
                 <div className="space-y-1">
                   <p className="text-[11px] text-zinc-500 uppercase tracking-wide">
                     Code
                   </p>
-                  <CodeBlock
-                    code={(toolCall as any).code ?? ""}
-                    language="python"
-                  />
+                  <CodeBlock code={toolCall.code} language="python" />
                 </div>
               )}
 

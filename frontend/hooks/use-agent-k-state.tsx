@@ -18,6 +18,7 @@ import type {
   ErrorEvent,
   GenerationMetrics,
   LeaderboardSubmission,
+  MemoryEntry,
   MissionPhase,
   MissionState,
   PhasePlan,
@@ -400,6 +401,16 @@ function createInitialUIState(): AgentKUIState {
   };
 }
 
+const MEMORY_SCOPES: readonly MemoryEntry["scope"][] = [
+  "session",
+  "persistent",
+  "global",
+];
+
+function toMemoryScope(value: string | undefined): MemoryEntry["scope"] {
+  return MEMORY_SCOPES.find((scope) => scope === value) ?? "session";
+}
+
 function findTaskById(
   mission: MissionState,
   taskId: string
@@ -666,7 +677,7 @@ function agentKReducer(state: AgentKState, action: AgentKAction): AgentKState {
       } else {
         mission.memory.entries.push({
           key: action.payload.key,
-          scope: (action.payload.scope as any) ?? "session",
+          scope: toMemoryScope(action.payload.scope),
           category: action.payload.category ?? "general",
           valuePreview: "",
           createdAt: now,

@@ -272,5 +272,89 @@ def test_fold_count_cannot_exceed_smallest_class(tmp_path: Path) -> None:
 def test_lightgbm_contract_names_every_accepted_hyperparameter() -> None:
     contract = describe_hyperparameters(CandidateEngine.LIGHTGBM)
 
-    for name in ("num_leaves", "folds", "early_stopping_rounds", "smooth_quantile", "min_hessian"):
+    for name in (
+        "num_leaves",
+        "folds",
+        "early_stopping_rounds",
+        "smooth_quantile",
+        "min_hessian",
+        "decision_threshold",
+        "target_transform",
+        "class_weight",
+        "extra_trees",
+    ):
         assert name in contract
+
+
+def test_log_target_training_scores_rmsle_on_real_diabetes(tmp_path: Path) -> None:
+    frame = load_diabetes(as_frame=True).frame
+    raw, raw_diagnostics, _ = _score(tmp_path, "raw", frame, MetricId.RMSLE, {})
+    logged, diagnostics, predictions = _score(
+        tmp_path, "logged", frame, MetricId.RMSLE, {"target_transform": "log1p"}
+    )
+
+    assert raw_diagnostics["target_transform"] == "none"
+    assert diagnostics["target_transform"] == "log1p"
+    assert (predictions["target"] >= 0.0).all()
+    # Measured 0.4421 on raw targets and 0.4300 on log targets for this ordered split.
+    assert logged < raw < 0.5
+
+
+def test_decision_threshold_moves_binary_labels_on_real_breast_cancer(tmp_path: Path) -> None:
+    frame = load_breast_cancer(as_frame=True).frame.sample(frac=1.0, random_state=3)
+    frame["target"] = frame["target"].map({0: "malignant", 1: "benign"})
+    default, _, _ = _score(tmp_path, "mode", frame, MetricId.F1, {})
+    even, _, _ = _score(tmp_path, "even", frame, MetricId.F1, {"decision_threshold": 0.5})
+    _, diagnostics, strict = _score(
+        tmp_path, "strict", frame, MetricId.F1, {"decision_threshold": 0.9}
+    )
+    _, _, lenient = _score(tmp_path, "lenient", frame, MetricId.F1, {"decision_threshold": 0.1})
+
+    assert even == default > 0.9
+    assert diagnostics["decision_threshold"] == 0.9
+    positive = sorted(set(frame["target"]))[1]
+    assert (strict["target"] == positive).sum() < (lenient["target"] == positive).sum()
+
+
+@pytest.mark.parametrize(
+    ("metric_id", "hyperparameters", "message"),
+    [
+        (MetricId.AUC, {"decision_threshold": 0.4}, "binary label metric"),
+        (MetricId.AUC, {"target_transform": "log1p"}, "only to regression"),
+        (MetricId.AUC, {"class_weight": "heavy"}, "only 'balanced'"),
+    ],
+)
+def test_misapplied_training_controls_are_rejected_before_fitting(
+    tmp_path: Path, metric_id: MetricId, hyperparameters: dict[str, object], message: str
+) -> None:
+    frame = load_breast_cancer(as_frame=True).frame
+    with pytest.raises(ValueError, match=message):
+        _score(tmp_path, "rejected", frame, metric_id, hyperparameters)
+
+
+def test_regression_rejects_classification_only_controls(tmp_path: Path) -> None:
+    frame = load_diabetes(as_frame=True).frame
+    with pytest.raises(ValueError, match="binary label metric"):
+        _score(tmp_path, "threshold", frame, MetricId.RMSE, {"decision_threshold": 0.4})
+    with pytest.raises(ValueError, match="only to classification"):
+        _score(tmp_path, "weight", frame, MetricId.RMSE, {"class_weight": "balanced"})
+
+
+def test_balanced_class_weight_and_tree_controls_score_real_breast_cancer(tmp_path: Path) -> None:
+    frame = load_breast_cancer(as_frame=True).frame.sample(frac=1.0, random_state=3)
+    score, _, _ = _score(
+        tmp_path,
+        "balanced",
+        frame,
+        MetricId.AUC,
+        {
+            "class_weight": "balanced",
+            "extra_trees": True,
+            "colsample_bynode": 0.8,
+            "min_child_weight": 0.01,
+            "path_smooth": 1.0,
+            "loss": {"loss_id": "binary_log_loss"},
+        },
+    )
+
+    assert score > 0.95

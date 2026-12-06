@@ -53,20 +53,31 @@ _HOLDOUT_FRACTION: Final[float] = 0.15
 _LIGHTGBM_PARAMETERS: Final[frozenset[str]] = frozenset(
     {
         "boosting_type",
+        "cat_l2",
+        "cat_smooth",
+        "class_weight",
+        "colsample_bynode",
         "colsample_bytree",
+        "decision_threshold",
         "early_stopping_rounds",
+        "extra_trees",
         "folds",
         "learning_rate",
         "max_bin",
+        "max_cat_to_onehot",
         "max_depth",
         "min_child_samples",
+        "min_child_weight",
+        "min_data_per_group",
         "min_split_gain",
         "n_estimators",
         "num_leaves",
+        "path_smooth",
         "reg_alpha",
         "reg_lambda",
         "subsample",
         "subsample_freq",
+        "target_transform",
     }
 )
 
@@ -98,8 +109,13 @@ class _TrainingPlan(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
+    decision_threshold: float | None = Field(default=None, gt=0.0, lt=1.0)
+    """Positive-class probability cutoff for binary label metrics; ``None`` picks the mode."""
+
     early_stopping_rounds: int = Field(default=0, ge=0, le=1_000)
     folds: int = Field(default=1, ge=1, le=10)
+    target_transform: Literal["none", "log1p"] = "none"
+    """Regression target scale; ``log1p`` makes squared error the RMSLE objective."""
 
 
 type _Partition = tuple[np.ndarray[Any, Any], np.ndarray[Any, Any] | None]
@@ -155,7 +171,10 @@ def describe_hyperparameters(engine: CandidateEngine) -> str:
         f"LightGBM estimator hyperparameters: {', '.join(estimator)}. "
         f"Training-only resampling (JSON schema): {hyperparameter_schema(_TrainingPlan)}; "
         "folds >= 2 averages one model per fold, and early_stopping_rounds > 0 stops on "
-        "held-out training rows. "
+        "held-out training rows. decision_threshold applies only to binary label metrics "
+        "such as accuracy and F1. target_transform applies only to regression; log1p needs "
+        "non-negative targets, and custom losses then act on the log scale. class_weight "
+        "accepts only 'balanced', for classification. "
         f"Optional custom objective under the 'loss' key (JSON schema): "
         f"{hyperparameter_schema(LossSpec)}; classification requires binary_log_loss or "
         "multiclass_log_loss to match the class count. Regression objectives start from a "
@@ -197,6 +216,7 @@ def _lightgbm_prediction_frame(
         bundle.predict_features,
     )
     parameters, loss, plan = _lightgbm_parameters(spec)
+    transform = _target_transform(spec, plan, bundle.train_targets)
     best_iterations: list[int] = []
     outputs: dict[str, np.ndarray[Any, Any]] = {}
     if spec.problem_type.task is TaskKind.CLASSIFICATION:
@@ -232,6 +252,8 @@ def _lightgbm_prediction_frame(
         "folds": plan.folds,
         "early_stopping_rounds": plan.early_stopping_rounds,
         "best_iterations": cast("list[JsonValue]", best_iterations),
+        "decision_threshold": plan.decision_threshold,
+        "target_transform": transform,
     }
     return prediction_frame, len(categorical), loss, training
 
@@ -524,6 +546,13 @@ def _fit_lightgbm_classifier(
         )
     encoding = {label: index for index, label in enumerate(labels)}
     encoded = target.map(encoding).to_numpy(dtype=np.int64)
+    kind = metric_spec(spec.metric_id).prediction_kind
+    if plan.decision_threshold is not None and (
+        len(labels) != 2 or kind is not PredictionKind.LABEL
+    ):
+        raise ValueError("decision_threshold requires a binary label metric")
+    if parameters.get("class_weight", "balanced") != "balanced":
+        raise ValueError("class_weight accepts only 'balanced'")
     custom = loss is not None
     if custom:
         assert loss is not None
@@ -551,13 +580,15 @@ def _fit_lightgbm_classifier(
         predict_probabilities,
         best_iterations,
     )
-    kind = metric_spec(spec.metric_id).prediction_kind
     columns = prediction_columns(spec.metric_id, spec.target_columns, labels)
     if kind is PredictionKind.PROBABILITY:
         if len(labels) == 2:
             return {columns[0]: probabilities[:, 1]}
         return {column: probabilities[:, index] for index, column in enumerate(columns)}
-    hard = np.argmax(probabilities, axis=1)
+    if plan.decision_threshold is None:
+        hard = np.argmax(probabilities, axis=1)
+    else:
+        hard = (probabilities[:, 1] >= plan.decision_threshold).astype(np.int64)
     return {columns[0]: np.asarray([labels[index] for index in hard], dtype=object)}
 
 
@@ -572,6 +603,11 @@ def _fit_lightgbm_regressors(
     plan: _TrainingPlan,
     best_iterations: list[int],
 ) -> dict[str, np.ndarray[Any, Any]]:
+    if plan.decision_threshold is not None:
+        raise ValueError("decision_threshold requires a binary label metric")
+    if "class_weight" in parameters:
+        raise ValueError("class_weight applies only to classification")
+    logarithmic = _target_transform(spec, plan, targets) == "log1p"
     if loss is not None:
         parameters["objective"] = build_lightgbm_objective(loss)
     metric = _regression_metric(absolute=spec.metric_id is MetricId.MAE)
@@ -581,6 +617,8 @@ def _fit_lightgbm_regressors(
         values = pd.to_numeric(targets[target], errors="raise").to_numpy(dtype=np.float64)
         if not np.isfinite(values).all():
             raise ValueError(f"training target contains non-finite values: {target}")
+        if logarithmic:
+            values = np.log1p(values)
         prediction = _fit_lightgbm_ensemble(
             lambda overrides: lgb.LGBMRegressor(**{**parameters, **overrides}),
             train,
@@ -593,10 +631,28 @@ def _fit_lightgbm_regressors(
             best_iterations,
             center=_regression_center(loss),
         )
+        if logarithmic:
+            prediction = np.expm1(prediction)
         if spec.metric_id is MetricId.RMSLE:
             prediction = np.maximum(prediction, 0.0)
         outputs[target] = prediction
     return outputs
+
+
+def _target_transform(
+    spec: CandidateSpec,
+    plan: _TrainingPlan,
+    targets: pd.DataFrame,
+) -> Literal["none", "log1p"]:
+    """Validate the requested regression target scale against the training targets."""
+    if plan.target_transform == "none":
+        return "none"
+    if spec.problem_type.task is not TaskKind.REGRESSION:
+        raise ValueError("target_transform applies only to regression")
+    values = targets.loc[:, list(spec.target_columns)].apply(pd.to_numeric, errors="coerce")
+    if not bool((values.to_numpy(dtype=np.float64) >= 0.0).all()):
+        raise ValueError("target_transform log1p requires non-negative training targets")
+    return "log1p"
 
 
 def _partitions(

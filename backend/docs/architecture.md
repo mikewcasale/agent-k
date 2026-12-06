@@ -50,6 +50,14 @@ mean for squared losses, the median for pseudo-Huber and smooth L1, and the conf
 the smooth quantile loss. LightGBM applies no such starting point to custom objectives by itself,
 so the custom squared-error objective now reproduces the built-in one.
 
+Two output controls are also search options that leave the baseline unchanged.
+`target_transform: log1p` trains regression on log targets and inverts the predictions, which makes
+squared error the RMSLE objective; it needs non-negative targets, and custom losses then act on the
+log scale. `decision_threshold` sets the positive-class probability cutoff for binary label metrics
+such as accuracy and F1 in place of the most probable class. `class_weight: balanced` reweights
+classification rows by inverse class frequency. A control applied to the wrong task or metric fails
+the candidate before fitting.
+
 ## Kumo Tabular integration
 
 `agent_k.tabular` integrates NVIDIA Kumo Tabular through

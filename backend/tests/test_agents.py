@@ -18,7 +18,12 @@ from sklearn.datasets import load_breast_cancer, load_diabetes
 from agent_k.config import Settings
 from agent_k.datasets import discover_dataset
 from agent_k.evaluator import CandidateEngine, EvaluationResult, build_submission_spec
-from agent_k.evolution import EvolutionSettings, build_system_message, validate_model_specs
+from agent_k.evolution import (
+    EvolutionSettings,
+    _fitness,
+    build_system_message,
+    validate_model_specs,
+)
 from agent_k.hints import profile_training_data, summarize_profile
 from agent_k.lobbyist import CompetitionSummary, _summarize, lobbyist_agent
 from agent_k.metrics import MetricDirection, MetricId
@@ -179,3 +184,39 @@ def test_unreachable_evolution_models_fail_before_the_mission_starts(
         validate_model_specs(("anthropic:claude-sonnet-4-6",))
     with pytest.raises(ValueError, match="At least one"):
         validate_model_specs(())
+
+
+def _score(metric_id: MetricId, direction: MetricDirection, score: float) -> EvaluationResult:
+    return EvaluationResult(
+        candidate_id="candidate",
+        metric_id=metric_id,
+        direction=direction,
+        score=score,
+        row_count=92,
+        predictions_sha256="0" * 64,
+        validated_columns=("row_id", "target"),
+        duration_seconds=1.0,
+    )
+
+
+def test_minimized_fitness_is_anchored_to_the_baseline_at_any_scale() -> None:
+    def rmse(score: float, baseline: float | None) -> float:
+        return _fitness(_score(MetricId.RMSE, MetricDirection.MINIMIZE, score), baseline)
+
+    assert rmse(30_000.0, 30_000.0) == pytest.approx(0.65)
+    assert rmse(0.02, 0.02) == pytest.approx(0.65)
+    # A 3% error reduction on a large-unit target is visible at four decimals.
+    assert rmse(29_100.0, 30_000.0) - rmse(30_000.0, 30_000.0) > 5e-3
+    assert rmse(29_100.0, None) - rmse(30_000.0, None) < 1e-6
+    assert rmse(0.0, 30_000.0) == pytest.approx(1.0)
+    assert rmse(31_000.0, 30_000.0) < rmse(30_000.0, 30_000.0)
+    assert 0.3 < rmse(1e12, 30_000.0) < 0.31
+
+
+def test_maximized_fitness_tracks_the_bounded_metric() -> None:
+    def auc(score: float) -> float:
+        return _fitness(_score(MetricId.AUC, MetricDirection.MAXIMIZE, score), 0.9)
+
+    assert auc(0.5) == pytest.approx(0.65)
+    assert auc(0.91) > auc(0.9)
+    assert auc(1.0) == pytest.approx(1.0)

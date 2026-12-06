@@ -51,6 +51,7 @@ __all__ = (
 _CONTEXT_ENVIRONMENT = "AGENT_K_EVOLUTION_CONTEXT"
 _GUIDANCE_ITEMS: Final[int] = 12
 _GUIDANCE_CHARACTERS: Final[int] = 600
+_WINNER_ATTEMPTS: Final[int] = 3
 
 
 class EvolutionSettings(BaseModel):
@@ -77,6 +78,8 @@ class EvolutionContext(BaseModel):
     workdir: str
     limits: SandboxLimits = Field(default_factory=SandboxLimits)
     gpu_devices: tuple[str, ...] = ()
+    baseline_score: float | None = None
+    """Trusted baseline score that anchors search fitness for minimized metrics."""
 
 
 class EvolutionOutcome(BaseModel):
@@ -195,56 +198,11 @@ def evaluate_program(program_path: Path, context: EvolutionContext) -> Evaluatio
     input_root = run_root / "input"
     output_root = run_root / "output"
     run_root.mkdir(parents=True, mode=0o700)
-    shutil.copytree(context.split.candidate_input_root, input_root, copy_function=os.link)
-    output_root.mkdir()
-    spec = CandidateSpec.model_validate_json(
-        json.dumps(
-            {
-                **context.spec.model_dump(mode="json"),
-                "candidate_id": code_hash,
-            }
-        )
-    )
-    (input_root / "spec.json").write_text(spec.model_dump_json(), encoding="utf-8")
-    outcome = run_candidate_sandbox_sync(
-        SandboxRequest(
-            image=context.image,
-            input_root=input_root,
-            output_root=output_root,
-            candidate_program=program_path,
-            limits=context.limits,
-            gpu_devices=context.gpu_devices,
-            environment={"OMP_NUM_THREADS": str(max(1, int(context.limits.cpus)))},
-        ),
-    )
-    if (
-        outcome.exit_code
-        or outcome.timed_out
-        or outcome.oom_killed
-        or outcome.output_limit_exceeded
-    ):
-        raise ValueError(
-            f"Candidate failed: exit={outcome.exit_code}, timeout={outcome.timed_out}, "
-            f"oom={outcome.oom_killed}, output_limit={outcome.output_limit_exceeded}; "
-            f"stderr={outcome.stderr[-4000:]}",
-        )
-    result_path = output_root / "result.json"
-    if result_path.is_symlink() or result_path.stat().st_size > 1_000_000:
-        raise ValueError("Invalid candidate result metadata")
-    result = CandidateResult.model_validate_json(result_path.read_bytes())
-    if result.candidate_id != spec.candidate_id:
-        raise ValueError("Candidate result identity does not match the evaluated program")
-    return evaluate_candidate(
-        EvaluationRequest(
-            candidate_result=result,
-            metric_id=spec.metric_id,
-            prediction_root=str(output_root),
-            trusted_labels_path=context.split.trusted_labels_path,
-            id_columns=spec.id_columns,
-            target_columns=spec.target_columns,
-            class_labels=spec.class_labels,
-        ),
-    )
+    try:
+        return _evaluate_in_sandbox(program_path, context, code_hash, input_root, output_root)
+    finally:
+        # Scores carry their own digest evidence; per-run inputs and outputs only consume disk.
+        shutil.rmtree(run_root, ignore_errors=True)
 
 
 def evaluate_stage1(program_path: str) -> dict[str, float]:
@@ -271,13 +229,9 @@ def evaluate(program_path: str) -> NativeEvaluationResult:
             Path(os.environ[_CONTEXT_ENVIRONMENT]).read_bytes(),
         )
         result = evaluate_program(Path(program_path), context)
-        quality = (
-            result.score if result.direction is MetricDirection.MAXIMIZE else 1 / (1 + result.score)
-        )
-        fitness = 0.3 + 0.7 * max(0.0, min(1.0, quality))
         return NativeEvaluationResult(
             metrics={
-                "combined_score": fitness,
+                "combined_score": _fitness(result, context.baseline_score),
                 "metric_value": result.score,
                 "valid": 1.0,
                 "full_evaluation": 1.0,
@@ -327,7 +281,10 @@ async def run_evolution(
     output = Path(context.workdir) / "native"
     output.mkdir(parents=True, exist_ok=True)
     context_path = Path(context.workdir) / "context.json"
-    context_path.write_text(context.model_dump_json(), encoding="utf-8")
+    context_path.write_text(
+        context.model_copy(update={"baseline_score": baseline.score}).model_dump_json(),
+        encoding="utf-8",
+    )
     context_path.chmod(0o600)
     evaluator_file = Path(context.workdir) / "evaluate.py"
     evaluator_file.write_text(
@@ -408,21 +365,24 @@ async def run_evolution(
             best_quality = quality
     selected = initial_program
     selected_result = baseline
-    if full:
-        winner = max(
-            full,
-            key=lambda program: _quality(
-                float(program.metrics["metric_value"]), baseline.direction
-            ),
-        )
-        candidate = Path(context.workdir) / "selected.py"
+    ranked = sorted(
+        full,
+        key=lambda program: _quality(float(program.metrics["metric_value"]), baseline.direction),
+        reverse=True,
+    )
+    for rank, winner in enumerate(ranked[:_WINNER_ATTEMPTS]):
+        if _quality(float(winner.metrics["metric_value"]), baseline.direction) <= baseline_quality:
+            break
+        # A search score can come from a flaky run; only a reproduced improvement is selected.
+        candidate = Path(context.workdir) / f"selected-{rank}.py"
         candidate.write_text(winner.code, encoding="utf-8")
         try:
             verified = await asyncio.to_thread(evaluate_program, candidate, context)
-        except ValueError:
-            verified = baseline
+        except (ValueError, OSError):
+            continue
         if _quality(verified.score, baseline.direction) > baseline_quality:
             selected, selected_result = candidate, verified
+            break
     checkpoints = sorted(observed, key=_checkpoint_iteration)
     return EvolutionOutcome(
         program_path=str(selected),
@@ -473,12 +433,88 @@ async def _publish_new_checkpoints(
         observed.add(checkpoint)
 
 
+def _evaluate_in_sandbox(
+    program_path: Path,
+    context: EvolutionContext,
+    code_hash: str,
+    input_root: Path,
+    output_root: Path,
+) -> EvaluationResult:
+    shutil.copytree(context.split.candidate_input_root, input_root, copy_function=os.link)
+    output_root.mkdir()
+    spec = CandidateSpec.model_validate_json(
+        json.dumps(
+            {
+                **context.spec.model_dump(mode="json"),
+                "candidate_id": code_hash,
+            }
+        )
+    )
+    (input_root / "spec.json").write_text(spec.model_dump_json(), encoding="utf-8")
+    outcome = run_candidate_sandbox_sync(
+        SandboxRequest(
+            image=context.image,
+            input_root=input_root,
+            output_root=output_root,
+            candidate_program=program_path,
+            limits=context.limits,
+            gpu_devices=context.gpu_devices,
+            environment={"OMP_NUM_THREADS": str(max(1, int(context.limits.cpus)))},
+        ),
+    )
+    if (
+        outcome.exit_code
+        or outcome.timed_out
+        or outcome.oom_killed
+        or outcome.output_limit_exceeded
+    ):
+        raise ValueError(
+            f"Candidate failed: exit={outcome.exit_code}, timeout={outcome.timed_out}, "
+            f"oom={outcome.oom_killed}, output_limit={outcome.output_limit_exceeded}; "
+            f"stderr={outcome.stderr[-4000:]}",
+        )
+    result_path = output_root / "result.json"
+    if result_path.is_symlink() or result_path.stat().st_size > 1_000_000:
+        raise ValueError("Invalid candidate result metadata")
+    result = CandidateResult.model_validate_json(result_path.read_bytes())
+    if result.candidate_id != spec.candidate_id:
+        raise ValueError("Candidate result identity does not match the evaluated program")
+    return evaluate_candidate(
+        EvaluationRequest(
+            candidate_result=result,
+            metric_id=spec.metric_id,
+            prediction_root=str(output_root),
+            trusted_labels_path=context.split.trusted_labels_path,
+            id_columns=spec.id_columns,
+            target_columns=spec.target_columns,
+            class_labels=spec.class_labels,
+        ),
+    )
+
+
 def _checkpoint_iteration(path: Path) -> int:
     return int(path.name.rsplit("_", maxsplit=1)[1])
 
 
 def _quality(score: float, direction: MetricDirection) -> float:
     return score if direction is MetricDirection.MAXIMIZE else -score
+
+
+def _fitness(result: EvaluationResult, baseline_score: float | None) -> float:
+    """Map a trusted score into the search's bounded, higher-is-better fitness.
+
+    Minimized metrics are scaled against the baseline so fitness is 0.65 at the
+    baseline whatever the metric's units. An unanchored ``1 / (1 + score)`` flattens
+    large errors, where a real improvement moves fitness by less than its printed
+    precision.
+    """
+    if result.direction is MetricDirection.MAXIMIZE:
+        quality = result.score
+    elif baseline_score is not None and baseline_score > 0.0 and result.score >= 0.0:
+        quality = baseline_score / (baseline_score + result.score)
+    else:
+        quality = 1 / (1 + result.score) if result.score > -1.0 else 1.0
+    return 0.3 + 0.7 * max(0.0, min(1.0, quality))
 
 
 def _hyperparameter_contract(engine: CandidateEngine, modality: DataModality) -> str:

@@ -17,7 +17,9 @@ Pydantic Graph defined in `agent_k.lycurgus`:
 
 1. Discovery authenticates to Kaggle and resolves a competition. Hard constraints are applied to
    the paged competition listing before any model call; the discovery agent chooses only when more
-   than one observed competition remains.
+   than one observed competition remains. The observed candidates travel in the request, so
+   selection needs no tool call; when the agent fails, the mission takes the candidate with the
+   latest deadline and records why.
 2. Research downloads the actual competition files, discovers their structure, and creates trusted
    validation and acceptance splits. The research agent is advisory: when its provider or tools
    fail, the mission continues with guidance derived from the training profile and records why.

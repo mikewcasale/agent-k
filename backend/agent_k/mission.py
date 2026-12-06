@@ -54,7 +54,13 @@ from .evolution import (
 )
 from .hints import profile_training_data, summarize_profile
 from .kaggle import KaggleAdapter, KaggleSettings
-from .lobbyist import LobbyistDeps, lobbyist_agent, search_candidates
+from .lobbyist import (
+    LobbyistDeps,
+    fallback_selection,
+    lobbyist_agent,
+    search_candidates,
+    selection_prompt,
+)
 from .metrics import MetricDirection, MetricId
 from .models import Competition, MissionCriteria, Submission
 from .providers import resolve_model
@@ -72,6 +78,7 @@ from .tracking import MissionTracker
 
 if TYPE_CHECKING:
     from pydantic_ai.models import Model
+    from pydantic_ai.usage import RunUsage
 
     from .runner import WorkerApiClient
 
@@ -173,13 +180,30 @@ class MissionContext:
         if len(candidates) == 1:
             state.competition = candidates[0]
             return
-        result = await lobbyist_agent.run(
-            state.criteria.model_dump_json(),
-            deps=deps,
-            model=self._agent_model(),
-            model_settings=self._agent_model_settings(),
-            usage_limits=self._agent_usage_limits(),
-        )
+        try:
+            result = await lobbyist_agent.run(
+                selection_prompt(state.criteria, candidates),
+                deps=deps,
+                model=self._agent_model(),
+                model_settings=self._agent_model_settings(),
+                usage_limits=self._agent_usage_limits(),
+            )
+        except (AgentRunError, FallbackExceptionGroup, httpx.HTTPError) as exc:
+            # Every candidate already satisfies the hard constraints, so any is a valid choice.
+            reason = type(exc).__name__
+            logfire.warn("discovery_agent_unavailable", error_type=reason)
+            state.competition = fallback_selection(candidates)
+            await self.emitter.emit(
+                "task-error",
+                {
+                    "taskId": "discovery-agent",
+                    "error": reason,
+                    "message": "Selection agent failed; chose the candidate with the latest "
+                    f"deadline: {state.competition.id}",
+                },
+            )
+            return
+        _record_usage("lobbyist", result.usage())
         state.competition = deps.observed[result.output.competition_id]
 
     async def research(self, state: MissionState) -> None:
@@ -187,8 +211,10 @@ class MissionContext:
         competition = _competition(state)
         dataset_root = self.workdir / "dataset"
         await self.adapter.download_data(competition.id, str(dataset_root))
-        _extract_archives(dataset_root)
-        manifest = discover_dataset(dataset_root, metric_id=_metric(competition).value)
+        await asyncio.to_thread(_extract_archives, dataset_root)
+        manifest = await asyncio.to_thread(
+            discover_dataset, dataset_root, metric_id=_metric(competition).value
+        )
         splits = await asyncio.to_thread(
             materialize_trusted_splits,
             manifest,
@@ -203,7 +229,7 @@ class MissionContext:
             read_table,
             Path(splits.validation.candidate_input_root) / splits.validation.manifest.train.path,
         )
-        profile = profile_training_data(training)
+        profile = await asyncio.to_thread(profile_training_data, training)
         deps = ScientistDeps(self.http_client, self.adapter, competition, profile)
         try:
             result = await scientist_agent.run(
@@ -233,6 +259,7 @@ class MissionContext:
             )
             state.research = profile_report(profile, reason=reason)
             return
+        _record_usage("scientist", result.usage())
         state.research = result.output
 
     async def prototype(self, state: MissionState) -> None:
@@ -373,11 +400,13 @@ class MissionContext:
         archive_root.mkdir(exist_ok=True)
         if self.data_artifact is None and state.splits is not None:
             data_path = archive_root / "dataset.tar.gz"
-            _archive_paths(data_path, self.workdir, ("dataset", "inputs", "trusted"))
+            await asyncio.to_thread(
+                _archive_paths, data_path, self.workdir, ("dataset", "inputs", "trusted")
+            )
             reference = await self.tracker.upload(data_path, role="dataset-checkpoint")
             self.data_artifact = {
                 "artifactId": str(reference.artifact_id),
-                "sha256": _digest(data_path),
+                "sha256": await asyncio.to_thread(_digest, data_path),
                 "sizeBytes": data_path.stat().st_size,
             }
         state_file = self.workdir / "mission.json"
@@ -391,6 +420,7 @@ class MissionContext:
             names.append(str(Path(state.seed_program).relative_to(self.workdir)))
         if state.native_checkpoint:
             names.append(str(Path(state.native_checkpoint).relative_to(self.workdir)))
+        # Archived on the event loop so a running search cannot write a checkpoint mid-archive.
         _archive_paths(runtime, self.workdir, tuple(dict.fromkeys(names)))
         reference = await self.tracker.upload(runtime, role="runtime-checkpoint")
         payload = {
@@ -1016,6 +1046,17 @@ def _dataset(state: MissionState) -> tuple[DatasetManifest, PreparedSplitSet]:
     if state.manifest is None or state.splits is None:
         raise ValueError("Mission has no discovered dataset and trusted splits")
     return state.manifest, state.splits
+
+
+def _record_usage(agent: str, usage: RunUsage) -> None:
+    logfire.info(
+        "agent_run_usage",
+        agent=agent,
+        requests=usage.requests,
+        tool_calls=usage.tool_calls,
+        input_tokens=usage.input_tokens,
+        output_tokens=usage.output_tokens,
+    )
 
 
 def _metric(competition: Competition) -> MetricId:

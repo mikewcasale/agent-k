@@ -6,12 +6,16 @@ Licensed under the MIT License.
 
 from __future__ import annotations as _annotations
 
+import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pandas as pd
 import pytest
+from pydantic_ai import ModelResponse, ToolCallPart
+from pydantic_ai.messages import ModelMessage
 from pydantic_ai.models.fallback import FallbackModel
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.openai import OpenAIChatModel
 from sklearn.datasets import load_breast_cancer, load_diabetes
 
@@ -25,9 +29,16 @@ from agent_k.evolution import (
     validate_model_specs,
 )
 from agent_k.hints import profile_training_data, summarize_profile
-from agent_k.lobbyist import CompetitionSummary, _summarize, lobbyist_agent
+from agent_k.lobbyist import (
+    CompetitionSummary,
+    LobbyistDeps,
+    _summarize,
+    fallback_selection,
+    lobbyist_agent,
+    selection_prompt,
+)
 from agent_k.metrics import MetricDirection, MetricId
-from agent_k.models import Competition, CompetitionType, EvaluationMetric
+from agent_k.models import Competition, CompetitionType, EvaluationMetric, MissionCriteria
 from agent_k.providers import resolve_model
 from agent_k.scientist import _normalize_url, profile_report, scientist_agent
 
@@ -220,3 +231,58 @@ def test_maximized_fitness_tracks_the_bounded_metric() -> None:
     assert auc(0.5) == pytest.approx(0.65)
     assert auc(0.91) > auc(0.9)
     assert auc(1.0) == pytest.approx(1.0)
+
+
+def _competition(slug: str, *, days: int) -> Competition:
+    return Competition(
+        id=slug,
+        title=slug.title(),
+        competition_type=CompetitionType.FEATURED,
+        metric=EvaluationMetric.AUC,
+        deadline=datetime(2030, 1, 1, tzinfo=UTC) + timedelta(days=days),
+    )
+
+
+def test_selection_prompt_carries_bounded_candidates_and_criteria() -> None:
+    candidates = [_competition("alpha", days=10), _competition("beta", days=40)]
+
+    payload = json.loads(selection_prompt(MissionCriteria(min_days_remaining=9), candidates))
+
+    assert [item["id"] for item in payload["candidates"]] == ["alpha", "beta"]
+    assert payload["criteria"]["min_days_remaining"] == 9
+    assert set(payload["candidates"][0]) == set(CompetitionSummary.model_fields)
+
+
+def test_fallback_selection_is_deterministic_and_requires_evidence() -> None:
+    candidates = [
+        _competition("alpha", days=10),
+        _competition("gamma", days=40),
+        _competition("beta", days=40),
+    ]
+
+    assert fallback_selection(candidates).id == "gamma"
+    assert fallback_selection(list(reversed(candidates))).id == "gamma"
+    with pytest.raises(ValueError, match="No observed competition"):
+        fallback_selection([])
+
+
+async def test_selection_needs_no_tool_call_and_rejects_unobserved_ids() -> None:
+    candidates = [_competition("alpha", days=10), _competition("beta", days=40)]
+    answers = iter(("invented", "beta"))
+
+    def select(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        arguments = {"competition_id": next(answers), "rationale": "Most time remaining."}
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, arguments)])
+
+    deps = LobbyistDeps(
+        platform_adapter=None,  # type: ignore[arg-type]
+        criteria=MissionCriteria(),
+        observed={item.id: item for item in candidates},
+    )
+    result = await lobbyist_agent.run(
+        selection_prompt(deps.criteria, candidates), deps=deps, model=FunctionModel(select)
+    )
+
+    assert result.output.competition_id == "beta"
+    assert result.usage().requests == 2
+    assert result.usage().tool_calls == 0

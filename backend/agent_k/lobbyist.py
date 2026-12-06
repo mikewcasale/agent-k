@@ -6,6 +6,8 @@ Licensed under the MIT License.
 
 from __future__ import annotations as _annotations
 
+import json
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Final
 
@@ -22,17 +24,20 @@ __all__ = (
     "DiscoveryResult",
     "LobbyistDeps",
     "discover",
+    "fallback_selection",
     "lobbyist_agent",
     "lobbyist_toolset",
     "search_candidates",
+    "selection_prompt",
 )
 
 MAX_CANDIDATES: Final[int] = 50
 _DESCRIPTION_LIMIT: Final[int] = 400
 
-LOBBYIST_SYSTEM_PROMPT = """Discover real, active competitions using the search tool.
-Respect the supplied mission criteria. Select only competition IDs returned by the
-tool. Explain the choice using observed metadata. Subject tags do not establish
+LOBBYIST_SYSTEM_PROMPT = """Select one real, active competition for the mission.
+Candidates listed in the request were already observed; call the search tool only
+when the request lists none. Respect the supplied mission criteria. Select only an
+observed competition ID. Explain the choice using observed metadata. Subject tags do not establish
 support for an ML task; dataset discovery later verifies the problem type.
 Never invent competitions, scores, accepted rules, or download permissions.
 """
@@ -103,6 +108,42 @@ async def search_candidates(deps: LobbyistDeps) -> list[Competition]:
     return found
 
 
+def selection_prompt(criteria: MissionCriteria, candidates: Sequence[Competition]) -> str:
+    """Compose a selection request that already carries the observed candidates.
+
+    Args:
+        criteria: Mission constraints the candidates were filtered by.
+        candidates: Observed competitions, bounded by ``MAX_CANDIDATES``.
+
+    Returns:
+        JSON holding the criteria and bounded candidate summaries, so selection
+        needs no tool call and works with models that call tools unreliably.
+    """
+    return json.dumps(
+        {
+            "criteria": criteria.model_dump(mode="json"),
+            "candidates": [_summarize(item).model_dump(mode="json") for item in candidates],
+        }
+    )
+
+
+def fallback_selection(candidates: Sequence[Competition]) -> Competition:
+    """Choose deterministically when no model selection is available.
+
+    Args:
+        candidates: Observed competitions that already satisfy the hard constraints.
+
+    Returns:
+        The candidate with the latest deadline, ties broken by identifier.
+
+    Raises:
+        ValueError: No candidate was observed.
+    """
+    if not candidates:
+        raise ValueError("No observed competition is available to select")
+    return max(candidates, key=lambda competition: (competition.deadline, competition.id))
+
+
 @lobbyist_toolset.tool
 async def discover(ctx: RunContext[LobbyistDeps]) -> list[CompetitionSummary]:
     """Find real competitions satisfying the user's hard constraints."""
@@ -145,7 +186,7 @@ def _validate_selection(ctx: RunContext[LobbyistDeps], output: DiscoveryResult) 
         raise ModelRetry("Call the discovery tool before selecting a competition")
     if output.competition_id not in ctx.deps.observed:
         observed = ", ".join(sorted(ctx.deps.observed)[:20])
-        raise ModelRetry(f"Select an ID returned by the discovery tool: {observed}")
+        raise ModelRetry(f"Select one of the observed competition IDs: {observed}")
     return output
 
 

@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pandas as pd
 import pytest
+from pydantic import BaseModel
 from pydantic_ai import ModelResponse, ToolCallPart
 from pydantic_ai.messages import ModelMessage
 from pydantic_ai.models.fallback import FallbackModel
@@ -31,6 +32,7 @@ from agent_k.evolution import (
 from agent_k.hints import profile_training_data, summarize_profile
 from agent_k.lobbyist import (
     CompetitionSummary,
+    DiscoveryResult,
     LobbyistDeps,
     _summarize,
     fallback_selection,
@@ -40,7 +42,13 @@ from agent_k.lobbyist import (
 from agent_k.metrics import MetricDirection, MetricId
 from agent_k.models import Competition, CompetitionType, EvaluationMetric, MissionCriteria
 from agent_k.providers import resolve_model
-from agent_k.scientist import _normalize_url, profile_report, scientist_agent
+from agent_k.scientist import (
+    ResearchFinding,
+    ResearchReport,
+    _normalize_url,
+    profile_report,
+    scientist_agent,
+)
 
 __all__ = ()
 
@@ -286,3 +294,11 @@ async def test_selection_needs_no_tool_call_and_rejects_unobserved_ids() -> None
     assert result.output.competition_id == "beta"
     assert result.usage().requests == 2
     assert result.usage().tool_calls == 0
+
+
+@pytest.mark.parametrize("output", [DiscoveryResult, ResearchFinding, ResearchReport])
+def test_agent_output_schemas_describe_every_field(output: type[BaseModel]) -> None:
+    properties = output.model_json_schema()["properties"]
+
+    assert set(properties) == set(output.model_fields)
+    assert all(field.get("description") for field in properties.values())

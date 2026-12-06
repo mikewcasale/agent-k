@@ -55,9 +55,13 @@ class LobbyistDeps:
 class DiscoveryResult(BaseModel):
     """Selection constrained to an observed competition identifier."""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, use_attribute_docstrings=True)
+
     competition_id: str
+    """Identifier of one observed competition, copied exactly as listed."""
+
     rationale: str = Field(min_length=1)
+    """Why this candidate fits the criteria, citing only observed metadata."""
 
 
 class CompetitionSummary(BaseModel):

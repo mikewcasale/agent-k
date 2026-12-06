@@ -48,21 +48,37 @@ from local fitness. External data is disallowed unless rules explicitly permit i
 class ResearchFinding(BaseModel):
     """A recommendation with an observed source and a measurable validation step."""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, use_attribute_docstrings=True)
+
     recommendation: str
+    """One generic technique to try, stated so it can be implemented directly."""
+
     source: HttpUrl
+    """URL returned by the paper search tool that supports the recommendation."""
+
     validation: str
+    """How to confirm the technique helps using the trusted validation metric."""
 
 
 class ResearchReport(BaseModel):
     """Research output, separate from measured evaluation results."""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, use_attribute_docstrings=True)
+
     summary: str
+    """Short account of the problem and the evidence that was actually observed."""
+
     findings: tuple[ResearchFinding, ...] = ()
+    """Cited recommendations; leave empty when no source was observed."""
+
     recommendations: tuple[str, ...] = Field(min_length=1)
+    """Techniques to test, most valuable first, each usable without further context."""
+
     external_data_allowed: bool = False
+    """Keep false; this toolset cannot verify competition rules on external data."""
+
     external_data_evidence: str | None = None
+    """Quoted rule text permitting external data, when one was observed."""
 
 
 @dataclass

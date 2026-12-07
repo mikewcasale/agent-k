@@ -68,6 +68,11 @@ training data alone and lead the evolution prompt ahead of model-authored resear
 ranks minimized metrics relative to the measured baseline, so a relative improvement moves search
 fitness by the same amount at any metric scale.
 
+The OpenEvolve population is sized to the iteration budget: one island per twenty iterations, up
+to five, each migrating about three times. Its defaults of five islands and a fifty-generation
+migration interval would split a mission budget into searches that never share an improvement.
+Each mutation request carries an explicit timeout, retry count, and output-token budget.
+
 Custom regression objectives start boosting from a constant computed on the training target: the
 mean for squared losses, the median for pseudo-Huber and smooth L1, and the configured quantile for
 the smooth quantile loss. LightGBM applies no such starting point to custom objectives by itself,

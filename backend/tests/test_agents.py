@@ -21,8 +21,10 @@ from agent_k.datasets import discover_dataset
 from agent_k.evaluator import CandidateEngine, EvaluationResult, build_submission_spec
 from agent_k.evolution import (
     EvolutionSettings,
+    _model_config,
     build_system_message,
     search_fitness,
+    search_shape,
     validate_model_specs,
 )
 from agent_k.hints import profile_training_data, summarize_profile
@@ -295,6 +297,33 @@ def test_unreachable_evolution_models_fail_before_the_mission_starts(
         validate_model_specs(("anthropic:claude-sonnet-4-6",))
     with pytest.raises(ValueError, match="At least one"):
         validate_model_specs(())
+
+
+def test_search_shape_scales_islands_to_the_iteration_budget() -> None:
+    assert search_shape(1) == (1, 3)
+    assert search_shape(20) == (1, 6)
+    assert search_shape(40) == (2, 6)
+    assert search_shape(100) == (5, 6)
+    assert search_shape(200) == (5, 13)
+    for iterations in range(1, 201):
+        islands, interval = search_shape(iterations)
+        # Every island reaches at least one migration within its share of the budget.
+        assert islands == 1 or interval <= iterations // islands
+
+
+def test_evolution_model_entries_carry_explicit_request_limits() -> None:
+    from openevolve.llm.openai import OpenAILLM
+
+    settings = EvolutionSettings(
+        model_specs=("devstral:local",), request_timeout_seconds=240, max_output_tokens=6000
+    )
+    entry = _model_config("devstral:local", settings)
+    client = OpenAILLM(entry)
+
+    assert (client.timeout, client.max_tokens) == (240, 6000)
+    # OpenEvolve adds one to these; an entry left at None fails every request.
+    assert isinstance(client.retries, int) and isinstance(client.retry_delay, int)
+    assert client.temperature is not None and client.top_p is not None
 
 
 def test_search_fitness_resolves_improvements_at_any_metric_scale() -> None:

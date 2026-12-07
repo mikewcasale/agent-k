@@ -45,6 +45,7 @@ class Settings(BaseSettings):
     allow_submissions: bool = False
     phase_timeout_seconds: int = Field(default=3600, ge=60)
     evolution_iterations: int = Field(default=20, ge=1, le=MAX_MISSION_EVOLUTION_ROUNDS)
+    evolution_max_output_tokens: int = Field(default=8192, ge=512, le=65_536)
     evaluation_timeout_seconds: int = Field(default=1200, ge=1)
     evaluation_parallelism: int = Field(default=1, ge=1, le=16)
     sandbox_image: str | None = None

@@ -356,6 +356,8 @@ class MissionContext:
             guidance=_evolution_guidance(state),
             parallel_evaluations=self.settings.evaluation_parallelism,
             evaluation_timeout_seconds=self.settings.evaluation_timeout_seconds,
+            request_timeout_seconds=self.settings.agent_request_timeout_seconds,
+            max_output_tokens=self.settings.evolution_max_output_tokens,
         )
         state.evolution = await run_evolution(
             initial_program=Path(state.selected_program),

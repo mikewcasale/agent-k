@@ -44,6 +44,7 @@ __all__ = (
     "evaluate_stage1",
     "evaluate_stage2",
     "run_evolution",
+    "search_fitness",
     "validate_model_specs",
     "write_seed_program",
 )
@@ -77,6 +78,8 @@ class EvolutionContext(BaseModel):
     workdir: str
     limits: SandboxLimits = Field(default_factory=SandboxLimits)
     gpu_devices: tuple[str, ...] = ()
+    baseline_score: float | None = Field(default=None, allow_inf_nan=False)
+    """Trusted baseline score that anchors search fitness for minimized metrics."""
 
 
 class EvolutionOutcome(BaseModel):
@@ -271,13 +274,11 @@ def evaluate(program_path: str) -> NativeEvaluationResult:
             Path(os.environ[_CONTEXT_ENVIRONMENT]).read_bytes(),
         )
         result = evaluate_program(Path(program_path), context)
-        quality = (
-            result.score if result.direction is MetricDirection.MAXIMIZE else 1 / (1 + result.score)
-        )
-        fitness = 0.3 + 0.7 * max(0.0, min(1.0, quality))
         return NativeEvaluationResult(
             metrics={
-                "combined_score": fitness,
+                "combined_score": search_fitness(
+                    result.score, result.direction, baseline=context.baseline_score
+                ),
                 "metric_value": result.score,
                 "valid": 1.0,
                 "full_evaluation": 1.0,
@@ -324,6 +325,7 @@ async def run_evolution(
     from openevolve.config import Config
 
     validate_model_specs(settings.model_specs)
+    context = context.model_copy(update={"baseline_score": baseline.score})
     output = Path(context.workdir) / "native"
     output.mkdir(parents=True, exist_ok=True)
     context_path = Path(context.workdir) / "context.json"
@@ -432,6 +434,37 @@ async def run_evolution(
         checkpoint_path=str(checkpoints[-1]) if checkpoints else None,
         selected_baseline=selected == initial_program,
     )
+
+
+def search_fitness(
+    score: float,
+    direction: MetricDirection,
+    *,
+    baseline: float | None = None,
+) -> float:
+    """Map a trusted metric value onto the bounded fitness OpenEvolve ranks by.
+
+    Args:
+        score: Host-computed validation metric for one fully evaluated candidate.
+        direction: Whether larger or smaller metric values are better.
+        baseline: Trusted baseline score for the same metric and split, when known.
+
+    Returns:
+        A value in ``[0.3, 1.0]``, above every invalid or partial evaluation, that
+        increases strictly as the metric improves.
+
+    Minimized metrics are unbounded, so their fitness is measured relative to the
+    baseline: the baseline maps to 0.65 and a 1% improvement moves fitness by the
+    same amount whether the metric is a 0.4 log loss or a 30,000 RMSE. Without a
+    positive baseline the scale falls back to ``1 / (1 + score)``.
+    """
+    if direction is MetricDirection.MAXIMIZE:
+        quality = score
+    elif baseline is not None and baseline > 0:
+        quality = baseline / (baseline + max(score, 0.0))
+    else:
+        quality = 1 / (1 + max(score, 0.0))
+    return 0.3 + 0.7 * max(0.0, min(1.0, quality))
 
 
 def validate_model_specs(specs: Sequence[str]) -> None:

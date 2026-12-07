@@ -16,7 +16,7 @@ from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from importlib.resources import files
 from pathlib import Path, PurePosixPath
-from typing import Any, Literal
+from typing import Any, Literal, Self
 
 from pydantic import (
     AwareDatetime,
@@ -238,7 +238,7 @@ class AppendEventsRequest(WireModel):
     events: tuple[WorkerEvent, ...] = Field(min_length=1, max_length=256)
 
     @model_validator(mode="after")
-    def validate_order(self) -> AppendEventsRequest:
+    def validate_order(self) -> Self:
         """Require strictly increasing event sequences within a batch."""
         sequences = [event.sequence for event in self.events]
         if sequences != sorted(set(sequences)):
@@ -388,7 +388,7 @@ class JobCompletionRequest(WireModel):
     artifacts: tuple[ArtifactReference, ...] = ()
 
     @model_validator(mode="after")
-    def validate_result_envelope(self) -> JobCompletionRequest:
+    def validate_result_envelope(self) -> Self:
         """Require duplicated terminal metadata to match the signed result body."""
         if self.final_event_sequence != self.result.final_event_sequence:
             raise ValueError("finalEventSequence must match result.finalEventSequence")
@@ -490,7 +490,7 @@ class MigrationCreateRequest(WireModel):
     content_type: Literal["application/json", "application/x-sqlite3"]
 
     @model_validator(mode="after")
-    def validate_content_type(self) -> MigrationCreateRequest:
+    def validate_content_type(self) -> Self:
         """Match the content type to the legacy source family."""
         expected = {
             MigrationSourceKind.MISSION_STATE: "application/json",
@@ -593,7 +593,7 @@ class PostgresRuntimeStore:
         self._pool: Any = None
         self._dict_row: Any = None
 
-    async def __aenter__(self) -> PostgresRuntimeStore:
+    async def __aenter__(self) -> Self:
         await self.open()
         return self
 

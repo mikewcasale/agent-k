@@ -8,6 +8,7 @@ from __future__ import annotations as _annotations
 
 from collections.abc import Callable
 from enum import StrEnum
+from typing import Self
 
 import numpy as np
 import numpy.typing as npt
@@ -61,7 +62,7 @@ class LossSpec(BaseModel):
     min_hessian: float = Field(default=1e-6, gt=0.0, le=1.0)
 
     @model_validator(mode="after")
-    def validate_relevant_parameters(self) -> LossSpec:
+    def validate_relevant_parameters(self) -> Self:
         """Ensure an objective cannot be configured with unusable curvature."""
         if self.loss_id is LossId.SMOOTH_L1 and self.squared_weight == 0.0:
             if self.epsilon < self.min_hessian:

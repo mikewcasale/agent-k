@@ -20,7 +20,7 @@ import sys
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Self
 
 import logfire
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -119,7 +119,7 @@ class WorkerSettings(BaseModel):
         return resolved
 
     @model_validator(mode="after")
-    def validate_heartbeat_interval(self) -> WorkerSettings:
+    def validate_heartbeat_interval(self) -> Self:
         """Keep two heartbeat opportunities inside every configured lease."""
         if self.heartbeat_seconds * 2 >= self.lease_seconds:
             raise ValueError("heartbeat_seconds must be less than half of lease_seconds")

@@ -10,7 +10,7 @@ import hashlib
 import math
 from enum import StrEnum
 from pathlib import Path
-from typing import Final
+from typing import Final, Self
 
 import pandas as pd
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -125,7 +125,7 @@ class DatasetManifest(BaseModel):
     discovery_notes: tuple[str, ...] = ()
 
     @model_validator(mode="after")
-    def validate_contract(self) -> DatasetManifest:
+    def validate_contract(self) -> Self:
         """Reject ambiguous or internally inconsistent manifests."""
         if not self.id_columns:
             raise ValueError("at least one ID column is required")

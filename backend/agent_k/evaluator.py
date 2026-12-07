@@ -12,7 +12,7 @@ import shutil
 import time
 from enum import StrEnum
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 import numpy as np
 import pandas as pd
@@ -106,7 +106,7 @@ class CandidateSpec(BaseModel):
     offline_assets: dict[str, str] = Field(default_factory=dict)
 
     @model_validator(mode="after")
-    def validate_engine_and_problem(self) -> CandidateSpec:
+    def validate_engine_and_problem(self) -> Self:
         """Reject engine, modality, and task combinations that cannot execute."""
         engines = {
             DataModality.TABULAR: {CandidateEngine.LIGHTGBM, CandidateEngine.KUMO},
@@ -151,7 +151,7 @@ class CandidateResult(BaseModel):
     error: str | None = None
 
     @model_validator(mode="after")
-    def validate_terminal_payload(self) -> CandidateResult:
+    def validate_terminal_payload(self) -> Self:
         """Require complete artifacts on success and an explanation on failure."""
         artifacts = (
             self.predictions_path,
@@ -447,12 +447,7 @@ def evaluate_candidate(request: EvaluationRequest) -> EvaluationResult:
         request.class_labels,
     )
     expected_columns = (*request.id_columns, *expected_predictions)
-    prediction_frame = _read_evaluation_csv(
-        predictions_path,
-        request.id_columns,
-        expected_predictions,
-        request.metric_id,
-    )
+    prediction_frame = _read_evaluation_csv(predictions_path)
     if result.row_count != len(prediction_frame):
         raise ValueError("prediction row count differs from candidate result metadata")
     if result.prediction_columns != expected_predictions:
@@ -588,12 +583,7 @@ def write_submission(
         manifest.target_columns,
         manifest.class_labels,
     )
-    predictions = _read_evaluation_csv(
-        prediction_path,
-        manifest.id_columns,
-        internal_columns,
-        resolved_metric,
-    )
+    predictions = _read_evaluation_csv(prediction_path)
     _require_exact_columns(
         predictions,
         (*manifest.id_columns, *internal_columns),
@@ -726,13 +716,8 @@ def _copy_image_assets(
             shutil.copy2(source, destination)
 
 
-def _read_evaluation_csv(
-    path: Path,
-    id_columns: tuple[str, ...],
-    value_columns: tuple[str, ...],
-    metric_id: MetricId,
-) -> pd.DataFrame:
-    del id_columns, value_columns, metric_id
+def _read_evaluation_csv(path: Path) -> pd.DataFrame:
+    """Read a prediction artifact as text so identifiers and labels keep their spelling."""
     return pd.read_csv(path, dtype=str)
 
 

@@ -8,7 +8,7 @@ from __future__ import annotations as _annotations
 
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Final, Self
+from typing import Final, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validator, model_validator
 from pydantic.alias_generators import to_camel
@@ -154,8 +154,8 @@ class Submission(BaseModel):
     private_score: float | None = Field(
         default=None, description="Private leaderboard score (after competition ends)"
     )
-    status: str = Field(
-        default="pending", pattern=r"^(pending|complete|error)$", description="Submission status"
+    status: Literal["pending", "complete", "error"] = Field(
+        default="pending", description="Submission status"
     )
     error_message: str | None = Field(default=None, description="Error message if failed")
 

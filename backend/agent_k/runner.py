@@ -41,7 +41,7 @@ from .stores import (
     MigrationCreateRequest,
     MigrationCreateResponse,
     MigrationRecord,
-    MissionInterrupted,
+    MissionInterruptedError,
     MissionRunResult,
     MissionSnapshot,
     MissionSnapshotRecord,
@@ -519,7 +519,7 @@ async def _run_mission(job_path: Path, output_path: Path) -> int:
             result = await run_mission(lease, client, workdir)
             outcome = _MissionProcessOutcome(status="completed", result=result)
             code = 0
-        except MissionInterrupted as error:
+        except MissionInterruptedError as error:
             outcome = _MissionProcessOutcome(
                 status="interrupted",
                 action=error.action,

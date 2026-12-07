@@ -30,6 +30,7 @@ from pydantic import (
     ValidationError,
     model_validator,
 )
+from pydantic.alias_generators import to_camel
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from .exceptions import (
@@ -102,16 +103,16 @@ class KaggleAuth(httpx.Auth):
 
 
 class _CompetitionPayload(BaseModel):
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="ignore", alias_generator=to_camel, populate_by_name=True)
     ref: str
     title: str
     description: str | None = None
     category: str = "Community"
-    evaluationMetric: str
+    evaluation_metric: str
     deadline: datetime
     reward: str | int | None = None
-    maxTeamSize: int = 1
-    maxDailySubmissions: int = 5
+    max_team_size: int = 1
+    max_daily_submissions: int = 5
     tags: list[str | _TagPayload] = Field(default_factory=list)
     url: str | None = None
 
@@ -141,12 +142,13 @@ class _SubmissionReceipt(BaseModel):
 
 
 class _SubmissionPayload(BaseModel):
+    model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)
     ref: str | int
-    fileName: str
-    hasPublicScore: bool = False
-    publicScore: float | None = None
-    privateScore: float | None = None
-    errorDescription: str | None = None
+    file_name: str
+    has_public_score: bool = False
+    public_score: float | None = None
+    private_score: float | None = None
+    error_description: str | None = None
 
 
 class _LeaderboardRow(BaseModel):
@@ -359,18 +361,18 @@ class KaggleAdapter:
             if str(item.ref) != submission_id:
                 continue
             status: Literal["pending", "complete", "error"] = "pending"
-            if item.errorDescription:
+            if item.error_description:
                 status = "error"
-            elif item.hasPublicScore:
+            elif item.has_public_score:
                 status = "complete"
             return Submission(
                 id=submission_id,
                 competition_id=slug,
-                file_name=item.fileName,
+                file_name=item.file_name,
                 status=status,
-                public_score=item.publicScore,
-                private_score=item.privateScore,
-                error_message=item.errorDescription,
+                public_score=item.public_score,
+                private_score=item.private_score,
+                error_message=item.error_description,
             )
         raise SubmissionError(slug, "Submission receipt not found", submission_id=submission_id)
 
@@ -524,7 +526,7 @@ def parse_metric(value: str) -> EvaluationMetric:
 
 
 def _parse_competition(payload: _CompetitionPayload) -> Competition:
-    metric = parse_metric(payload.evaluationMetric)
+    metric = parse_metric(payload.evaluation_metric)
     category = payload.category.lower().replace(" ", "_")
     reward = str(payload.reward or "")
     prize = int(re.sub(r"[^0-9]", "", reward)) if re.search(r"\d", reward) else None
@@ -545,8 +547,8 @@ def _parse_competition(payload: _CompetitionPayload) -> Competition:
         else "minimize",
         deadline=payload.deadline,
         prize_pool=prize,
-        max_team_size=payload.maxTeamSize,
-        max_daily_submissions=payload.maxDailySubmissions,
+        max_team_size=payload.max_team_size,
+        max_daily_submissions=payload.max_daily_submissions,
         tags=tags,
         url=payload.url,
     )

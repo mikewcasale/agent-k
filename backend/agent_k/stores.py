@@ -63,7 +63,7 @@ __all__ = (
     "MigrationSourceKind",
     "MigrationStatus",
     "MissionRecord",
-    "MissionInterrupted",
+    "MissionInterruptedError",
     "MissionRunResult",
     "MissionSnapshot",
     "MissionSnapshotRecord",
@@ -541,7 +541,7 @@ class RuntimeStoreError(RuntimeError):
     retryable = False
 
 
-class MissionInterrupted(RuntimeError):
+class MissionInterruptedError(RuntimeError):
     """Signal a durably checkpointed pause or cancellation to the worker."""
 
     def __init__(

@@ -71,7 +71,7 @@ from .stores import (
     ArtifactReference,
     ControlAction,
     JobLease,
-    MissionInterrupted,
+    MissionInterruptedError,
     MissionRunResult,
     MissionSnapshot,
 )
@@ -176,7 +176,7 @@ class MissionContext:
             try:
                 async with asyncio.timeout(self.settings.phase_timeout_seconds):
                     await operation(state)
-            except MissionInterrupted:
+            except MissionInterruptedError:
                 raise
             except Exception as exc:
                 await self.emitter.emit_phase_error(name, str(exc), recoverable=False)
@@ -492,7 +492,7 @@ class MissionContext:
                 duration_ms=int((time.monotonic() - self.started) * 1000),
                 phases_completed=state.phases_completed,
             )
-        raise MissionInterrupted(
+        raise MissionInterruptedError(
             action, directive.reason, final_event_sequence=self.tracker.sequence
         )
 
@@ -1019,7 +1019,7 @@ async def run_mission(job: JobLease, client: WorkerApiClient, workdir: Path) -> 
         A terminal result referencing verified artifacts and the final event sequence.
 
     Raises:
-        MissionInterrupted: A pause or cancellation has been durably acknowledged.
+        MissionInterruptedError: A pause or cancellation has been durably acknowledged.
         ValueError: Configuration, restored state, or a mission contract is invalid.
         TimeoutError: A phase or remote submission remains incomplete past its deadline.
 

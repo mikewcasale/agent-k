@@ -42,11 +42,18 @@ from .exceptions import (
 )
 from .models import Competition, CompetitionType, EvaluationMetric, LeaderboardEntry, Submission
 
-__all__ = ("KaggleAdapter", "KaggleAuth", "KaggleSettings", "parse_metric", "validate_slug")
+__all__ = (
+    "KaggleAdapter",
+    "KaggleAuth",
+    "KaggleSettings",
+    "parse_metric",
+    "validate_slug",
+)
 
 _TITLE_LIMIT: Final[int] = 500
 _DESCRIPTION_LIMIT: Final[int] = 10_000
 _RETRYABLE_STATUSES: Final[frozenset[int]] = frozenset({429, 500, 502, 503, 504})
+_MAX_FILE_PAGES: Final[int] = 50
 _LISTING: Final[TypeAdapter[list[dict[str, Any]]]] = TypeAdapter(list[dict[str, Any]])
 
 
@@ -130,6 +137,9 @@ class _FilePayload(BaseModel):
 class _FileListing(BaseModel):
     model_config = ConfigDict(extra="ignore")
     files: list[_FilePayload]
+    next_page_token: str | None = Field(
+        default=None, validation_alias=AliasChoices("nextPageToken", "next_page_token")
+    )
 
 
 class _UploadPayload(BaseModel):
@@ -289,20 +299,15 @@ class KaggleAdapter:
         slug = validate_slug(competition_id)
         root = Path(destination).resolve()
         root.mkdir(parents=True, exist_ok=True, mode=0o700)
-        response = await self._request("GET", f"/competitions/data/list/{slug}")
-        self._check_rules(response, slug)
-        response.raise_for_status()
-        raw = response.json()
-        listing = _FileListing.model_validate({"files": raw} if isinstance(raw, list) else raw)
         downloaded: list[str] = []
         total_bytes = 0
         limit = self.config.max_download_bytes
-        for item in listing.files:
-            path = (root / item.name).resolve()
-            if not path.is_relative_to(root) or path == root or Path(item.name).is_absolute():
+        for name in await self._list_data_files(slug):
+            path = (root / name).resolve()
+            if not path.is_relative_to(root) or path == root or Path(name).is_absolute():
                 raise ValueError("Download name escapes dataset directory")
             path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            url = f"{self.config.base_url}/competitions/data/download/{slug}/{quote(item.name)}"
+            url = f"{self.config.base_url}/competitions/data/download/{slug}/{quote(name)}"
             total_bytes += await self._download(url, path, budget=limit - total_bytes)
             downloaded.append(str(path))
         return downloaded
@@ -375,6 +380,45 @@ class KaggleAdapter:
                 error_message=item.error_description,
             )
         raise SubmissionError(slug, "Submission receipt not found", submission_id=submission_id)
+
+    async def _list_data_files(self, slug: str) -> list[str]:
+        """List every competition data file, following Kaggle's page tokens.
+
+        Args:
+            slug: Validated competition slug.
+
+        Returns:
+            Distinct file names in listing order.
+
+        Raises:
+            CompetitionRulesNotAcceptedError: The competition rules are not accepted.
+            ValueError: The listing continues past the page limit, so the dataset
+                would be incomplete.
+            httpx.HTTPError: A listing request fails.
+
+        Kaggle returns twenty files per page. The first request is unchanged from
+        an unpaginated call; later pages are requested only when a token is returned.
+        """
+        names: dict[str, None] = {}
+        token: str | None = None
+        for _ in range(_MAX_FILE_PAGES):
+            response = await self._request(
+                "GET",
+                f"/competitions/data/list/{slug}",
+                params={"pageToken": token} if token else None,
+            )
+            self._check_rules(response, slug)
+            response.raise_for_status()
+            listing = _parse_file_listing(response.json())
+            before = len(names)
+            names.update(dict.fromkeys(item.name for item in listing.files))
+            token = listing.next_page_token
+            # A page that adds nothing means the token is not advancing the listing.
+            if not token or len(names) == before:
+                return list(names)
+        raise ValueError(
+            f"Competition {slug} lists more than {_MAX_FILE_PAGES} pages of data files"
+        )
 
     async def _download(self, url: str, path: Path, *, budget: int) -> int:
         """Stream one file to ``path`` atomically, retrying interrupted transfers.
@@ -469,6 +513,18 @@ def _listing_items(response: httpx.Response, key: str) -> list[dict[str, Any]]:
     if isinstance(body, dict):
         body = body.get(key, [])
     return _LISTING.validate_python(body)
+
+
+def _parse_file_listing(body: object) -> _FileListing:
+    """Validate a data-file listing that is a bare array or a paged object.
+
+    Args:
+        body: Decoded JSON from Kaggle's competition data listing.
+
+    Returns:
+        The listed files and, when more pages exist, the token for the next one.
+    """
+    return _FileListing.model_validate({"files": body} if isinstance(body, list) else body)
 
 
 def _retry_delay(response: httpx.Response, attempt: int) -> float:

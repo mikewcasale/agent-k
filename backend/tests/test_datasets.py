@@ -6,13 +6,16 @@ Licensed under the MIT License.
 
 from __future__ import annotations as _annotations
 
+import zipfile
 from pathlib import Path
 
 import pandas as pd
+import pytest
 from sklearn.datasets import load_breast_cancer, load_diabetes
 
 from agent_k.datasets import ProblemType, discover_dataset
 from agent_k.evaluator import materialize_trusted_splits
+from agent_k.mission import _extract_archives
 
 __all__ = ()
 
@@ -80,3 +83,36 @@ def test_discovers_real_regression_data(tmp_path: Path) -> None:
     assert manifest.problem_type is ProblemType.TABULAR_REGRESSION
     assert manifest.target_columns == ("target",)
     assert manifest.class_labels == ()
+
+
+def test_archives_repeating_an_extracted_file_expand_once(tmp_path: Path) -> None:
+    root = tmp_path / "dataset"
+    root.mkdir()
+    table = load_diabetes(as_frame=True).frame.to_csv(index=False)
+    (root / "train.csv").write_text(table, encoding="utf-8")
+    with zipfile.ZipFile(root / "train.csv.zip", "w") as archive:
+        archive.writestr("train.csv", table)
+        archive.writestr("__MACOSX/._train.csv", "resource fork")
+    with zipfile.ZipFile(root / "test.zip", "w") as archive:
+        archive.writestr("nested/test.csv", table)
+        archive.writestr(".DS_Store", "finder metadata")
+
+    _extract_archives(root)
+    _extract_archives(root)
+
+    assert (root / "train.csv").read_text(encoding="utf-8") == table
+    assert (root / "nested" / "test.csv").read_text(encoding="utf-8") == table
+    assert not (root / "__MACOSX").exists() and not (root / ".DS_Store").exists()
+
+
+def test_archive_entry_conflicting_with_an_existing_file_is_rejected(tmp_path: Path) -> None:
+    root = tmp_path / "dataset"
+    root.mkdir()
+    frame = load_diabetes(as_frame=True).frame
+    (root / "train.csv").write_text(frame.to_csv(index=False), encoding="utf-8")
+    with zipfile.ZipFile(root / "other.zip", "w") as archive:
+        archive.writestr("train.csv", frame.iloc[:100].to_csv(index=False))
+
+    with pytest.raises(ValueError, match="conflicts with existing file train.csv"):
+        _extract_archives(root)
+    assert len(pd.read_csv(root / "train.csv")) == len(frame)

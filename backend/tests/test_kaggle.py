@@ -16,6 +16,7 @@ from agent_k.kaggle import (
     KaggleAuth,
     KaggleSettings,
     _CompetitionPayload,
+    _parse_file_listing,
     _SubmissionPayload,
     parse_metric,
     validate_slug,
@@ -128,3 +129,15 @@ def test_listing_payloads_accept_camel_and_snake_case_fields() -> None:
 
     assert camel == snake and camel.max_team_size == 3
     assert submission.has_public_score and submission.public_score == 0.91
+
+
+def test_file_listings_expose_the_next_page_token_in_either_shape() -> None:
+    paged = _parse_file_listing(
+        {"files": [{"name": "train.csv"}, {"nameNullable": "test.csv"}], "nextPageToken": "abc"}
+    )
+    last = _parse_file_listing({"files": [{"name": "sample_submission.csv"}], "nextPageToken": ""})
+    bare = _parse_file_listing([{"name": "train.csv"}])
+
+    assert [item.name for item in paged.files] == ["train.csv", "test.csv"]
+    assert paged.next_page_token == "abc"
+    assert not last.next_page_token and bare.next_page_token is None

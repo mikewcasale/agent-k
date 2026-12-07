@@ -498,18 +498,25 @@ def parse_metric(value: str) -> EvaluationMetric:
     aliases = {
         "accuracy": EvaluationMetric.ACCURACY,
         "categorizationaccuracy": EvaluationMetric.ACCURACY,
+        "areaunderreceiveroperatingcharacteristiccurve": EvaluationMetric.AUC,
+        "areaunderroccurve": EvaluationMetric.AUC,
         "auc": EvaluationMetric.AUC,
         "rocauc": EvaluationMetric.AUC,
+        "rocaucscore": EvaluationMetric.AUC,
         "logloss": EvaluationMetric.LOG_LOSS,
         "logarithmicloss": EvaluationMetric.LOG_LOSS,
+        "multiclasslogloss": EvaluationMetric.LOG_LOSS,
+        "multiclassloss": EvaluationMetric.LOG_LOSS,
         "f1": EvaluationMetric.F1,
         "f1score": EvaluationMetric.F1,
         "rmse": EvaluationMetric.RMSE,
         "rootmeansquarederror": EvaluationMetric.RMSE,
+        "rootmeansquareerror": EvaluationMetric.RMSE,
         "mae": EvaluationMetric.MAE,
         "meanabsoluteerror": EvaluationMetric.MAE,
         "rmsle": EvaluationMetric.RMSLE,
         "rootmeansquaredlogarithmicerror": EvaluationMetric.RMSLE,
+        "rootmeansquarelogarithmicerror": EvaluationMetric.RMSLE,
     }
     if key not in aliases:
         raise ValueError(f"Unsupported competition metric: {value}")

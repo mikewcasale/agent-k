@@ -9,7 +9,7 @@ from __future__ import annotations as _annotations
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, Literal
 
 import numpy as np
 import pandas as pd
@@ -56,7 +56,7 @@ class _VisionConfig(BaseModel):
 
     batch_size: int = Field(default=32, ge=1, le=512)
     cpu_threads: int = Field(default=1, ge=1, le=64)
-    device_policy: str = "auto"
+    device_policy: Literal["auto", "cuda_required", "cpu"] = "auto"
     epochs: int = Field(default=5, ge=1, le=100)
     freeze_backbone: bool = False
     image_size: int = Field(default=224, ge=32, le=1_024)

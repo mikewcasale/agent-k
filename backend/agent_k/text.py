@@ -81,7 +81,7 @@ class _TransformerConfig(BaseModel):
 
     batch_size: int = Field(default=16, ge=1, le=256)
     cpu_threads: int = Field(default=1, ge=1, le=64)
-    device_policy: str = "auto"
+    device_policy: Literal["auto", "cuda_required", "cpu"] = "auto"
     epochs: int = Field(default=3, ge=1, le=20)
     learning_rate: float = Field(default=2e-5, gt=0.0, le=1e-2)
     max_length: int = Field(default=256, ge=8, le=4_096)

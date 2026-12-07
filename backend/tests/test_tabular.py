@@ -256,6 +256,41 @@ def test_early_stopping_refits_on_all_training_rows(tmp_path: Path) -> None:
     assert score > 0.95
 
 
+def test_log_target_transform_fits_real_diabetes_in_log_space(tmp_path: Path) -> None:
+    frame = load_diabetes(as_frame=True).frame
+
+    builtin, diagnostics, predictions = _score(
+        tmp_path, "log", frame, MetricId.RMSLE, {"target_transform": "log1p"}
+    )
+    custom, _, _ = _score(
+        tmp_path,
+        "log-custom",
+        frame,
+        MetricId.RMSLE,
+        {"target_transform": "log1p", "loss": {"loss_id": "squared_error"}},
+    )
+
+    assert diagnostics["target_transform"] == "log1p"
+    assert builtin == pytest.approx(custom, rel=1e-6)
+    assert 0.0 < builtin < 0.5
+    assert (predictions["target"] > 0).all()
+
+
+def test_log_target_transform_rejects_unsupported_targets(tmp_path: Path) -> None:
+    shifted = load_diabetes(as_frame=True).frame
+    shifted["target"] -= 400.0
+    with pytest.raises(ValueError, match="targets above -1"):
+        _score(tmp_path, "shifted", shifted, MetricId.RMSE, {"target_transform": "log1p"})
+    with pytest.raises(ValueError, match="regression candidates only"):
+        _score(
+            tmp_path,
+            "classes",
+            load_breast_cancer(as_frame=True).frame,
+            MetricId.AUC,
+            {"target_transform": "log1p"},
+        )
+
+
 def test_fold_count_cannot_exceed_smallest_class(tmp_path: Path) -> None:
     frame = load_breast_cancer(as_frame=True).frame
     rare = pd.concat((frame[frame["target"] == 0].head(3), frame[frame["target"] == 1].head(60)))
@@ -272,5 +307,12 @@ def test_fold_count_cannot_exceed_smallest_class(tmp_path: Path) -> None:
 def test_lightgbm_contract_names_every_accepted_hyperparameter() -> None:
     contract = describe_hyperparameters(CandidateEngine.LIGHTGBM)
 
-    for name in ("num_leaves", "folds", "early_stopping_rounds", "smooth_quantile", "min_hessian"):
+    for name in (
+        "num_leaves",
+        "folds",
+        "early_stopping_rounds",
+        "target_transform",
+        "smooth_quantile",
+        "min_hessian",
+    ):
         assert name in contract

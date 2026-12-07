@@ -67,6 +67,7 @@ _LIGHTGBM_PARAMETERS: Final[frozenset[str]] = frozenset(
         "reg_lambda",
         "subsample",
         "subsample_freq",
+        "target_transform",
     }
 )
 
@@ -100,6 +101,7 @@ class _TrainingPlan(BaseModel):
 
     early_stopping_rounds: int = Field(default=0, ge=0, le=1_000)
     folds: int = Field(default=1, ge=1, le=10)
+    target_transform: Literal["none", "log1p"] = "none"
 
 
 type _Partition = tuple[np.ndarray[Any, Any], np.ndarray[Any, Any] | None]
@@ -154,8 +156,10 @@ def describe_hyperparameters(engine: CandidateEngine) -> str:
     return (
         f"LightGBM estimator hyperparameters: {', '.join(estimator)}. "
         f"Training-only resampling (JSON schema): {hyperparameter_schema(_TrainingPlan)}; "
-        "folds >= 2 averages one model per fold, and early_stopping_rounds > 0 stops on "
-        "held-out training rows. "
+        "folds >= 2 averages one model per fold, early_stopping_rounds > 0 stops on "
+        "held-out training rows, and target_transform='log1p' fits regression targets "
+        "greater than -1 in log space and inverts predictions, which optimizes RMSLE "
+        "directly and steadies right-skewed targets. "
         f"Optional custom objective under the 'loss' key (JSON schema): "
         f"{hyperparameter_schema(LossSpec)}; classification requires binary_log_loss or "
         "multiclass_log_loss to match the class count. Regression objectives start from a "
@@ -202,6 +206,8 @@ def _lightgbm_prediction_frame(
     if spec.problem_type.task is TaskKind.CLASSIFICATION:
         if len(spec.target_columns) != 1:
             raise ValueError("classification candidates require exactly one target")
+        if plan.target_transform != "none":
+            raise ValueError("target_transform applies to regression candidates only")
         target = bundle.train_targets.iloc[:, 0].astype(str)
         outputs = _fit_lightgbm_classifier(
             spec,
@@ -231,6 +237,7 @@ def _lightgbm_prediction_frame(
     training: dict[str, JsonValue] = {
         "folds": plan.folds,
         "early_stopping_rounds": plan.early_stopping_rounds,
+        "target_transform": plan.target_transform,
         "best_iterations": cast("list[JsonValue]", best_iterations),
     }
     return prediction_frame, len(categorical), loss, training
@@ -581,6 +588,11 @@ def _fit_lightgbm_regressors(
         values = pd.to_numeric(targets[target], errors="raise").to_numpy(dtype=np.float64)
         if not np.isfinite(values).all():
             raise ValueError(f"training target contains non-finite values: {target}")
+        logarithmic = plan.target_transform == "log1p"
+        if logarithmic:
+            if values.min() <= -1.0:
+                raise ValueError(f"log1p target_transform requires targets above -1: {target}")
+            values = np.log1p(values)
         prediction = _fit_lightgbm_ensemble(
             lambda overrides: lgb.LGBMRegressor(**{**parameters, **overrides}),
             train,
@@ -593,6 +605,9 @@ def _fit_lightgbm_regressors(
             best_iterations,
             center=_regression_center(loss),
         )
+        if logarithmic:
+            # Fold models are averaged in log space before the single inversion.
+            prediction = np.expm1(prediction)
         if spec.metric_id is MetricId.RMSLE:
             prediction = np.maximum(prediction, 0.0)
         outputs[target] = prediction

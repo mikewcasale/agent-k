@@ -39,11 +39,18 @@ a request limit and a per-request timeout.
 
 ## LightGBM candidates
 
-LightGBM candidates accept two training-only resampling controls beside the estimator
-hyperparameters. `folds` averages one model per fold of the training rows. `early_stopping_rounds`
-stops boosting on held-out training rows; with a single fold the model is refit on every training
-row at the stopped iteration. Neither control reads validation or acceptance rows, and both default
-to the single fixed-length fit used by the baseline.
+LightGBM candidates accept three training-only controls beside the estimator hyperparameters.
+`folds` averages one model per fold of the training rows. `early_stopping_rounds` stops boosting on
+held-out training rows; with a single fold the model is refit on every training row at the stopped
+iteration. `target_transform="log1p"` fits regression targets greater than -1 in log space and
+inverts the averaged predictions. None of these controls reads validation or acceptance rows, and
+all default to the single fixed-length fit on the raw target used by the baseline.
+
+Research profiles the training rows, including the class balance or skewness of tabular targets,
+and derives recommendations that name only these controls. The recommendations are measured on
+training data alone and lead the evolution prompt ahead of model-authored research. Evolution
+ranks minimized metrics relative to the measured baseline, so a relative improvement moves search
+fitness by the same amount at any metric scale.
 
 Custom regression objectives start boosting from a constant computed on the training target: the
 mean for squared losses, the median for pseudo-Huber and smooth L1, and the configured quantile for

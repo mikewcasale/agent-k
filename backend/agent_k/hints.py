@@ -7,14 +7,25 @@ Licensed under the MIT License.
 from __future__ import annotations as _annotations
 
 from collections import Counter
-from typing import TYPE_CHECKING, Any
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
 if TYPE_CHECKING:
     import pandas as pd
 
-__all__ = ("ColumnProfile", "DatasetProfile", "profile_training_data", "summarize_profile")
+__all__ = (
+    "ColumnProfile",
+    "DatasetProfile",
+    "TargetProfile",
+    "profile_training_data",
+    "summarize_profile",
+)
+
+_SMALL_TABLE_ROWS: Final[int] = 5_000
+_IMBALANCE_FRACTION: Final[float] = 0.2
+_SKEWNESS_LIMIT: Final[float] = 1.0
 
 
 class ColumnProfile(BaseModel):
@@ -27,6 +38,19 @@ class ColumnProfile(BaseModel):
     unique_count: int = Field(ge=0)
 
 
+class TargetProfile(BaseModel):
+    """Aggregate shape of one training target; never individual label values."""
+
+    model_config = ConfigDict(frozen=True)
+    name: str
+    kind: Literal["classification", "regression"]
+    class_count: int | None = Field(default=None, ge=1)
+    minority_fraction: float | None = Field(default=None, ge=0, le=1)
+    """Share of training rows in the smallest class."""
+    skewness: float | None = Field(default=None, allow_inf_nan=False)
+    minimum: float | None = Field(default=None, allow_inf_nan=False)
+
+
 class DatasetProfile(BaseModel):
     """A compact profile containing no row values or hidden labels."""
 
@@ -34,12 +58,37 @@ class DatasetProfile(BaseModel):
     rows: int = Field(ge=1)
     columns: tuple[ColumnProfile, ...]
     recommendations: tuple[str, ...]
+    targets: tuple[TargetProfile, ...] = ()
 
 
-def profile_training_data(frame: pd.DataFrame) -> DatasetProfile:
-    """Summarize training data without examining validation or acceptance rows."""
+def profile_training_data(
+    frame: pd.DataFrame,
+    *,
+    target_columns: Sequence[str] = (),
+    classification: bool = False,
+    metric_id: str | None = None,
+) -> DatasetProfile:
+    """Summarize training data without examining validation or acceptance rows.
+
+    Args:
+        frame: Candidate-visible training rows, including their target columns.
+        target_columns: Targets to profile for tabular LightGBM guidance; none
+            leaves the profile limited to column characteristics.
+        classification: Whether the targets are class labels rather than values.
+        metric_id: Trusted competition metric, used to match guidance to the objective.
+
+    Returns:
+        Column and target aggregates with recommendations that name only controls
+        the candidate contract accepts.
+
+    Raises:
+        ValueError: The table is empty or a named target column is absent.
+    """
     if frame.empty:
         raise ValueError("Cannot profile an empty training table")
+    missing = [name for name in target_columns if name not in frame.columns]
+    if missing:
+        raise ValueError(f"Training table lacks target columns: {missing}")
     columns = tuple(
         ColumnProfile(
             name=str(name),
@@ -56,7 +105,15 @@ def profile_training_data(frame: pd.DataFrame) -> DatasetProfile:
         hints.append("Remove constant columns using a training-only variance check.")
     hints.append("Fit categorical vocabularies on training rows and handle unknown categories.")
     hints.append("Evaluate a LightGBM custom gradient and Hessian against the fixed baseline.")
-    return DatasetProfile(rows=len(frame), columns=columns, recommendations=tuple(hints))
+    targets = tuple(
+        _profile_target(frame[name], str(name), classification=classification)
+        for name in target_columns
+    )
+    if targets:
+        hints.extend(_target_hints(len(frame), targets, metric_id))
+    return DatasetProfile(
+        rows=len(frame), columns=columns, recommendations=tuple(hints), targets=targets
+    )
 
 
 def summarize_profile(profile: DatasetProfile, *, max_columns: int = 60) -> dict[str, Any]:
@@ -84,5 +141,67 @@ def summarize_profile(profile: DatasetProfile, *, max_columns: int = 60) -> dict
         "constant_columns": sum(column.unique_count <= 1 for column in profile.columns),
         "columns": [column.model_dump() for column in ranked[:max_columns]],
         "columns_omitted": max(0, len(profile.columns) - max_columns),
+        "targets": [target.model_dump(exclude_none=True) for target in profile.targets],
         "recommendations": list(profile.recommendations),
     }
+
+
+def _profile_target(series: pd.Series, name: str, *, classification: bool) -> TargetProfile:
+    if classification:
+        shares = series.astype(str).value_counts(normalize=True)
+        return TargetProfile(
+            name=name,
+            kind="classification",
+            class_count=len(shares),
+            minority_fraction=float(shares.min()),
+        )
+    import pandas as pd
+
+    numeric = pd.to_numeric(series, errors="coerce").dropna()
+    values = numeric[numeric.abs() != float("inf")].to_numpy(dtype=float)
+    if not len(values):
+        return TargetProfile(name=name, kind="regression")
+    centered = values - values.mean()
+    spread = float(centered.std())
+    skewness = float((centered**3).mean()) / spread**3 if spread > 0 else 0.0
+    return TargetProfile(
+        name=name,
+        kind="regression",
+        skewness=skewness,
+        minimum=float(values.min()),
+    )
+
+
+def _target_hints(
+    rows: int, targets: tuple[TargetProfile, ...], metric_id: str | None
+) -> list[str]:
+    hints: list[str] = []
+    if rows < _SMALL_TABLE_ROWS:
+        hints.append(
+            f"Only {rows} training rows: one fit is noisy, so test folds between 3 and 5 "
+            "with early_stopping_rounds."
+        )
+    logarithmic_metric = (metric_id or "").lower() == "rmsle"
+    for target in targets:
+        if target.kind == "classification":
+            share = target.minority_fraction
+            if share is not None and share < _IMBALANCE_FRACTION:
+                hints.append(
+                    f"Target {target.name!r} is imbalanced: its smallest of {target.class_count} "
+                    f"classes holds {share:.1%} of training rows. Use folds >= 2 so every "
+                    "stratified fold trains on minority rows, and tune min_child_samples."
+                )
+            continue
+        transformable = target.minimum is not None and target.minimum > -1.0
+        if transformable and logarithmic_metric:
+            hints.append(
+                f"The metric is RMSLE: test target_transform='log1p' for target {target.name!r}, "
+                "which fits the logarithmic error directly."
+            )
+        elif target.skewness is not None and target.skewness > _SKEWNESS_LIMIT:
+            remedy = "target_transform='log1p' and " if transformable else ""
+            hints.append(
+                f"Target {target.name!r} is right-skewed (skewness {target.skewness:.2f}): test "
+                f"{remedy}the pseudo_huber or smooth_l1 objective against squared error."
+            )
+    return hints

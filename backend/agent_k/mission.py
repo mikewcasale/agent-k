@@ -373,11 +373,13 @@ class MissionContext:
         archive_root.mkdir(exist_ok=True)
         if self.data_artifact is None and state.splits is not None:
             data_path = archive_root / "dataset.tar.gz"
-            _archive_paths(data_path, self.workdir, ("dataset", "inputs", "trusted"))
+            await asyncio.to_thread(
+                _archive_paths, data_path, self.workdir, ("dataset", "inputs", "trusted")
+            )
             reference = await self.tracker.upload(data_path, role="dataset-checkpoint")
             self.data_artifact = {
                 "artifactId": str(reference.artifact_id),
-                "sha256": _digest(data_path),
+                "sha256": await asyncio.to_thread(_digest, data_path),
                 "sizeBytes": data_path.stat().st_size,
             }
         state_file = self.workdir / "mission.json"
@@ -391,7 +393,7 @@ class MissionContext:
             names.append(str(Path(state.seed_program).relative_to(self.workdir)))
         if state.native_checkpoint:
             names.append(str(Path(state.native_checkpoint).relative_to(self.workdir)))
-        _archive_paths(runtime, self.workdir, tuple(dict.fromkeys(names)))
+        await asyncio.to_thread(_archive_paths, runtime, self.workdir, tuple(dict.fromkeys(names)))
         reference = await self.tracker.upload(runtime, role="runtime-checkpoint")
         payload = {
             "workspaceRoot": str(self.workdir),
@@ -399,7 +401,7 @@ class MissionContext:
             "dataArtifact": self.data_artifact,
             "runtimeArtifact": {
                 "artifactId": str(reference.artifact_id),
-                "sha256": _digest(runtime),
+                "sha256": await asyncio.to_thread(_digest, runtime),
                 "sizeBytes": runtime.stat().st_size,
             },
         }

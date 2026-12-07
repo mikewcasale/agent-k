@@ -95,29 +95,54 @@ class EvolutionOutcome(BaseModel):
 
 
 def write_seed_program(path: Path) -> None:
-    """Write the executable baseline that OpenEvolve may mutate inside isolation."""
+    """Write the executable baseline that OpenEvolve may mutate inside isolation.
+
+    Args:
+        path: Destination for the seed program.
+
+    The evolvable block exposes hyperparameters and a feature-engineering function
+    that starts as the identity, so the unmodified seed scores as the plain
+    baseline. The dispatcher passes the function only to engines that accept it,
+    which keeps the seed runnable on a sandbox image built before the hook existed.
+    """
     path.write_text(
         '''"""Train a candidate and write prediction evidence in the isolated container."""
+import importlib
+import inspect
 import json
 from pathlib import Path
 from agent_k.evaluator import CandidateSpec
 
+
+def run(spec, features):
+    """Run the configured engine, passing feature engineering where it is supported."""
+    modality = spec.problem_type.modality.value
+    run_candidate = importlib.import_module(f"agent_k.{modality}").run_candidate
+    options = {}
+    if "features" in inspect.signature(run_candidate).parameters:
+        options["features"] = features
+    return run_candidate(spec, Path("/run/input"), Path("/run/output"), **options)
+
+
 # EVOLVE-BLOCK-START
-# Tune preprocessing, model parameters, and true LightGBM gradient/Hessian losses.
+# Tune feature engineering, model parameters, and true LightGBM gradient/Hessian losses.
 # Never use validation labels or emit a claimed metric as a substitute for predictions.
+def engineer_features(train, predict, targets):
+    """Return (train, predict) feature frames for LightGBM candidates.
+
+    Keep every row in order and give both frames identical columns. `targets` holds
+    training labels only; fit every statistic on training rows.
+    """
+    return train, predict
+
+
 def main():
     spec = CandidateSpec.model_validate_json(Path("/run/input/spec.json").read_text())
     parameters = dict(spec.hyperparameters)
     spec = CandidateSpec.model_validate_json(
         json.dumps({**spec.model_dump(mode="json"), "hyperparameters": parameters})
     )
-    if spec.problem_type.modality.value == "tabular":
-        from agent_k.tabular import run_candidate
-    elif spec.problem_type.modality.value == "vision":
-        from agent_k.vision import run_candidate
-    else:
-        from agent_k.text import run_candidate
-    result = run_candidate(spec, Path("/run/input"), Path("/run/output"))
+    result = run(spec, engineer_features)
     Path("/run/output/result.json").write_text(result.model_dump_json())
 # EVOLVE-BLOCK-END
 

@@ -49,6 +49,19 @@ iteration. `target_transform="log1p"` fits regression targets greater than -1 in
 inverts the averaged predictions. None of these controls reads validation or acceptance rows, and
 all default to the single fixed-length fit on the raw target used by the baseline.
 
+Feature columns are encoded before training. Date and timestamp columns, including text that
+consistently parses as dates with a four-digit year, become numeric calendar parts: elapsed days,
+year, month, day, weekday, and hour, omitting any part that never varies. Other text columns stay
+LightGBM categories.
+
+The seed program also carries an `engineer_features(train, predict, targets)` function that
+evolution may rewrite. It receives copies of the training features, prediction features, and
+training targets, and returns replacement feature frames with identical columns and unchanged row
+order; anything else fails the candidate. It starts as the identity, so the baseline is unchanged.
+The function runs inside the sandbox, where prediction rows carry no labels, and the result is
+scored on the host, so a transform that overfits training rows lowers the trusted score. Kumo
+candidates read the supplied columns directly and ignore the function.
+
 Research profiles the training rows, including the class balance or skewness of tabular targets,
 and derives recommendations that name only these controls. The recommendations are measured on
 training data alone and lead the evolution prompt ahead of model-authored research. Evolution

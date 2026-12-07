@@ -14,13 +14,14 @@ import json
 import os
 import sys
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 from typing import Any, Literal
 
 import httpx
 from pydantic import BaseModel, ConfigDict
 
+from .datasets import DataModality
 from .evaluator import CandidateResult, CandidateSpec, CandidateStatus
 from .observability import configure_observability
 from .stores import (
@@ -480,15 +481,20 @@ async def _run_candidate(spec_path: Path, output_path: Path) -> int:
     output_root = output_path.resolve().parent
     started = asyncio.get_running_loop().time()
     try:
-        modality = spec.problem_type.modality.value
-        if modality == "tabular":
-            from .tabular import run_candidate
-        elif modality == "vision":
-            from .vision import run_candidate
-        elif modality == "text":
-            from .text import run_candidate
+        modality = spec.problem_type.modality
+        run_candidate: Callable[..., CandidateResult | Awaitable[CandidateResult]]
+        if modality is DataModality.TABULAR:
+            from .tabular import run_candidate as run_tabular
+
+            run_candidate = run_tabular
+        elif modality is DataModality.VISION:
+            from .vision import run_candidate as run_vision
+
+            run_candidate = run_vision
         else:
-            raise ValueError(f"Unsupported candidate modality: {modality}")
+            from .text import run_candidate as run_text
+
+            run_candidate = run_text
         outcome = run_candidate(spec, input_root=input_root, output_root=output_root)
         result = await outcome if inspect.isawaitable(outcome) else outcome
     except Exception as error:

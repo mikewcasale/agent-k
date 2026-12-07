@@ -10,11 +10,7 @@ from typing import Any, Literal, cast
 
 from pydantic_ai import RunContext
 from pydantic_ai.builtin_tools import WebFetchTool, WebSearchTool, WebSearchUserLocation
-
-try:  # pragma: no cover - optional dependency
-    from pydantic_ai.models.openai import OpenAIChatModel
-except ImportError:  # pragma: no cover - optional dependency
-    OpenAIChatModel = None  # type: ignore[misc,assignment]
+from pydantic_ai.models.openai import OpenAIChatModel
 
 __all__ = (
     "build_kaggle_search_query",
@@ -67,7 +63,7 @@ async def prepare_web_search(
     """Prepare WebSearchTool dynamically based on RunContext."""
     if ctx.model.system not in {"anthropic", "openai", "google", "groq"}:
         return None
-    if OpenAIChatModel is not None and isinstance(ctx.model, OpenAIChatModel):
+    if isinstance(ctx.model, OpenAIChatModel):
         return None
     if getattr(ctx.deps, "offline_mode", False):
         return None

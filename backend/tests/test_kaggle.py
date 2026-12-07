@@ -12,7 +12,14 @@ import httpx
 import pytest
 from pydantic import SecretStr
 
-from agent_k.kaggle import KaggleAuth, KaggleSettings, parse_metric, validate_slug
+from agent_k.kaggle import (
+    KaggleAuth,
+    KaggleSettings,
+    _CompetitionPayload,
+    _SubmissionPayload,
+    parse_metric,
+    validate_slug,
+)
 from agent_k.models import EvaluationMetric, MissionCriteria
 
 __all__ = ()
@@ -94,3 +101,30 @@ def test_legacy_credentials_use_basic_authentication() -> None:
 
     expected = base64.b64encode(b"competitor:legacy-key").decode()
     assert request.headers["Authorization"] == f"Basic {expected}"
+
+
+def test_listing_payloads_accept_camel_and_snake_case_fields() -> None:
+    camel = _CompetitionPayload.model_validate(
+        {
+            "ref": "real-slug",
+            "title": "Title",
+            "evaluationMetric": "AUC",
+            "deadline": "2027-01-01T00:00:00Z",
+            "maxTeamSize": 3,
+        }
+    )
+    snake = _CompetitionPayload.model_validate(
+        {
+            "ref": "real-slug",
+            "title": "Title",
+            "evaluation_metric": "AUC",
+            "deadline": "2027-01-01T00:00:00Z",
+            "max_team_size": 3,
+        }
+    )
+    submission = _SubmissionPayload.model_validate(
+        {"ref": 7, "fileName": "submission.csv", "hasPublicScore": True, "publicScore": "0.91"}
+    )
+
+    assert camel == snake and camel.max_team_size == 3
+    assert submission.has_public_score and submission.public_score == 0.91

@@ -7,12 +7,13 @@ Licensed under the MIT License.
 from __future__ import annotations as _annotations
 
 import xml.etree.ElementTree as ET
+from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Final
+from typing import Annotated, Final
 
 import httpx
 import logfire
-from pydantic import BaseModel, ConfigDict, Field, HttpUrl
+from pydantic import BaseModel, ConfigDict, Field, HttpUrl, StringConstraints
 from pydantic_ai import Agent, ModelRetry, RunContext
 from pydantic_ai.toolsets import FunctionToolset
 
@@ -22,10 +23,13 @@ from .interfaces import PlatformAdapter
 from .models import Competition, LeaderboardEntry
 
 __all__ = (
+    "PaperQuery",
+    "RankedScore",
     "ResearchFinding",
     "ResearchReport",
     "ScientistDeps",
     "profile_report",
+    "rank_scores",
     "scientist_agent",
     "scientist_toolset",
 )
@@ -43,6 +47,21 @@ to external-data rules and resource limits. Do not claim measured improvement
 before independent evaluation. Never use acceptance labels or infer a public rank
 from local fitness. External data is disallowed unless rules explicitly permit it.
 """
+
+
+PaperQuery = Annotated[str, StringConstraints(strip_whitespace=True, min_length=3, max_length=200)]
+"""Paper search keywords; a violation is returned to the model as a retry prompt.
+
+A plain alias keeps the bounds inline in the tool schema instead of behind a ``$ref``.
+"""
+
+
+class RankedScore(BaseModel):
+    """One public leaderboard position, without the team's self-chosen name."""
+
+    model_config = ConfigDict(frozen=True)
+    rank: int = Field(ge=1)
+    score: float
 
 
 class ResearchFinding(BaseModel):
@@ -74,6 +93,10 @@ class ScientistDeps:
     competition: Competition
     profile: DatasetProfile
     observed_urls: set[str] = field(default_factory=set)
+    leaderboard_scores: list[RankedScore] | None = None
+    """Leaderboard read once per run; a failed read is retried on the next call."""
+    papers: dict[str, list[_Paper]] = field(default_factory=dict)
+    """Paper results keyed by normalized query, so a repeated search costs no request."""
 
 
 class _Paper(BaseModel):
@@ -86,27 +109,31 @@ scientist_toolset: FunctionToolset[ScientistDeps] = FunctionToolset(id="scientis
 
 
 @scientist_toolset.tool
-async def leaderboard(ctx: RunContext[ScientistDeps]) -> list[LeaderboardEntry] | str:
-    """Inspect actual public leaderboard values without estimating missing values."""
-    try:
-        return await ctx.deps.platform_adapter.get_leaderboard(
-            ctx.deps.competition.id, limit=_LEADERBOARD_LIMIT
-        )
-    except (httpx.HTTPError, AgentKError, ValueError) as exc:
-        logfire.warn("leaderboard_unavailable", error_type=type(exc).__name__)
-        return "The leaderboard is unavailable; do not estimate scores or ranks."
+async def leaderboard(ctx: RunContext[ScientistDeps]) -> list[RankedScore] | str:
+    """Inspect actual public leaderboard scores by rank without estimating missing values."""
+    if ctx.deps.leaderboard_scores is None:
+        try:
+            entries = await ctx.deps.platform_adapter.get_leaderboard(
+                ctx.deps.competition.id, limit=_LEADERBOARD_LIMIT
+            )
+        except (httpx.HTTPError, AgentKError, ValueError) as exc:
+            logfire.warn("leaderboard_unavailable", error_type=type(exc).__name__)
+            return "The leaderboard is unavailable; do not estimate scores or ranks."
+        ctx.deps.leaderboard_scores = rank_scores(entries)
+    return ctx.deps.leaderboard_scores
 
 
 @scientist_toolset.tool
-async def search_papers(ctx: RunContext[ScientistDeps], query: str) -> list[_Paper] | str:
+async def search_papers(ctx: RunContext[ScientistDeps], query: PaperQuery) -> list[_Paper] | str:
     """Search arXiv for a bounded set of relevant primary research sources.
 
     Args:
         ctx: Research dependencies for the current mission.
         query: Plain keywords describing the technique or problem to look up.
     """
-    if not query.strip():
-        raise ModelRetry("Provide non-empty search keywords")
+    key = " ".join(query.lower().split())
+    if key in ctx.deps.papers:
+        return ctx.deps.papers[key]
     try:
         response = await ctx.deps.http_client.get(
             "https://export.arxiv.org/api/query",
@@ -136,6 +163,7 @@ async def search_papers(ctx: RunContext[ScientistDeps], query: str) -> list[_Pap
             )
         )
         ctx.deps.observed_urls.add(url)
+    ctx.deps.papers[key] = papers
     return papers
 
 
@@ -174,6 +202,19 @@ def _validate_evidence(ctx: RunContext[ScientistDeps], report: ResearchReport) -
     if report.external_data_allowed:
         raise ModelRetry("No external-data rules have been verified by this research toolset")
     return report
+
+
+def rank_scores(entries: Sequence[LeaderboardEntry]) -> list[RankedScore]:
+    """Reduce leaderboard entries to the rank and score the research model needs.
+
+    Args:
+        entries: Public leaderboard entries as reported by the platform.
+
+    Returns:
+        One rank and score per entry. Team names are chosen by competitors, so
+        they are withheld from the prompt as untrusted text that carries no evidence.
+    """
+    return [RankedScore(rank=entry.rank, score=entry.score) for entry in entries]
 
 
 def profile_report(profile: DatasetProfile, *, reason: str) -> ResearchReport:

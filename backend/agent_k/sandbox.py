@@ -15,6 +15,7 @@ import shutil
 import signal
 import uuid
 from pathlib import Path, PurePosixPath
+from typing import Self
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -161,7 +162,7 @@ class SandboxRequest(BaseModel):
         return value
 
     @model_validator(mode="after")
-    def validate_paths(self) -> SandboxRequest:
+    def validate_paths(self) -> Self:
         """Require distinct, existing host paths for all mounts."""
         input_root = self.input_root.resolve(strict=True)
         output_root = self.output_root.resolve(strict=True)

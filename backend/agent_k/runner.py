@@ -16,7 +16,7 @@ import sys
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Self
 
 import httpx
 from pydantic import BaseModel, ConfigDict
@@ -125,7 +125,7 @@ class WorkerApiClient:
         """Return the identity bound to this client and its bearer token."""
         return self._worker_id
 
-    async def __aenter__(self) -> WorkerApiClient:
+    async def __aenter__(self) -> Self:
         return self
 
     async def __aexit__(self, *_args: object) -> None:

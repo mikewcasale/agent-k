@@ -30,6 +30,7 @@ class Settings(BaseSettings):
     model: str = "devstral:local"
     fallback_models: tuple[str, ...] = ()
     agent_request_limit: int = Field(default=20, ge=1, le=200)
+    agent_tool_call_limit: int = Field(default=40, ge=1, le=400)
     agent_request_timeout_seconds: int = Field(default=180, ge=5, le=3600)
     database_url: SecretStr | None = None
     s3_bucket: str | None = None

@@ -94,6 +94,7 @@ Mission subprocesses also use:
 | `AGENT_K_MODEL` | Pydantic-AI model specification |
 | `AGENT_K_FALLBACK_MODELS` | JSON array of model specifications tried in order after a provider API failure |
 | `AGENT_K_AGENT_REQUEST_LIMIT` | Model requests allowed per discovery or research run; defaults to 20 |
+| `AGENT_K_AGENT_TOOL_CALL_LIMIT` | Tool calls allowed per discovery or research run; defaults to 40 |
 | `AGENT_K_AGENT_REQUEST_TIMEOUT_SECONDS` | Per-request model timeout; defaults to 180 |
 | `AGENT_K_KUMO_CACHE` | Read-only Kumo manifest and Hugging Face cache |
 | `AGENT_K_TRANSFORMER_CACHE` | Complete read-only transformer model/tokenizer directory |

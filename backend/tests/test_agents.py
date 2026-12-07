@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pandas as pd
 import pytest
+from pydantic_ai import ToolCallPart
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.openai import OpenAIChatModel
 from sklearn.datasets import load_breast_cancer, load_diabetes
@@ -25,11 +26,17 @@ from agent_k.evolution import (
     validate_model_specs,
 )
 from agent_k.hints import profile_training_data, summarize_profile
-from agent_k.lobbyist import CompetitionSummary, _summarize, lobbyist_agent
+from agent_k.lobbyist import CompetitionSummary, _summarize, lobbyist_agent, lobbyist_toolset
 from agent_k.metrics import MetricDirection, MetricId
+from agent_k.mission import (
+    AGENT_TOOL_TASKS,
+    _tool_arguments,
+    rank_candidates,
+    summarize_tool_result,
+)
 from agent_k.models import Competition, CompetitionType, EvaluationMetric
 from agent_k.providers import resolve_model
-from agent_k.scientist import _normalize_url, profile_report, scientist_agent
+from agent_k.scientist import _normalize_url, profile_report, scientist_agent, scientist_toolset
 
 __all__ = ()
 
@@ -63,13 +70,68 @@ def test_primary_model_is_required() -> None:
 def test_agent_run_budgets_are_validated_settings(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("AGENT_K_FALLBACK_MODELS", '["openrouter:a/b", "openai:gpt-5.2"]')
     monkeypatch.setenv("AGENT_K_AGENT_REQUEST_LIMIT", "7")
+    monkeypatch.setenv("AGENT_K_AGENT_TOOL_CALL_LIMIT", "9")
 
     settings = Settings(_env_file=None)  # type: ignore[call-arg]
 
     assert settings.fallback_models == ("openrouter:a/b", "openai:gpt-5.2")
     assert settings.agent_request_limit == 7
+    assert settings.agent_tool_call_limit == 9
     with pytest.raises(ValueError):
         Settings(_env_file=None, agent_request_limit=0)  # type: ignore[call-arg]
+
+
+def _competition(slug: str, *, days: int, prize: int | None = None) -> Competition:
+    return Competition(
+        id=slug,
+        title=slug,
+        competition_type=CompetitionType.FEATURED,
+        metric=EvaluationMetric.AUC,
+        deadline=datetime.now(UTC) + timedelta(days=days, hours=1),
+        prize_pool=prize,
+    )
+
+
+def test_every_agent_tool_reports_to_a_frontend_task() -> None:
+    registered = set(lobbyist_toolset.tools) | set(scientist_toolset.tools)
+    frontend = Path(__file__).resolve().parents[2] / "frontend"
+    state = (frontend / "hooks" / "use-agent-k-state.tsx").read_text(encoding="utf-8")
+    types = (frontend / "lib" / "types" / "agent-k.ts").read_text(encoding="utf-8")
+
+    assert set(AGENT_TOOL_TASKS) == registered
+    for task_id, tool_type in AGENT_TOOL_TASKS.values():
+        assert f'id: "{task_id}"' in state
+        assert f'| "{tool_type}"' in types
+
+
+def test_tool_events_carry_bounded_arguments_and_result_summaries() -> None:
+    call = ToolCallPart(
+        "search_papers", {"query": "gradient boosting " * 40, "limit": 5, "nested": {"a": 1}}
+    )
+
+    arguments = _tool_arguments(call)
+
+    assert set(arguments) == {"query", "limit"}
+    assert isinstance(arguments["query"], str) and len(arguments["query"]) <= 303
+    assert _tool_arguments(ToolCallPart("search_papers", "{not json")) == {}
+    assert summarize_tool_result([1, 2, 3]) == {"items": 3}
+    assert summarize_tool_result("notice " * 100) == {
+        "message": ("notice " * 100)[:300].rstrip() + "..."
+    }
+    assert summarize_tool_result(3.5) == {"type": "float"}
+
+
+def test_candidates_rank_by_time_remaining_then_prize_then_identifier() -> None:
+    ranked = rank_candidates(
+        [
+            _competition("short", days=10, prize=100_000),
+            _competition("long-b", days=40),
+            _competition("long-rich", days=40, prize=25_000),
+            _competition("long-a", days=40),
+        ]
+    )
+
+    assert [item.id for item in ranked] == ["long-rich", "long-a", "long-b", "short"]
 
 
 def test_agents_defer_model_resolution_to_execution() -> None:

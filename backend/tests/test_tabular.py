@@ -9,6 +9,7 @@ from __future__ import annotations as _annotations
 import os
 import shutil
 from pathlib import Path
+from typing import cast
 
 import pandas as pd
 import pytest
@@ -21,8 +22,14 @@ from agent_k.evaluator import (
     build_submission_spec,
     evaluate_candidate,
 )
+from agent_k.evolution import write_seed_program
 from agent_k.metrics import MetricId
-from agent_k.tabular import describe_hyperparameters, run_candidate
+from agent_k.tabular import (
+    FeatureTransform,
+    _prepare_lightgbm_features,
+    describe_hyperparameters,
+    run_candidate,
+)
 
 __all__ = ()
 
@@ -154,6 +161,7 @@ def _score(
     frame: pd.DataFrame,
     metric_id: MetricId,
     hyperparameters: dict[str, object],
+    features: FeatureTransform | None = None,
 ) -> tuple[float, dict[str, object], pd.DataFrame]:
     input_root = tmp_path / name
     manifest, labels_path = _write_data(input_root, frame, metric_id.value)
@@ -165,7 +173,7 @@ def _score(
         hyperparameters=hyperparameters,  # type: ignore[arg-type]
     )
     output_root = tmp_path / f"{name}-output"
-    result = run_candidate(spec, input_root, output_root)
+    result = run_candidate(spec, input_root, output_root, features=features)
     evaluation = evaluate_candidate(
         EvaluationRequest(
             candidate_result=result,
@@ -304,6 +312,125 @@ def test_fold_count_cannot_exceed_smallest_class(tmp_path: Path) -> None:
         )
 
 
+def test_seed_feature_engineering_leaves_the_real_diabetes_baseline_unchanged(
+    tmp_path: Path,
+) -> None:
+    frame = load_diabetes(as_frame=True).frame
+    program = tmp_path / "seed.py"
+    write_seed_program(program)
+    namespace: dict[str, object] = {"__name__": "seed"}
+    exec(compile(program.read_text(encoding="utf-8"), str(program), "exec"), namespace)
+    identity = cast("FeatureTransform", namespace["engineer_features"])
+
+    plain_score, _, plain = _score(tmp_path, "plain", frame, MetricId.RMSE, {})
+    seeded_score, diagnostics, seeded = _score(
+        tmp_path, "seeded", frame, MetricId.RMSE, {}, features=identity
+    )
+
+    assert seeded_score == plain_score
+    pd.testing.assert_frame_equal(plain, seeded)
+    assert diagnostics["supplied_feature_count"] == diagnostics["model_feature_count"] == 10
+
+
+def test_engineered_features_train_lightgbm_on_real_diabetes(tmp_path: Path) -> None:
+    frame = load_diabetes(as_frame=True).frame
+
+    def engineer(
+        train: pd.DataFrame, predict: pd.DataFrame, targets: pd.DataFrame
+    ) -> tuple[pd.DataFrame, pd.DataFrame]:
+        assert len(targets) == len(train) and list(targets.columns) == ["target"]
+        by_sex = targets["target"].groupby(train["sex"]).mean()
+        engineered = []
+        for part in (train, predict):
+            part = part.drop(columns="s2")
+            part["bmi_bp"] = part["bmi"] * part["bp"]
+            part["sex_target_mean"] = part["sex"].map(by_sex)
+            engineered.append(part)
+        return engineered[0], engineered[1]
+
+    score, diagnostics, predictions = _score(
+        tmp_path, "engineered", frame, MetricId.RMSE, {}, features=engineer
+    )
+
+    assert 0.0 < score < frame["target"].std()
+    assert diagnostics["supplied_feature_count"] == 10
+    assert diagnostics["model_feature_count"] == 11
+    assert len(predictions) == len(frame) - int(len(frame) * 0.8)
+
+
+@pytest.mark.parametrize(
+    ("transform", "message"),
+    [
+        (lambda train, predict, targets: (train.iloc[1:], predict), "keep every"),
+        (lambda train, predict, targets: (train, predict.drop(columns="bmi")), "identical"),
+        (lambda train, predict, targets: (train.iloc[:, :0], predict.iloc[:, :0]), "uniquely"),
+        (lambda train, predict, targets: train, "data frames"),
+    ],
+)
+def test_feature_engineering_contract_violations_fail_the_candidate(
+    tmp_path: Path, transform: FeatureTransform, message: str
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        _score(
+            tmp_path,
+            "broken",
+            load_diabetes(as_frame=True).frame,
+            MetricId.RMSE,
+            {},
+            features=transform,
+        )
+
+
+def test_timestamp_text_becomes_calendar_parts_and_other_text_stays_categorical() -> None:
+    # Real observations: Melbourne daily minimum temperatures (Bureau of Meteorology),
+    # NYC taxi pickups (TLC trip records), and Titanic passenger tickets.
+    frame = pd.DataFrame(
+        {
+            "Date": [
+                "1981-01-01",
+                "1982-02-05",
+                "1983-03-12",
+                "1984-04-15",
+                "1985-05-21",
+                "1986-06-25",
+            ],
+            "pickup": [
+                "2019-03-23 20:21:09",
+                "2019-03-04 16:11:55",
+                "2019-03-27 17:53:01",
+                "2019-03-10 01:23:59",
+                None,
+                "2019-03-23 20:21:09",
+            ],
+            "Ticket": ["A/5 21171", "PC 17599", "STON/O2. 3101282", "113803", "373450", "330877"],
+            "Fare": [7.25, 71.2833, 7.925, 53.1, 8.05, 8.4583],
+        }
+    )
+
+    train, predict, categorical = _prepare_lightgbm_features(frame.iloc[:4], frame.iloc[4:])
+
+    assert categorical == ["Ticket"]
+    assert list(train.columns) == [
+        "Date__elapsed_days",
+        "Date__year",
+        "Date__month",
+        "Date__day",
+        "Date__weekday",
+        "pickup__elapsed_days",
+        "pickup__day",
+        "pickup__weekday",
+        "pickup__hour",
+        "Ticket",
+        "Fare",
+    ]
+    assert list(predict.columns) == list(train.columns)
+    assert train["Date__elapsed_days"].tolist() == [4018.0, 4418.0, 4818.0, 5218.0]
+    assert train["Date__weekday"].tolist() == [3.0, 4.0, 5.0, 6.0]
+    assert train["pickup__hour"].iloc[0] == pytest.approx(20.35)
+    assert predict["pickup__elapsed_days"].isna().tolist() == [True, False]
+    assert predict["Date__month"].tolist() == [5.0, 6.0]
+
+
 def test_lightgbm_contract_names_every_accepted_hyperparameter() -> None:
     contract = describe_hyperparameters(CandidateEngine.LIGHTGBM)
 
@@ -314,5 +441,6 @@ def test_lightgbm_contract_names_every_accepted_hyperparameter() -> None:
         "target_transform",
         "smooth_quantile",
         "min_hessian",
+        "engineer_features",
     ):
         assert name in contract

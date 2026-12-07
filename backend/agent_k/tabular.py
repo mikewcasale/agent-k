@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import time
+import warnings
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Final, Literal, cast
@@ -35,6 +36,7 @@ from .losses import LossId, LossSpec, build_lightgbm_objective
 from .metrics import MetricId, PredictionKind, metric_spec, prediction_columns
 
 __all__ = (
+    "FeatureTransform",
     "KumoAssetManifest",
     "KumoFile",
     "describe_hyperparameters",
@@ -49,6 +51,14 @@ _KUMO_REPOSITORY: Final[str] = "nvidia/Kumo-Tabular"
 _KUMO_REVISION: Final[str] = "v1.0.1"
 
 _HOLDOUT_FRACTION: Final[float] = 0.15
+
+_TIMESTAMP_SAMPLE: Final[int] = 500
+_TIMESTAMP_FRACTION: Final[float] = 0.95
+_TIMESTAMP_PATTERN: Final[str] = (
+    r"\s*(?:\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}[-/.]\d{1,2}[-/.]\d{4})"
+    r"(?:[T\s]+\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?)?\s*(?:Z|[+-]\d{2}:?\d{2})?\s*"
+)
+"""Numeric dates with a four-digit year and an optional time and offset."""
 
 _LIGHTGBM_PARAMETERS: Final[frozenset[str]] = frozenset(
     {
@@ -104,6 +114,12 @@ class _TrainingPlan(BaseModel):
     target_transform: Literal["none", "log1p"] = "none"
 
 
+type FeatureTransform = Callable[
+    [pd.DataFrame, pd.DataFrame, pd.DataFrame], tuple[pd.DataFrame, pd.DataFrame]
+]
+"""Candidate feature engineering: training features, prediction features, and
+training targets in; replacement training and prediction features out."""
+
 type _Partition = tuple[np.ndarray[Any, Any], np.ndarray[Any, Any] | None]
 type _EvalMetric = (
     str | Callable[[np.ndarray[Any, Any], np.ndarray[Any, Any]], tuple[str, float, bool]]
@@ -130,10 +146,27 @@ def run_candidate(
     spec: CandidateSpec,
     input_root: Path,
     output_root: Path,
+    *,
+    features: FeatureTransform | None = None,
 ) -> CandidateResult:
-    """Run the selected tabular engine inside an offline candidate sandbox."""
+    """Run the selected tabular engine inside an offline candidate sandbox.
+
+    Args:
+        spec: Candidate contract naming the engine, data, and hyperparameters.
+        input_root: Read-only directory holding candidate-visible data.
+        output_root: Directory receiving the prediction artifact.
+        features: Optional feature engineering applied to LightGBM inputs. Kumo
+            reads the supplied columns directly and ignores it.
+
+    Returns:
+        Result metadata describing the written prediction artifact.
+
+    Raises:
+        ValueError: The engine is not tabular, or ``features`` returns frames that
+            change row counts or disagree on columns.
+    """
     if spec.engine is CandidateEngine.LIGHTGBM:
-        return run_lightgbm_candidate(spec, input_root, output_root)
+        return run_lightgbm_candidate(spec, input_root, output_root, features=features)
     if spec.engine is CandidateEngine.KUMO:
         return run_kumo_candidate(spec, input_root, output_root)
     raise ValueError(f"unsupported tabular engine: {spec.engine.value}")
@@ -163,7 +196,13 @@ def describe_hyperparameters(engine: CandidateEngine) -> str:
         f"Optional custom objective under the 'loss' key (JSON schema): "
         f"{hyperparameter_schema(LossSpec)}; classification requires binary_log_loss or "
         "multiclass_log_loss to match the class count. Regression objectives start from a "
-        "training-target constant, and delta, epsilon, and smoothing are in target units."
+        "training-target constant, and delta, epsilon, and smoothing are in target units. "
+        "Feature engineering: rewrite engineer_features(train, predict, targets) to return "
+        "new (train, predict) frames with identical columns and unchanged row order; "
+        "targets holds training labels only, so fit encodings, aggregates, and "
+        "out-of-fold target statistics on train. Text columns become LightGBM "
+        "categories and date or timestamp text becomes numeric calendar parts "
+        "unless the function replaces them."
     )
 
 
@@ -171,11 +210,25 @@ def run_lightgbm_candidate(
     spec: CandidateSpec,
     input_root: Path,
     output_root: Path,
+    *,
+    features: FeatureTransform | None = None,
 ) -> CandidateResult:
-    """Train LightGBM models and emit metric-appropriate predictions."""
+    """Train LightGBM models and emit metric-appropriate predictions.
+
+    Args:
+        spec: Candidate contract naming the data, metric, and hyperparameters.
+        input_root: Read-only directory holding candidate-visible data.
+        output_root: Directory receiving the prediction artifact.
+        features: Optional feature engineering applied before encoding.
+
+    Returns:
+        Result metadata describing the written prediction artifact.
+    """
     started = time.monotonic()
     bundle = load_candidate_dataset(spec, input_root)
-    prediction_frame, categorical_count, loss, training = _lightgbm_prediction_frame(spec, bundle)
+    prediction_frame, categorical_count, loss, training = _lightgbm_prediction_frame(
+        spec, bundle, features=features
+    )
     diagnostics: dict[str, JsonValue] = {
         "engine": CandidateEngine.LIGHTGBM.value,
         "custom_loss": loss.loss_id.value if loss is not None else None,
@@ -195,10 +248,15 @@ def run_lightgbm_candidate(
 def _lightgbm_prediction_frame(
     spec: CandidateSpec,
     bundle: DatasetBundle,
+    *,
+    features: FeatureTransform | None = None,
 ) -> tuple[pd.DataFrame, int, LossSpec | None, dict[str, JsonValue]]:
+    supplied_train, supplied_predict = bundle.train_features, bundle.predict_features
+    if features is not None:
+        supplied_train, supplied_predict = _engineer_features(features, bundle)
     train_features, predict_features, categorical = _prepare_lightgbm_features(
-        bundle.train_features,
-        bundle.predict_features,
+        supplied_train,
+        supplied_predict,
     )
     parameters, loss, plan = _lightgbm_parameters(spec)
     best_iterations: list[int] = []
@@ -239,6 +297,8 @@ def _lightgbm_prediction_frame(
         "early_stopping_rounds": plan.early_stopping_rounds,
         "target_transform": plan.target_transform,
         "best_iterations": cast("list[JsonValue]", best_iterations),
+        "supplied_feature_count": len(spec.feature_columns),
+        "model_feature_count": train_features.shape[1],
     }
     return prediction_frame, len(categorical), loss, training
 
@@ -362,43 +422,127 @@ def run_kumo_candidate(
     )
 
 
+def _engineer_features(
+    transform: FeatureTransform,
+    bundle: DatasetBundle,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Apply candidate feature engineering and enforce the row and column contract.
+
+    The transform receives copies, so the verified bundle stays intact. Prediction
+    rows carry no labels, and scoring happens on the host, so an overfit transform
+    lowers the trusted score instead of inflating it.
+    """
+    train, predict = bundle.train_features, bundle.predict_features
+    produced = transform(train.copy(), predict.copy(), bundle.train_targets.copy())
+    if (
+        not isinstance(produced, tuple)
+        or len(produced) != 2
+        or not all(isinstance(frame, pd.DataFrame) for frame in produced)
+    ):
+        raise ValueError("feature engineering must return (train, predict) data frames")
+    engineered_train, engineered_predict = produced
+    if len(engineered_train) != len(train) or len(engineered_predict) != len(predict):
+        raise ValueError("feature engineering must keep every training and prediction row")
+    columns = [str(column) for column in engineered_train.columns]
+    if columns != [str(column) for column in engineered_predict.columns]:
+        raise ValueError(
+            "feature engineering must return identical training and prediction columns"
+        )
+    if not columns or len(set(columns)) != len(columns):
+        raise ValueError("feature engineering must return uniquely named feature columns")
+    return (
+        engineered_train.set_axis(columns, axis=1).reset_index(drop=True),
+        engineered_predict.set_axis(columns, axis=1).reset_index(drop=True),
+    )
+
+
 def _prepare_lightgbm_features(
     train: pd.DataFrame,
     predict: pd.DataFrame,
 ) -> tuple[pd.DataFrame, pd.DataFrame, list[str]]:
-    training = train.copy()
-    prediction = predict.copy()
+    """Encode candidate-visible features into numeric and categorical LightGBM inputs.
+
+    Timestamp columns, including text that consistently parses as dates, become
+    numeric calendar parts a tree can split on. Other text stays categorical.
+    """
+    training: dict[str, pd.Series] = {}
+    prediction: dict[str, pd.Series] = {}
     categorical: list[str] = []
-    for column in training.columns:
-        combined = pd.concat((training[column], prediction[column]), ignore_index=True)
-        if (
+    rows = len(train)
+    supplied = {str(column) for column in train.columns}
+    for column in train.columns:
+        name = str(column)
+        combined = pd.concat((train[column], predict[column]), ignore_index=True)
+        if pd.api.types.is_datetime64_any_dtype(combined):
+            parts = _calendar_parts(combined, name)
+        elif (
             pd.api.types.is_object_dtype(combined)
             or pd.api.types.is_string_dtype(combined)
             or isinstance(combined.dtype, pd.CategoricalDtype)
             or pd.api.types.is_bool_dtype(combined)
         ):
-            categories = pd.Index(pd.unique(combined.dropna().astype(str)))
-            training[column] = pd.Categorical(
-                training[column].astype("string"),
-                categories=categories,
-            )
-            prediction[column] = pd.Categorical(
-                prediction[column].astype("string"),
-                categories=categories,
-            )
-            categorical.append(str(column))
-            continue
-        if not pd.api.types.is_numeric_dtype(combined):
+            moments = _parse_timestamps(combined)
+            if moments is not None:
+                parts = _calendar_parts(moments, name)
+            else:
+                categories = pd.Index(pd.unique(combined.dropna().astype(str)))
+                parts = {name: pd.Series(pd.Categorical(combined.astype("string"), categories))}
+                categorical.append(name)
+        elif pd.api.types.is_numeric_dtype(combined):
+            parts = {
+                name: pd.to_numeric(combined, errors="raise").replace([np.inf, -np.inf], np.nan)
+            }
+        else:
             raise ValueError(f"LightGBM feature has unsupported dtype: {column}")
-        training[column] = pd.to_numeric(training[column], errors="raise").replace(
-            [np.inf, -np.inf],
-            np.nan,
-        )
-        prediction[column] = pd.to_numeric(prediction[column], errors="raise").replace(
-            [np.inf, -np.inf],
-            np.nan,
-        )
-    return training, prediction, categorical
+        for part, values in parts.items():
+            if part != name and part in supplied:
+                # A supplied column already owns this name; keep it over the derived part.
+                continue
+            training[part] = values.iloc[:rows].reset_index(drop=True)
+            prediction[part] = values.iloc[rows:].reset_index(drop=True)
+    return pd.DataFrame(training), pd.DataFrame(prediction), categorical
+
+
+def _parse_timestamps(series: pd.Series) -> pd.Series | None:
+    """Parse text that consistently holds dates or times; otherwise return nothing."""
+    observed = series.dropna().astype(str)
+    if observed.empty:
+        return None
+    sample = observed.iloc[:: max(1, len(observed) // _TIMESTAMP_SAMPLE)]
+    if not sample.str.fullmatch(_TIMESTAMP_PATTERN).all():
+        return None
+    text = series.astype("string")
+    required = _TIMESTAMP_FRACTION * len(observed)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        # One inferred format is fast; per-value inference covers inconsistent text.
+        for layout in (None, "mixed"):
+            moments = pd.to_datetime(text, errors="coerce", format=layout, utc=True)
+            if moments.notna().sum() >= required:
+                return moments
+    return None
+
+
+def _calendar_parts(moments: pd.Series, name: str) -> dict[str, pd.Series]:
+    """Expand timestamps into numeric parts, omitting parts that never vary."""
+    if moments.dt.tz is not None:
+        moments = moments.dt.tz_convert("UTC").dt.tz_localize(None)
+    missing = moments.isna()
+    elapsed = (moments - pd.Timestamp(0)).dt.total_seconds()
+    candidates = {
+        "elapsed_days": elapsed / 86_400.0,
+        "year": moments.dt.year,
+        "month": moments.dt.month,
+        "day": moments.dt.day,
+        "weekday": moments.dt.dayofweek,
+        "hour": moments.dt.hour + moments.dt.minute / 60.0,
+    }
+    parts: dict[str, pd.Series] = {}
+    for suffix, values in candidates.items():
+        numeric = values.astype(np.float64).mask(missing)
+        if suffix == "elapsed_days" or numeric.nunique(dropna=True) > 1:
+            parts[f"{name}__{suffix}"] = numeric
+    return parts
 
 
 def _sample_kumo_context(

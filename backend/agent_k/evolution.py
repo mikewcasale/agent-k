@@ -45,6 +45,7 @@ __all__ = (
     "evaluate_stage2",
     "run_evolution",
     "search_fitness",
+    "search_shape",
     "validate_model_specs",
     "write_seed_program",
 )
@@ -52,6 +53,10 @@ __all__ = (
 _CONTEXT_ENVIRONMENT = "AGENT_K_EVOLUTION_CONTEXT"
 _GUIDANCE_ITEMS: Final[int] = 12
 _GUIDANCE_CHARACTERS: Final[int] = 600
+_MAX_ISLANDS: Final[int] = 5
+_ITERATIONS_PER_ISLAND: Final[int] = 20
+_MIN_MIGRATION_INTERVAL: Final[int] = 3
+_REQUEST_RETRIES: Final[int] = 2
 
 
 class EvolutionSettings(BaseModel):
@@ -64,6 +69,10 @@ class EvolutionSettings(BaseModel):
     model_specs: tuple[str, ...]
     parallel_evaluations: int = Field(default=1, ge=1, le=16)
     evaluation_timeout_seconds: int = Field(default=1200, ge=1)
+    request_timeout_seconds: int = Field(default=180, ge=5, le=3600)
+    """Deadline for one mutation request, shared with the mission's agents."""
+    max_output_tokens: int = Field(default=8192, ge=512, le=65_536)
+    """Completion budget for one mutation, including any reasoning tokens."""
     guidance: tuple[str, ...] = ()
     """Advisory research recommendations; never treated as measured evidence."""
 
@@ -372,7 +381,10 @@ async def run_evolution(
     config.evaluator.timeout = settings.evaluation_timeout_seconds + 60
     config.evaluator.max_retries = 0
     config.evaluator.parallel_evaluations = settings.parallel_evaluations
-    config.llm.models = [_model_config(spec) for spec in settings.model_specs]
+    config.database.num_islands, config.database.migration_interval = search_shape(
+        settings.iterations
+    )
+    config.llm.models = [_model_config(spec, settings) for spec in settings.model_specs]
     config.prompt.system_message = build_system_message(context.spec, baseline, settings)
     evolver = OpenEvolve(
         initial_program_path=str(initial_program),
@@ -492,6 +504,24 @@ def search_fitness(
     return 0.3 + 0.7 * max(0.0, min(1.0, quality))
 
 
+def search_shape(iterations: int) -> tuple[int, int]:
+    """Size the island population to the iteration budget.
+
+    Args:
+        iterations: Total mutations the native search may evaluate.
+
+    Returns:
+        The island count and the number of island generations between migrations.
+
+    OpenEvolve defaults to five islands that exchange programs every fifty
+    generations. A mission budget is far smaller, so those defaults split it into
+    isolated searches that never share an improvement. One island is used per
+    twenty iterations, up to five, and each migrates about three times.
+    """
+    islands = max(1, min(_MAX_ISLANDS, iterations // _ITERATIONS_PER_ISLAND))
+    return islands, max(_MIN_MIGRATION_INTERVAL, iterations // islands // 3)
+
+
 def validate_model_specs(specs: Sequence[str]) -> None:
     """Reject evolution models that cannot be reached before a mission spends its budget.
 
@@ -554,7 +584,12 @@ def _hyperparameter_contract(engine: CandidateEngine, modality: DataModality) ->
     return describe_vision()
 
 
-def _model_config(spec: str) -> Any:
+def _model_config(spec: str, settings: EvolutionSettings | None = None) -> Any:
+    """Build one OpenEvolve model entry with explicit request limits.
+
+    Entries assigned after ``Config()`` is constructed do not inherit OpenEvolve's
+    shared defaults in this process, so the limits are set on each entry.
+    """
     from openevolve.config import LLMModelConfig
 
     from .providers import DEVSTRAL_BASE_URL, DEVSTRAL_MODEL_ID
@@ -581,4 +616,16 @@ def _model_config(spec: str) -> Any:
         )
     else:
         raise ValueError("Evolution requires an OpenAI-compatible openai/openrouter/devstral model")
-    return LLMModelConfig(name=name, api_base=base, api_key=key, weight=1.0)
+    limits = settings or EvolutionSettings(model_specs=(spec,))
+    return LLMModelConfig(
+        name=name,
+        api_base=base,
+        api_key=key,
+        weight=1.0,
+        timeout=limits.request_timeout_seconds,
+        max_tokens=limits.max_output_tokens,
+        retries=_REQUEST_RETRIES,
+        retry_delay=5,
+        temperature=0.7,
+        top_p=0.95,
+    )

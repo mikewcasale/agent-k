@@ -15,16 +15,23 @@ import tarfile
 import time
 import uuid
 import zipfile
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Final, Literal, TypeVar
 
 import httpx
 import logfire
-from pydantic import BaseModel, Field
-from pydantic_ai import ModelSettings, UsageLimits
+from pydantic import BaseModel, Field, JsonValue
+from pydantic_ai import (
+    Agent,
+    ModelSettings,
+    RetryPromptPart,
+    ToolCallPart,
+    ToolReturnPart,
+    UsageLimits,
+)
 from pydantic_ai.exceptions import AgentRunError, FallbackExceptionGroup
 from pydantic_graph import BaseNode, End, GraphRunContext
 
@@ -75,6 +82,12 @@ if TYPE_CHECKING:
 
     from .runner import WorkerApiClient
 
+DepsT = TypeVar("DepsT")
+"""Type variable for agent run dependencies."""
+
+OutputT = TypeVar("OutputT")
+"""Type variable for validated agent output."""
+
 __all__ = (
     "DiscoveryNode",
     "EvolutionNode",
@@ -83,8 +96,19 @@ __all__ = (
     "PrototypeNode",
     "ResearchNode",
     "SubmissionNode",
+    "run_agent",
     "run_mission",
 )
+
+AGENT_TOOL_TASKS: Final[dict[str, tuple[str, str]]] = {
+    "discover": ("discovery-search", "kaggle_mcp"),
+    "leaderboard": ("research-leaderboard", "kaggle_mcp"),
+    "search_papers": ("research-techniques", "web_search"),
+}
+"""Browser task identifier and tool type for each agent tool, keyed by tool name."""
+
+_EVENT_TEXT_LIMIT: Final[int] = 300
+_AGENT_FAILURES: Final = (AgentRunError, FallbackExceptionGroup, httpx.HTTPError)
 
 
 class MissionState(BaseModel):
@@ -174,22 +198,37 @@ class MissionContext:
         if len(candidates) == 1:
             state.competition = candidates[0]
             return
-        result = await lobbyist_agent.run(
-            state.criteria.model_dump_json(),
-            deps=deps,
-            model=self._agent_model(),
-            model_settings=self._agent_model_settings(),
-            usage_limits=self._agent_usage_limits(),
-        )
-        state.competition = deps.observed[result.output.competition_id]
+        try:
+            selection = await self._run_agent(
+                lobbyist_agent, state.criteria.model_dump_json(), deps
+            )
+        except _AGENT_FAILURES as exc:
+            # Every candidate already satisfies the hard constraints, so a model
+            # outage narrows the choice to a deterministic ranking, not a failure.
+            reason = type(exc).__name__
+            logfire.warn("discovery_agent_unavailable", error_type=reason)
+            state.competition = rank_candidates(candidates)[0]
+            await self.emitter.emit(
+                "task-error",
+                {
+                    "taskId": "discovery-score",
+                    "error": reason,
+                    "message": "Discovery agent failed; selected "
+                    f"{state.competition.id} by time remaining and prize pool",
+                },
+            )
+            return
+        state.competition = deps.observed[selection.competition_id]
 
     async def research(self, state: MissionState) -> None:
         """Download, discover, split, and research without reading acceptance labels."""
         competition = _competition(state)
         dataset_root = self.workdir / "dataset"
         await self.adapter.download_data(competition.id, str(dataset_root))
-        _extract_archives(dataset_root)
-        manifest = discover_dataset(dataset_root, metric_id=_metric(competition).value)
+        await asyncio.to_thread(_extract_archives, dataset_root)
+        manifest = await asyncio.to_thread(
+            discover_dataset, dataset_root, metric_id=_metric(competition).value
+        )
         splits = await asyncio.to_thread(
             materialize_trusted_splits,
             manifest,
@@ -215,7 +254,8 @@ class MissionContext:
         state.training_hints = profile.recommendations
         deps = ScientistDeps(self.http_client, self.adapter, competition, profile)
         try:
-            result = await scientist_agent.run(
+            state.research = await self._run_agent(
+                scientist_agent,
                 json.dumps(
                     {
                         "competition": competition.model_dump(mode="json"),
@@ -223,12 +263,9 @@ class MissionContext:
                         "profile": summarize_profile(profile),
                     }
                 ),
-                deps=deps,
-                model=self._agent_model(),
-                model_settings=self._agent_model_settings(),
-                usage_limits=self._agent_usage_limits(),
+                deps,
             )
-        except (AgentRunError, FallbackExceptionGroup, httpx.HTTPError) as exc:
+        except _AGENT_FAILURES as exc:
             # Research is advisory: measured baselines and evolution do not depend on it.
             reason = type(exc).__name__
             logfire.warn("research_agent_unavailable", error_type=reason)
@@ -241,8 +278,6 @@ class MissionContext:
                 },
             )
             state.research = profile_report(profile, reason=reason)
-            return
-        state.research = result.output
 
     async def prototype(self, state: MissionState) -> None:
         """Evaluate a real baseline and, when configured, a fixed Kumo challenger."""
@@ -461,14 +496,22 @@ class MissionContext:
             action, directive.reason, final_event_sequence=self.tracker.sequence
         )
 
+    async def _run_agent(self, agent: Agent[DepsT, OutputT], prompt: str, deps: DepsT) -> OutputT:
+        return await run_agent(
+            agent,
+            prompt,
+            deps=deps,
+            emitter=self.emitter,
+            model=self._agent_model(),
+            model_settings=ModelSettings(timeout=self.settings.agent_request_timeout_seconds),
+            usage_limits=UsageLimits(
+                request_limit=self.settings.agent_request_limit,
+                tool_calls_limit=self.settings.agent_tool_call_limit,
+            ),
+        )
+
     def _agent_model(self) -> Model | str:
         return resolve_model(self.settings.model, *self.settings.fallback_models)
-
-    def _agent_model_settings(self) -> ModelSettings:
-        return ModelSettings(timeout=self.settings.agent_request_timeout_seconds)
-
-    def _agent_usage_limits(self) -> UsageLimits:
-        return UsageLimits(request_limit=self.settings.agent_request_limit)
 
     def _evaluation_context(
         self, state: MissionState, spec: CandidateSpec, *, acceptance: bool = False
@@ -846,6 +889,124 @@ class SubmissionNode(BaseNode[MissionState, MissionContext, MissionRunResult]):
         )
 
 
+async def run_agent(
+    agent: Agent[DepsT, OutputT],
+    prompt: str,
+    *,
+    deps: DepsT,
+    emitter: EventEmitter,
+    model: Model | str,
+    model_settings: ModelSettings | None = None,
+    usage_limits: UsageLimits | None = None,
+) -> OutputT:
+    """Run an agent node by node, reporting its tool calls as mission events.
+
+    Args:
+        agent: Agent singleton whose model is resolved only for this run.
+        prompt: User prompt for the run.
+        deps: Run-scoped dependencies injected into tools and instructions.
+        emitter: Durable sink for ``tool-start``, ``tool-result``, and ``tool-error``.
+        model: Resolved model or fallback chain.
+        model_settings: Per-request settings such as the provider timeout.
+        usage_limits: Request and tool-call budget for the whole run.
+
+    Returns:
+        The validated agent output.
+
+    Raises:
+        AgentRunError: The run exceeds its budget or the model misbehaves.
+        FallbackExceptionGroup: Every model in a fallback chain fails.
+
+    Only tools named in ``AGENT_TOOL_TASKS`` are reported. Events carry bounded
+    arguments and a result summary, never prompts or full tool content.
+    """
+    started: dict[str, float] = {}
+    async with agent.iter(
+        prompt,
+        deps=deps,
+        model=model,
+        model_settings=model_settings,
+        usage_limits=usage_limits,
+    ) as run:
+        async for node in run:
+            if Agent.is_call_tools_node(node):
+                for part in node.model_response.parts:
+                    if isinstance(part, ToolCallPart) and part.tool_name in AGENT_TOOL_TASKS:
+                        task_id, tool_type = AGENT_TOOL_TASKS[part.tool_name]
+                        started[part.tool_call_id] = time.monotonic()
+                        await emitter.emit_tool_start(
+                            task_id,
+                            part.tool_call_id,
+                            tool_type,
+                            part.tool_name,
+                            _tool_arguments(part),
+                        )
+            elif Agent.is_model_request_node(node):
+                for returned in node.request.parts:
+                    if not isinstance(returned, ToolReturnPart | RetryPromptPart):
+                        continue
+                    began = started.pop(returned.tool_call_id, None)
+                    if began is None or returned.tool_name not in AGENT_TOOL_TASKS:
+                        continue
+                    task_id, _ = AGENT_TOOL_TASKS[returned.tool_name]
+                    if isinstance(returned, RetryPromptPart):
+                        await emitter.emit_tool_error(
+                            task_id, returned.tool_call_id, _bounded(returned.model_response())
+                        )
+                        continue
+                    await emitter.emit_tool_result(
+                        task_id,
+                        returned.tool_call_id,
+                        summarize_tool_result(returned.content),
+                        int((time.monotonic() - began) * 1000),
+                    )
+        usage = run.usage()
+        logfire.info(
+            "agent_run_complete",
+            agent=agent.name,
+            requests=usage.requests,
+            tool_calls=usage.tool_calls,
+            input_tokens=usage.input_tokens,
+            output_tokens=usage.output_tokens,
+        )
+        if run.result is None:
+            raise AgentRunError(f"Agent {agent.name} ended without a result")
+        return run.result.output
+
+
+def rank_candidates(candidates: Sequence[Competition]) -> list[Competition]:
+    """Order observed competitions for selection when no model can choose.
+
+    Args:
+        candidates: Competitions that already satisfy the mission's hard constraints.
+
+    Returns:
+        Candidates with the most time remaining first, then the largest prize
+        pool, then identifier order, using only observed metadata.
+    """
+    return sorted(
+        candidates,
+        key=lambda item: (-item.days_remaining, -(item.prize_pool or 0), item.id),
+    )
+
+
+def summarize_tool_result(content: object) -> JsonValue:
+    """Reduce a tool return to a bounded, browser-safe summary.
+
+    Args:
+        content: Value a tool returned to the model.
+
+    Returns:
+        An item count for collections, truncated text for notices, and the type
+        name otherwise, so durable events never store full tool content.
+    """
+    if isinstance(content, str):
+        return {"message": _bounded(content)}
+    if isinstance(content, list | tuple | set | frozenset | dict):
+        return {"items": len(content)}
+    return {"type": type(content).__name__}
+
+
 async def run_mission(job: JobLease, client: WorkerApiClient, workdir: Path) -> MissionRunResult:
     """Execute one fenced mission, restoring verified durable state when present.
 
@@ -1005,6 +1166,25 @@ async def _restore_legacy(context: MissionContext, migration: dict[str, Any]) ->
         state.submission_state = "uncertain"
     await context.checkpoint(state)
     return state
+
+
+def _tool_arguments(part: ToolCallPart) -> dict[str, JsonValue]:
+    try:
+        arguments = part.args_as_dict()
+    except ValueError:
+        # Malformed arguments are reported to the model by the run itself.
+        return {}
+    return {
+        name: _bounded(value) if isinstance(value, str) else value
+        for name, value in arguments.items()
+        if isinstance(value, str | int | float | bool)
+    }
+
+
+def _bounded(text: str) -> str:
+    if len(text) <= _EVENT_TEXT_LIMIT:
+        return text
+    return text[:_EVENT_TEXT_LIMIT].rstrip() + "..."
 
 
 def _rebase(value: Any, previous: str, current: str) -> Any:

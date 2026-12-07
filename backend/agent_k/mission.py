@@ -15,6 +15,7 @@ import tarfile
 import time
 import uuid
 import zipfile
+import zlib
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -108,6 +109,7 @@ AGENT_TOOL_TASKS: Final[dict[str, tuple[str, str]]] = {
 """Browser task identifier and tool type for each agent tool, keyed by tool name."""
 
 _EVENT_TEXT_LIMIT: Final[int] = 300
+_EXTRACTION_LIMIT_BYTES: Final[int] = 50_000_000_000
 _AGENT_FAILURES: Final = (AgentRunError, FallbackExceptionGroup, httpx.HTTPError)
 
 
@@ -1244,21 +1246,56 @@ def _archive_paths(destination: Path, root: Path, names: tuple[str, ...]) -> Non
 
 
 def _extract_archives(root: Path) -> None:
+    """Expand downloaded archives in place, tolerating files that are already present.
+
+    Args:
+        root: Private dataset directory holding the downloaded archives.
+
+    Raises:
+        ValueError: An entry escapes the directory, is a link, exceeds the size
+            limit, or conflicts with a different file of the same name.
+
+    Kaggle often ships a table both bare and zipped, and separate archives can
+    repeat a shared file. An entry whose size and checksum match the existing file
+    is skipped; a differing one is ambiguous and fails. Archiver metadata entries
+    are ignored.
+    """
     total = 0
+    resolved_root = root.resolve()
     for path in sorted(root.rglob("*.zip")):
         with zipfile.ZipFile(path) as archive:
             for item in archive.infolist():
+                parts = Path(item.filename).parts
+                if "__MACOSX" in parts or parts[-1:] == (".DS_Store",):
+                    continue
                 destination = (root / item.filename).resolve()
-                if not destination.is_relative_to(root.resolve()) or stat.S_ISLNK(
+                if not destination.is_relative_to(resolved_root) or stat.S_ISLNK(
                     item.external_attr >> 16
                 ):
                     raise ValueError("Dataset archive contains an unsafe path")
                 total += item.file_size
-                if total > 50_000_000_000:
+                if total > _EXTRACTION_LIMIT_BYTES:
                     raise ValueError("Expanded dataset exceeds the configured extraction limit")
                 if item.is_dir():
                     destination.mkdir(parents=True, exist_ok=True)
                     continue
+                if destination.exists():
+                    if _matches_entry(destination, item):
+                        continue
+                    raise ValueError(
+                        f"Dataset archive {path.name} conflicts with existing file {item.filename}"
+                    )
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 with archive.open(item) as source, destination.open("xb") as output:
                     shutil.copyfileobj(source, output)
+
+
+def _matches_entry(path: Path, item: zipfile.ZipInfo) -> bool:
+    """Report whether a file already holds the bytes an archive entry would write."""
+    if not path.is_file() or path.is_symlink() or path.stat().st_size != item.file_size:
+        return False
+    checksum = 0
+    with path.open("rb") as handle:
+        while chunk := handle.read(1024 * 1024):
+            checksum = zlib.crc32(chunk, checksum)
+    return checksum == item.CRC

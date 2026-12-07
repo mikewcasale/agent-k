@@ -18,7 +18,12 @@ from sklearn.datasets import load_breast_cancer, load_diabetes
 from agent_k.config import Settings
 from agent_k.datasets import discover_dataset
 from agent_k.evaluator import CandidateEngine, EvaluationResult, build_submission_spec
-from agent_k.evolution import EvolutionSettings, build_system_message, validate_model_specs
+from agent_k.evolution import (
+    EvolutionSettings,
+    build_system_message,
+    search_fitness,
+    validate_model_specs,
+)
 from agent_k.hints import profile_training_data, summarize_profile
 from agent_k.lobbyist import CompetitionSummary, _summarize, lobbyist_agent
 from agent_k.metrics import MetricDirection, MetricId
@@ -179,3 +184,26 @@ def test_unreachable_evolution_models_fail_before_the_mission_starts(
         validate_model_specs(("anthropic:claude-sonnet-4-6",))
     with pytest.raises(ValueError, match="At least one"):
         validate_model_specs(())
+
+
+def test_search_fitness_resolves_improvements_at_any_metric_scale() -> None:
+    minimize, maximize = MetricDirection.MINIMIZE, MetricDirection.MAXIMIZE
+
+    for baseline in (0.4, 53.25, 30_000.0):
+        anchor = search_fitness(baseline, minimize, baseline=baseline)
+        gain = search_fitness(baseline * 0.99, minimize, baseline=baseline) - anchor
+        assert anchor == pytest.approx(0.65)
+        assert gain == pytest.approx(0.7 * (1 / 1.99 - 0.5))
+        assert search_fitness(baseline * 1.01, minimize, baseline=baseline) < anchor
+    assert search_fitness(0.0, minimize, baseline=53.25) == pytest.approx(1.0)
+    assert search_fitness(0.9, maximize, baseline=0.8) == pytest.approx(0.3 + 0.7 * 0.9)
+    assert search_fitness(0.9, maximize) > search_fitness(0.8, maximize)
+
+
+def test_search_fitness_stays_above_invalid_runs_without_a_usable_baseline() -> None:
+    minimize = MetricDirection.MINIMIZE
+
+    assert search_fitness(1.0, minimize) == pytest.approx(0.65)
+    assert search_fitness(1.0, minimize, baseline=0.0) == pytest.approx(0.65)
+    assert 0.3 < search_fitness(1e12, minimize, baseline=1.0) < 0.31
+    assert search_fitness(-0.5, MetricDirection.MAXIMIZE) == pytest.approx(0.3)

@@ -98,6 +98,7 @@ class MissionState(BaseModel):
     manifest: DatasetManifest | None = None
     splits: PreparedSplitSet | None = None
     research: ResearchReport | None = None
+    training_hints: tuple[str, ...] = ()
     baseline_spec: CandidateSpec | None = None
     baseline: EvaluationResult | None = None
     reference_baseline: EvaluationResult | None = None
@@ -203,7 +204,15 @@ class MissionContext:
             read_table,
             Path(splits.validation.candidate_input_root) / splits.validation.manifest.train.path,
         )
-        profile = profile_training_data(training)
+        tabular = manifest.problem_type.modality is DataModality.TABULAR
+        profile = await asyncio.to_thread(
+            profile_training_data,
+            training,
+            target_columns=manifest.target_columns if tabular else (),
+            classification=manifest.problem_type.task is TaskKind.CLASSIFICATION,
+            metric_id=_metric(competition).value,
+        )
+        state.training_hints = profile.recommendations
         deps = ScientistDeps(self.http_client, self.adapter, competition, profile)
         try:
             result = await scientist_agent.run(
@@ -309,7 +318,7 @@ class MissionContext:
             minimum_iterations=state.criteria.min_evolution_iterations,
             minimum_improvements=state.criteria.min_improvements_required,
             model_specs=state.criteria.evolution_models or (self.settings.model,),
-            guidance=state.research.recommendations if state.research else (),
+            guidance=_evolution_guidance(state),
             parallel_evaluations=self.settings.evaluation_parallelism,
             evaluation_timeout_seconds=self.settings.evaluation_timeout_seconds,
         )
@@ -1018,6 +1027,12 @@ def _dataset(state: MissionState) -> tuple[DatasetManifest, PreparedSplitSet]:
     if state.manifest is None or state.splits is None:
         raise ValueError("Mission has no discovered dataset and trusted splits")
     return state.manifest, state.splits
+
+
+def _evolution_guidance(state: MissionState) -> tuple[str, ...]:
+    """Lead with hints measured on training rows, then model-authored research."""
+    research = state.research.recommendations if state.research else ()
+    return tuple(dict.fromkeys((*state.training_hints, *research)))
 
 
 def _metric(competition: Competition) -> MetricId:

@@ -117,6 +117,55 @@ def test_profile_summary_stays_bounded_for_real_training_tables() -> None:
     assert len(summary["columns"]) == 5
 
 
+def test_profile_measures_class_balance_without_exposing_labels() -> None:
+    frame = load_breast_cancer(as_frame=True).frame
+    rare = pd.concat((frame[frame["target"] == 0].head(12), frame[frame["target"] == 1].head(180)))
+
+    profile = profile_training_data(
+        rare, target_columns=("target",), classification=True, metric_id="auc"
+    )
+    balanced = profile_training_data(
+        frame, target_columns=("target",), classification=True, metric_id="auc"
+    )
+
+    (target,) = profile.targets
+    assert target.class_count == 2
+    assert target.minority_fraction == pytest.approx(12 / 192)
+    assert any("imbalanced" in hint and "6.2%" in hint for hint in profile.recommendations)
+    assert any("Only 192 training rows" in hint for hint in profile.recommendations)
+    assert not any("imbalanced" in hint for hint in balanced.recommendations)
+    assert summarize_profile(profile)["targets"] == [
+        {
+            "name": "target",
+            "kind": "classification",
+            "class_count": 2,
+            "minority_fraction": target.minority_fraction,
+        }
+    ]
+
+
+def test_profile_matches_regression_guidance_to_metric_and_target_shape() -> None:
+    diabetes = load_diabetes(as_frame=True).frame
+    skewed = load_breast_cancer(as_frame=True).frame.rename(columns={"target": "diagnosis"})
+
+    logarithmic = profile_training_data(diabetes, target_columns=("target",), metric_id="rmsle")
+    symmetric = profile_training_data(diabetes, target_columns=("target",), metric_id="rmse")
+    heavy = profile_training_data(skewed, target_columns=("area error",), metric_id="rmse")
+    untargeted = profile_training_data(diabetes)
+
+    assert any("RMSLE" in hint and "log1p" in hint for hint in logarithmic.recommendations)
+    assert not any("log1p" in hint for hint in symmetric.recommendations)
+    assert heavy.targets[0].skewness is not None and heavy.targets[0].skewness > 1.0
+    assert any(
+        "right-skewed" in hint and "log1p" in hint and "pseudo_huber" in hint
+        for hint in heavy.recommendations
+    )
+    assert untargeted.targets == ()
+    assert not any(hint.startswith("Only ") for hint in untargeted.recommendations)
+    with pytest.raises(ValueError, match="lacks target columns"):
+        profile_training_data(diabetes, target_columns=("absent",))
+
+
 def test_profile_report_claims_no_external_evidence() -> None:
     profile = profile_training_data(load_diabetes(as_frame=True).frame)
 

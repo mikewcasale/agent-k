@@ -144,6 +144,21 @@ def test_tool_events_carry_bounded_arguments_and_result_summaries() -> None:
     assert summarize_tool_result(3.5) == {"type": "float"}
 
 
+def test_competition_deadline_requires_a_timezone() -> None:
+    fields = {
+        "id": "example",
+        "title": "Example",
+        "competition_type": CompetitionType.FEATURED,
+        "metric": EvaluationMetric.AUC,
+    }
+
+    aware = Competition.model_validate({**fields, "deadline": "2030-01-01T00:00:00Z"})
+
+    assert aware.deadline.tzinfo is not None
+    with pytest.raises(ValueError, match="timezone"):
+        Competition.model_validate({**fields, "deadline": "2030-01-01T00:00:00"})
+
+
 def test_candidates_rank_by_time_remaining_then_prize_then_identifier() -> None:
     ranked = rank_candidates(
         [

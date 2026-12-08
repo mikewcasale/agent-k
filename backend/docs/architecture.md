@@ -42,12 +42,19 @@ and reports the fallback as a task error.
 
 ## LightGBM candidates
 
-LightGBM candidates accept three training-only controls beside the estimator hyperparameters.
+LightGBM candidates accept five training-only controls beside the estimator hyperparameters.
 `folds` averages one model per fold of the training rows. `early_stopping_rounds` stops boosting on
 held-out training rows; with a single fold the model is refit on every training row at the stopped
-iteration. `target_transform="log1p"` fits regression targets greater than -1 in log space and
-inverts the averaged predictions. None of these controls reads validation or acceptance rows, and
-all default to the single fixed-length fit on the raw target used by the baseline.
+iteration. `seeds` repeats the whole fit under that many random seeds, each with its own folds, and
+averages the results. `class_weight="balanced"` weights classification rows inversely to class
+frequency, for built-in and custom objectives alike. `target_transform="log1p"` fits regression
+targets greater than -1 in log space and inverts the averaged predictions. None of these controls
+reads validation or acceptance rows, and all default to the single fixed-length, unweighted fit on
+the raw target used by the baseline.
+
+A custom objective starts boosting from a constant measured on the rows it is fitted on: the
+class-prior log-odds for classification and a location estimate for regression. LightGBM starts
+custom objectives at zero otherwise, which spends the first trees relearning the base rate.
 
 Feature columns are encoded before training. Date and timestamp columns, including text that
 consistently parses as dates with a four-digit year, become numeric calendar parts: elapsed days,

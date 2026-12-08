@@ -189,7 +189,9 @@ def _target_hints(
                 hints.append(
                     f"Target {target.name!r} is imbalanced: its smallest of {target.class_count} "
                     f"classes holds {share:.1%} of training rows. Use folds >= 2 so every "
-                    "stratified fold trains on minority rows, and tune min_child_samples."
+                    "stratified fold trains on minority rows, tune min_child_samples, and "
+                    "test class_weight='balanced' for ranking and label metrics; it distorts "
+                    "probabilities, so expect it to hurt log loss."
                 )
             continue
         transformable = target.minimum is not None and target.minimum > -1.0

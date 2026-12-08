@@ -23,9 +23,11 @@ from agent_k.evolution import (
     EvolutionSettings,
     _model_config,
     build_system_message,
+    search_budget,
     search_fitness,
     search_shape,
     validate_model_specs,
+    verification_order,
 )
 from agent_k.hints import profile_training_data, summarize_profile
 from agent_k.lobbyist import CompetitionSummary, _summarize, lobbyist_agent, lobbyist_toolset
@@ -303,6 +305,37 @@ def test_unreachable_evolution_models_fail_before_the_mission_starts(
         validate_model_specs(("anthropic:claude-sonnet-4-6",))
     with pytest.raises(ValueError, match="At least one"):
         validate_model_specs(())
+
+
+def test_search_budget_reserves_the_end_of_the_phase_for_revalidation() -> None:
+    # Two evaluations and the checkpoint margin fit inside a quarter of a long phase.
+    assert search_budget(7200, 300) == 7200 - (2 * 300 + 120)
+    # A long evaluation limit is capped so it cannot consume the search.
+    assert search_budget(3600, 1200) == 2700
+    assert 0 < search_budget(60, 1200) < 60
+
+
+def test_verification_order_keeps_distinct_improvements_best_first() -> None:
+    def result(score: float, direction: MetricDirection) -> EvaluationResult:
+        return EvaluationResult(
+            candidate_id="baseline",
+            metric_id=MetricId.RMSE if direction is MetricDirection.MINIMIZE else MetricId.AUC,
+            direction=direction,
+            score=score,
+            row_count=89,
+            predictions_sha256="0" * 64,
+            validated_columns=("row_id", "target"),
+            duration_seconds=1.0,
+        )
+
+    scored = [("worse", 60.0), ("good", 50.0), ("best", 48.0), ("best", 48.5), ("tied", 53.25)]
+    minimized = result(53.25, MetricDirection.MINIMIZE)
+
+    assert verification_order(scored, minimized) == ["best", "good"]
+    assert verification_order(scored, minimized, limit=1) == ["best"]
+    maximized = result(0.9, MetricDirection.MAXIMIZE)
+    assert verification_order([("a", 0.91), ("b", 0.95), ("c", 0.80)], maximized) == ["b", "a"]
+    assert verification_order([], minimized) == []
 
 
 def test_search_shape_scales_islands_to_the_iteration_budget() -> None:

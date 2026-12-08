@@ -6,13 +6,23 @@ Licensed under the MIT License.
 
 from __future__ import annotations as _annotations
 
+import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pandas as pd
 import pytest
-from pydantic_ai import ToolCallPart
+from pydantic_ai import (
+    Agent,
+    ModelMessage,
+    ModelResponse,
+    RetryPromptPart,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+)
 from pydantic_ai.models.fallback import FallbackModel
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.openai import OpenAIChatModel
 from sklearn.datasets import load_breast_cancer, load_diabetes
 
@@ -31,9 +41,12 @@ from agent_k.evolution import (
 )
 from agent_k.hints import profile_training_data, summarize_profile
 from agent_k.lobbyist import CompetitionSummary, _summarize, lobbyist_agent, lobbyist_toolset
+from agent_k.memory import MemoryDeps, memory_toolset
 from agent_k.metrics import MetricDirection, MetricId
 from agent_k.mission import (
     AGENT_TOOL_TASKS,
+    ArtifactPointer,
+    CheckpointPayload,
     _tool_arguments,
     rank_candidates,
     summarize_tool_result,
@@ -142,6 +155,13 @@ def test_candidates_rank_by_time_remaining_then_prize_then_identifier() -> None:
     )
 
     assert [item.id for item in ranked] == ["long-rich", "long-a", "long-b", "short"]
+
+
+def test_toolsets_carry_the_retry_budget_their_agents_declare() -> None:
+    # A toolset built outside its agent keeps its own budget, one retry by default.
+    for toolset in (lobbyist_toolset, scientist_toolset, memory_toolset):
+        assert toolset.max_retries == 2
+        assert all(tool.max_retries == 2 for tool in toolset.tools.values())
 
 
 def test_agents_defer_model_resolution_to_execution() -> None:
@@ -408,3 +428,66 @@ def test_paper_search_arguments_are_bounded_in_the_tool_schema() -> None:
     assert schema["required"] == ["query"]
     assert schema["properties"]["query"]["minLength"] == 3
     assert schema["properties"]["query"]["maxLength"] == 200
+
+
+def test_checkpoint_payload_keeps_its_wire_keys_and_rejects_malformed_pointers() -> None:
+    pointer = ArtifactPointer(artifact_id=uuid.uuid4(), sha256="a" * 64, size_bytes=2048)
+    payload = CheckpointPayload(
+        workspace_root="/work/mission", state={"schema_version": "2.0"}, runtime_artifact=pointer
+    )
+
+    wire = payload.model_dump(mode="json", by_alias=True)
+
+    assert wire == {
+        "workspaceRoot": "/work/mission",
+        "state": {"schema_version": "2.0"},
+        "dataArtifact": None,
+        "runtimeArtifact": {
+            "artifactId": str(pointer.artifact_id),
+            "sha256": "a" * 64,
+            "sizeBytes": 2048,
+        },
+    }
+    assert CheckpointPayload.model_validate(wire) == payload
+    assert CheckpointPayload.model_validate({"unrelated": 1}).state is None
+    with pytest.raises(ValueError, match="artifactId"):
+        CheckpointPayload.model_validate({"runtimeArtifact": {"sha256": "a" * 64, "sizeBytes": 1}})
+    with pytest.raises(ValueError, match="sizeBytes"):
+        CheckpointPayload.model_validate(
+            {"dataArtifact": {**wire["runtimeArtifact"], "sizeBytes": -1}}
+        )
+
+
+def test_memory_tools_return_correctable_mistakes_to_the_model(tmp_path: Path) -> None:
+    calls = [
+        ("read_memory", {"name": "plan"}),
+        ("write_memory", {"name": "../plan", "content": "escape"}),
+        ("write_memory", {"name": "plan", "content": "x" * 70_000}),
+        ("write_memory", {"name": "plan", "content": "Stratify folds."}),
+        ("read_memory", {"name": "plan"}),
+    ]
+
+    def scripted(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        step = sum(isinstance(message, ModelResponse) for message in messages)
+        if step < len(calls):
+            name, arguments = calls[step]
+            return ModelResponse(parts=[ToolCallPart(name, arguments)])
+        return ModelResponse(parts=[TextPart("done")])
+
+    agent = Agent(model=None, deps_type=MemoryDeps, toolsets=[memory_toolset])
+    result = agent.run_sync(
+        "Keep a note.", model=FunctionModel(scripted), deps=MemoryDeps(tmp_path)
+    )
+
+    returned = [
+        part
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart | RetryPromptPart)
+    ]
+    assert [type(part) for part in returned] == [RetryPromptPart] * 3 + [ToolReturnPart] * 2
+    assert "No memory note named 'plan'" in returned[0].model_response()
+    assert "pattern" in returned[1].model_response()
+    assert "65536 bytes" in returned[2].model_response()
+    assert returned[4].content == "Stratify folds."
+    assert [path.name for path in tmp_path.iterdir()] == ["plan.md"]

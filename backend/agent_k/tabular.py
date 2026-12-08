@@ -32,7 +32,7 @@ from .evaluator import (
     load_candidate_dataset,
     write_candidate_predictions,
 )
-from .losses import LossId, LossSpec, build_lightgbm_objective
+from .losses import LightGBMObjective, LossId, LossSpec, build_lightgbm_objective
 from .metrics import MetricId, PredictionKind, metric_spec, prediction_columns
 
 __all__ = (
@@ -63,18 +63,28 @@ _TIMESTAMP_PATTERN: Final[str] = (
 _LIGHTGBM_PARAMETERS: Final[frozenset[str]] = frozenset(
     {
         "boosting_type",
+        "cat_l2",
+        "cat_smooth",
+        "class_weight",
+        "colsample_bynode",
         "colsample_bytree",
         "early_stopping_rounds",
+        "extra_trees",
         "folds",
         "learning_rate",
         "max_bin",
+        "max_cat_to_onehot",
         "max_depth",
         "min_child_samples",
+        "min_child_weight",
+        "min_data_per_group",
         "min_split_gain",
         "n_estimators",
         "num_leaves",
+        "path_smooth",
         "reg_alpha",
         "reg_lambda",
+        "seeds",
         "subsample",
         "subsample_freq",
         "target_transform",
@@ -109,8 +119,10 @@ class _TrainingPlan(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
+    class_weight: Literal["none", "balanced"] = "none"
     early_stopping_rounds: int = Field(default=0, ge=0, le=1_000)
     folds: int = Field(default=1, ge=1, le=10)
+    seeds: int = Field(default=1, ge=1, le=8)
     target_transform: Literal["none", "log1p"] = "none"
 
 
@@ -121,6 +133,9 @@ type FeatureTransform = Callable[
 training targets in; replacement training and prediction features out."""
 
 type _Partition = tuple[np.ndarray[Any, Any], np.ndarray[Any, Any] | None]
+type _Offset = float | np.ndarray[Any, Any]
+type _Center = Callable[[np.ndarray[Any, Any], np.ndarray[Any, Any] | None], _Offset]
+"""Starting score for a custom objective, from training targets and row weights."""
 type _EvalMetric = (
     str | Callable[[np.ndarray[Any, Any], np.ndarray[Any, Any]], tuple[str, float, bool]]
 )
@@ -190,13 +205,19 @@ def describe_hyperparameters(engine: CandidateEngine) -> str:
         f"LightGBM estimator hyperparameters: {', '.join(estimator)}. "
         f"Training-only resampling (JSON schema): {hyperparameter_schema(_TrainingPlan)}; "
         "folds >= 2 averages one model per fold, early_stopping_rounds > 0 stops on "
-        "held-out training rows, and target_transform='log1p' fits regression targets "
+        "held-out training rows, seeds >= 2 repeats the whole fit under that many "
+        "random seeds and averages them, which lowers variance at proportional "
+        "training cost, class_weight='balanced' weights classification rows inversely "
+        "to class frequency, which shifts probabilities toward rare classes, "
+        "and target_transform='log1p' fits regression targets "
         "greater than -1 in log space and inverts predictions, which optimizes RMSLE "
         "directly and steadies right-skewed targets. "
         f"Optional custom objective under the 'loss' key (JSON schema): "
         f"{hyperparameter_schema(LossSpec)}; classification requires binary_log_loss or "
-        "multiclass_log_loss to match the class count. Regression objectives start from a "
-        "training-target constant, and delta, epsilon, and smoothing are in target units. "
+        "multiclass_log_loss to match the class count. Custom objectives start from a "
+        "training-target constant: class-prior log-odds for classification and a "
+        "location estimate for regression, where delta, epsilon, and smoothing are in "
+        "target units. "
         "Feature engineering: rewrite engineer_features(train, predict, targets) to return "
         "new (train, predict) frames with identical columns and unchanged row order; "
         "targets holds training labels only, so fit encodings, aggregates, and "
@@ -279,6 +300,8 @@ def _lightgbm_prediction_frame(
             best_iterations,
         )
     else:
+        if plan.class_weight != "none":
+            raise ValueError("class_weight applies to classification candidates only")
         outputs = _fit_lightgbm_regressors(
             spec,
             train_features,
@@ -294,6 +317,8 @@ def _lightgbm_prediction_frame(
     prediction_frame = pd.DataFrame({column: outputs[column] for column in columns})
     training: dict[str, JsonValue] = {
         "folds": plan.folds,
+        "seeds": plan.seeds,
+        "class_weight": plan.class_weight,
         "early_stopping_rounds": plan.early_stopping_rounds,
         "target_transform": plan.target_transform,
         "best_iterations": cast("list[JsonValue]", best_iterations),
@@ -675,32 +700,43 @@ def _fit_lightgbm_classifier(
         )
     encoding = {label: index for index, label in enumerate(labels)}
     encoded = target.map(encoding).to_numpy(dtype=np.int64)
+    weights: np.ndarray[Any, Any] | None = None
+    if plan.class_weight == "balanced":
+        weights = (len(encoded) / (len(labels) * np.bincount(encoded)))[encoded]
     custom = loss is not None
     if custom:
         assert loss is not None
         expected_loss = LossId.BINARY_LOG_LOSS if len(labels) == 2 else LossId.MULTICLASS_LOG_LOSS
         if loss.loss_id is not expected_loss:
             raise ValueError(f"{len(labels)}-class classification requires {expected_loss.value}")
-        parameters["objective"] = build_lightgbm_objective(loss)
+        objective = build_lightgbm_objective(loss)
+        parameters["objective"] = objective if weights is None else _weighted(objective)
         if len(labels) > 2:
             parameters["num_class"] = len(labels)
     metric: _EvalMetric = "binary_logloss" if len(labels) == 2 else "multi_logloss"
     if custom:
         metric = _log_loss_metric(len(labels))
 
-    def predict_probabilities(model: lgb.LGBMModel) -> np.ndarray[Any, Any]:
-        return _classifier_probabilities(cast("lgb.LGBMClassifier", model), predict, custom)
+    def predict_probabilities(model: lgb.LGBMModel, offset: _Offset) -> np.ndarray[Any, Any]:
+        classifier = cast("lgb.LGBMClassifier", model)
+        if not custom:
+            return np.asarray(classifier.predict_proba(predict), dtype=np.float64)
+        margins = np.asarray(classifier.predict(predict, raw_score=True), dtype=np.float64)
+        return _margins_to_probabilities(margins + offset)
 
     probabilities = _fit_lightgbm_ensemble(
         lambda overrides: lgb.LGBMClassifier(**{**parameters, **overrides}),
         train,
         encoded,
         categorical,
-        _partitions(len(train), plan, spec.seed, strata=encoded),
         plan,
         metric,
         predict_probabilities,
         best_iterations,
+        seed=spec.seed,
+        strata=encoded,
+        weights=weights,
+        center=_class_prior_margins(len(labels)) if custom else None,
     )
     kind = metric_spec(spec.metric_id).prediction_kind
     columns = prediction_columns(spec.metric_id, spec.target_columns, labels)
@@ -726,7 +762,6 @@ def _fit_lightgbm_regressors(
     if loss is not None:
         parameters["objective"] = build_lightgbm_objective(loss)
     metric = _regression_metric(absolute=spec.metric_id is MetricId.MAE)
-    partitions = _partitions(len(train), plan, spec.seed, strata=None)
     outputs: dict[str, np.ndarray[Any, Any]] = {}
     for target in spec.target_columns:
         values = pd.to_numeric(targets[target], errors="raise").to_numpy(dtype=np.float64)
@@ -742,11 +777,11 @@ def _fit_lightgbm_regressors(
             train,
             values,
             categorical,
-            partitions,
             plan,
             metric,
-            lambda model: np.asarray(model.predict(predict), dtype=np.float64),
+            lambda model, offset: np.asarray(model.predict(predict), dtype=np.float64) + offset,
             best_iterations,
+            seed=spec.seed,
             center=_regression_center(loss),
         )
         if logarithmic:
@@ -794,52 +829,105 @@ def _fit_lightgbm_ensemble(
     train: pd.DataFrame,
     target: np.ndarray[Any, Any],
     categorical: list[str],
-    partitions: list[_Partition],
     plan: _TrainingPlan,
     metric: _EvalMetric,
-    predict: Callable[[lgb.LGBMModel], np.ndarray[Any, Any]],
+    predict: Callable[[lgb.LGBMModel, _Offset], np.ndarray[Any, Any]],
     best_iterations: list[int],
     *,
-    center: Callable[[np.ndarray[Any, Any]], float] | None = None,
+    seed: int,
+    strata: np.ndarray[Any, Any] | None = None,
+    weights: np.ndarray[Any, Any] | None = None,
+    center: _Center | None = None,
 ) -> np.ndarray[Any, Any]:
-    """Average fold models, or refit on every row at the early-stopped iteration."""
+    """Average fold models over every seed, refitting early-stopped single fits.
+
+    Each seed draws its own training-only partitions and estimator randomness.
+    A custom objective starts from ``center`` of the rows it is fitted on, and
+    ``predict`` receives that starting score to add back to the raw output.
+    """
     predictions: list[np.ndarray[Any, Any]] = []
 
     def fit(
         model: lgb.LGBMModel,
         rows: np.ndarray[Any, Any],
         holdout: np.ndarray[Any, Any] | None,
-    ) -> float:
-        offset = 0.0
+    ) -> _Offset:
+        offset: _Offset = 0.0
         options: dict[str, Any] = {}
+        if weights is not None:
+            options["sample_weight"] = weights[rows]
         if center is not None:
-            offset = center(target[rows])
-            options["init_score"] = np.full(len(rows), offset)
+            offset = center(target[rows], None if weights is None else weights[rows])
+            options["init_score"] = _repeat(offset, len(rows))
         if holdout is not None:
             options["eval_set"] = [(train.iloc[holdout], target[holdout])]
             options["eval_metric"] = metric
             options["callbacks"] = [lgb.early_stopping(plan.early_stopping_rounds, verbose=False)]
             if center is not None:
-                options["eval_init_score"] = [np.full(len(holdout), offset)]
+                options["eval_init_score"] = [_repeat(offset, len(holdout))]
         model.fit(train.iloc[rows], target[rows], categorical_feature=categorical, **options)
         return offset
 
     everything = np.arange(len(train))
-    for fit_rows, holdout_rows in partitions:
-        model = build({})
-        stopping = holdout_rows is not None and plan.early_stopping_rounds > 0
-        offset = fit(model, fit_rows, holdout_rows if stopping else None)
-        if stopping:
-            best = int(model.best_iteration_ or model.n_estimators_)
-            best_iterations.append(best)
-            if plan.folds == 1:
-                model = build({"n_estimators": best})
-                offset = fit(model, everything, None)
-        predictions.append(predict(model) + offset)
+    for member in range(plan.seeds):
+        member_seed = seed + member
+        randomness = {"random_state": member_seed}
+        for fit_rows, holdout_rows in _partitions(len(train), plan, member_seed, strata=strata):
+            model = build(randomness)
+            stopping = holdout_rows is not None and plan.early_stopping_rounds > 0
+            offset = fit(model, fit_rows, holdout_rows if stopping else None)
+            if stopping:
+                best = int(model.best_iteration_ or model.n_estimators_)
+                best_iterations.append(best)
+                if plan.folds == 1:
+                    model = build({**randomness, "n_estimators": best})
+                    offset = fit(model, everything, None)
+            predictions.append(predict(model, offset))
     return np.mean(predictions, axis=0)
 
 
-def _regression_center(loss: LossSpec | None) -> Callable[[np.ndarray[Any, Any]], float] | None:
+def _repeat(offset: _Offset, rows: int) -> np.ndarray[Any, Any]:
+    """Expand one starting score, scalar or per class, to every row."""
+    return np.broadcast_to(offset, (rows, *np.shape(offset))).copy()
+
+
+def _weighted(objective: LightGBMObjective) -> Callable[..., Any]:
+    """Scale an objective's gradient and Hessian by LightGBM's per-row weights.
+
+    LightGBM applies sample weights to built-in objectives only; it hands them to
+    a three-argument custom objective and uses the returned derivatives unchanged.
+    """
+
+    def evaluate(
+        labels: np.ndarray[Any, Any],
+        predictions: np.ndarray[Any, Any],
+        weight: np.ndarray[Any, Any],
+    ) -> tuple[np.ndarray[Any, Any], np.ndarray[Any, Any]]:
+        gradient, hessian = objective(labels, predictions)
+        scale = np.asarray(weight, dtype=np.float64).reshape(-1, *([1] * (gradient.ndim - 1)))
+        return gradient * scale, hessian * scale
+
+    return evaluate
+
+
+def _class_prior_margins(class_count: int) -> _Center:
+    """Start a custom classification objective at the training class frequencies.
+
+    LightGBM boosts its built-in objectives from the class prior but starts a
+    custom objective at zero, which spends early trees relearning the base rate.
+    """
+
+    def center(encoded: np.ndarray[Any, Any], weights: np.ndarray[Any, Any] | None) -> _Offset:
+        counts = np.bincount(encoded, weights=weights, minlength=class_count)
+        priors = np.clip(counts / counts.sum(), 1e-6, 1.0)
+        if class_count == 2:
+            return float(np.log(priors[1] / priors[0]))
+        return np.log(priors)
+
+    return center
+
+
+def _regression_center(loss: LossSpec | None) -> _Center | None:
     """Choose the constant a custom objective starts from.
 
     LightGBM boosts built-in objectives from the target average but starts custom
@@ -848,22 +936,10 @@ def _regression_center(loss: LossSpec | None) -> Callable[[np.ndarray[Any, Any]]
     if loss is None:
         return None
     if loss.loss_id is LossId.SMOOTH_QUANTILE:
-        return lambda values: float(np.quantile(values, loss.quantile))
+        return lambda values, _: float(np.quantile(values, loss.quantile))
     if loss.loss_id in {LossId.PSEUDO_HUBER, LossId.SMOOTH_L1}:
-        return lambda values: float(np.median(values))
-    return lambda values: float(np.mean(values))
-
-
-def _classifier_probabilities(
-    model: lgb.LGBMClassifier,
-    predict: pd.DataFrame,
-    custom: bool,
-) -> np.ndarray[Any, Any]:
-    if not custom:
-        return np.asarray(model.predict_proba(predict), dtype=np.float64)
-    return _margins_to_probabilities(
-        np.asarray(model.predict(predict, raw_score=True), dtype=np.float64)
-    )
+        return lambda values, _: float(np.median(values))
+    return lambda values, _: float(np.mean(values))
 
 
 def _margins_to_probabilities(margins: np.ndarray[Any, Any]) -> np.ndarray[Any, Any]:

@@ -204,6 +204,93 @@ def test_custom_squared_error_matches_builtin_objective_on_real_diabetes(tmp_pat
     pd.testing.assert_frame_equal(builtin, custom, rtol=1e-6)
 
 
+@pytest.mark.parametrize(
+    ("classes", "loss"),
+    [(2, "binary_log_loss"), (3, "multiclass_log_loss")],
+)
+def test_custom_log_loss_starts_from_training_class_priors(
+    tmp_path: Path, classes: int, loss: str
+) -> None:
+    if classes == 2:
+        frame = load_breast_cancer(as_frame=True).frame.sample(frac=1.0, random_state=3)
+    else:
+        frame = load_wine(as_frame=True).frame.sample(frac=1.0, random_state=3)
+        frame["target"] = frame["target"].map({0: "a", 1: "b", 2: "c"})
+    training = frame.iloc[: int(len(frame) * 0.8)]
+    shares = training["target"].astype(str).value_counts(normalize=True).sort_index()
+
+    # One negligible tree leaves every prediction at the objective's starting score.
+    _, _, predictions = _score(
+        tmp_path,
+        "prior",
+        frame,
+        MetricId.LOG_LOSS,
+        {"n_estimators": 1, "learning_rate": 1e-6, "loss": {"loss_id": loss}},
+    )
+
+    probabilities = predictions.drop(columns="row_id")
+    expected = [shares.iloc[1]] if classes == 2 else shares.tolist()
+    assert probabilities.shape[1] == len(expected)
+    for column, share in zip(probabilities.columns, expected, strict=True):
+        assert probabilities[column].to_numpy() == pytest.approx(share, abs=1e-4)
+
+
+def test_seed_averaging_fits_one_model_per_seed_on_real_diabetes(tmp_path: Path) -> None:
+    frame = load_diabetes(as_frame=True).frame
+    sampled: dict[str, object] = {"n_estimators": 40, "subsample": 0.7, "subsample_freq": 1}
+
+    single, _, first = _score(tmp_path, "single", frame, MetricId.RMSE, sampled)
+    averaged, diagnostics, mean = _score(
+        tmp_path, "averaged", frame, MetricId.RMSE, {**sampled, "seeds": 4}
+    )
+    stopped, stopping, _ = _score(
+        tmp_path,
+        "stopped",
+        frame,
+        MetricId.RMSE,
+        {**sampled, "seeds": 2, "folds": 3, "early_stopping_rounds": 10},
+    )
+
+    assert diagnostics["seeds"] == 4
+    assert not first["target"].equals(mean["target"])
+    assert 0.0 < averaged < single * 1.05
+    assert len(stopping["best_iterations"]) == 6  # type: ignore[arg-type]
+    assert 0.0 < stopped < 75.0
+
+
+@pytest.mark.parametrize("loss", [None, {"loss_id": "binary_log_loss"}])
+def test_balanced_class_weight_raises_rare_class_probabilities(
+    tmp_path: Path, loss: dict[str, str] | None
+) -> None:
+    frame = load_breast_cancer(as_frame=True).frame
+    rare = pd.concat((frame[frame["target"] == 1].head(40), frame[frame["target"] == 0]))
+    rare = rare.sample(frac=1.0, random_state=5)
+    parameters: dict[str, object] = {"n_estimators": 20}
+    if loss is not None:
+        parameters["loss"] = loss
+
+    _, _, plain = _score(tmp_path, "plain", rare, MetricId.AUC, parameters)
+    score, diagnostics, balanced = _score(
+        tmp_path, "balanced", rare, MetricId.AUC, {**parameters, "class_weight": "balanced"}
+    )
+
+    assert diagnostics["class_weight"] == "balanced"
+    column = "target__probability"
+    assert balanced[column].mean() > plain[column].mean()
+    assert score > 0.9
+
+
+def test_class_weight_rejects_regression_candidates(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="classification candidates only"):
+        _score(
+            tmp_path,
+            "weighted",
+            load_diabetes(as_frame=True).frame,
+            MetricId.RMSE,
+            {"class_weight": "balanced"},
+        )
+
+
 def test_bounded_gradient_objective_starts_from_training_quantile(tmp_path: Path) -> None:
     frame = load_diabetes(as_frame=True).frame
     score, _, _ = _score(
@@ -438,6 +525,9 @@ def test_lightgbm_contract_names_every_accepted_hyperparameter() -> None:
         "num_leaves",
         "folds",
         "early_stopping_rounds",
+        "seeds",
+        "class_weight",
+        "colsample_bynode",
         "target_transform",
         "smooth_quantile",
         "min_hessian",

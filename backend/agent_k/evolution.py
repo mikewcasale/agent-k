@@ -44,9 +44,11 @@ __all__ = (
     "evaluate_stage1",
     "evaluate_stage2",
     "run_evolution",
+    "search_budget",
     "search_fitness",
     "search_shape",
     "validate_model_specs",
+    "verification_order",
     "write_seed_program",
 )
 
@@ -57,6 +59,9 @@ _MAX_ISLANDS: Final[int] = 5
 _ITERATIONS_PER_ISLAND: Final[int] = 20
 _MIN_MIGRATION_INTERVAL: Final[int] = 3
 _REQUEST_RETRIES: Final[int] = 2
+_VERIFICATION_ATTEMPTS: Final[int] = 3
+_PHASE_RESERVE_FRACTION: Final[float] = 0.25
+_CHECKPOINT_RESERVE_SECONDS: Final[float] = 120.0
 
 
 class EvolutionSettings(BaseModel):
@@ -75,6 +80,8 @@ class EvolutionSettings(BaseModel):
     """Completion budget for one mutation, including any reasoning tokens."""
     guidance: tuple[str, ...] = ()
     """Advisory research recommendations; never treated as measured evidence."""
+    search_seconds: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    """Wall-clock budget for the native search; unbounded when unset."""
 
 
 class EvolutionContext(BaseModel):
@@ -101,6 +108,8 @@ class EvolutionOutcome(BaseModel):
     improvements: int = Field(ge=0)
     checkpoint_path: str | None = None
     selected_baseline: bool
+    stopped_early: bool = False
+    """Whether the search ended at its time budget before its iteration budget."""
 
 
 def write_seed_program(path: Path) -> None:
@@ -354,6 +363,11 @@ async def run_evolution(
     Raises:
         ValueError: No evolution model is configured or a contract is invalid.
         Exception: Native search, sandbox execution, or durable checkpointing fails.
+
+    A search that reaches ``settings.search_seconds`` is asked to shut down, waits
+    for evaluations already running, and is scored on the candidates it measured.
+    The best few candidates are revalidated in order, so one that fails to
+    reproduce yields to the next instead of discarding the whole search.
     """
     from openevolve import OpenEvolve
     from openevolve.config import Config
@@ -401,6 +415,7 @@ async def run_evolution(
 
     publisher = asyncio.create_task(publish_checkpoints())
     native_task: asyncio.Task[Any] | None = None
+    stopped_early = False
     try:
         resumed_iteration = 0
         if checkpoint_path:
@@ -416,11 +431,24 @@ async def run_evolution(
             )
             done, _ = await asyncio.wait(
                 {native_task, publisher},
+                timeout=settings.search_seconds,
                 return_when=asyncio.FIRST_COMPLETED,
             )
+            if not done:
+                stopped_early = True
+                controller = evolver.parallel_controller
+                if controller is None:
+                    native_task.cancel()
+                else:
+                    # Stops submitting mutations and lets running evaluations finish.
+                    controller.request_shutdown()
+                done, _ = await asyncio.wait(
+                    {native_task, publisher}, return_when=asyncio.FIRST_COMPLETED
+                )
             if publisher in done:
                 await publisher
-            await native_task
+            if not native_task.cancelled():
+                await native_task
     finally:
         if native_task is not None and not native_task.done():
             native_task.cancel()
@@ -447,21 +475,17 @@ async def run_evolution(
             best_quality = quality
     selected = initial_program
     selected_result = baseline
-    if full:
-        winner = max(
-            full,
-            key=lambda program: _quality(
-                float(program.metrics["metric_value"]), baseline.direction
-            ),
-        )
-        candidate = Path(context.workdir) / "selected.py"
-        candidate.write_text(winner.code, encoding="utf-8")
+    candidate = Path(context.workdir) / "selected.py"
+    scored = [(str(program.code), float(program.metrics["metric_value"])) for program in full]
+    for code in verification_order(scored, baseline):
+        candidate.write_text(code, encoding="utf-8")
         try:
             verified = await asyncio.to_thread(evaluate_program, candidate, context)
-        except ValueError:
-            verified = baseline
+        except (ValueError, OSError):
+            continue
         if _quality(verified.score, baseline.direction) > baseline_quality:
             selected, selected_result = candidate, verified
+            break
     checkpoints = sorted(observed, key=_checkpoint_iteration)
     return EvolutionOutcome(
         program_path=str(selected),
@@ -470,7 +494,57 @@ async def run_evolution(
         improvements=improvements,
         checkpoint_path=str(checkpoints[-1]) if checkpoints else None,
         selected_baseline=selected == initial_program,
+        stopped_early=stopped_early,
     )
+
+
+def search_budget(phase_seconds: float, evaluation_seconds: float) -> float:
+    """Reserve the end of a phase for evaluations in flight and for revalidation.
+
+    Args:
+        phase_seconds: Hard deadline for the whole evolution phase.
+        evaluation_seconds: Longest a single candidate evaluation may run.
+
+    Returns:
+        Seconds the native search may spend before it is asked to stop.
+
+    The reserve covers one running evaluation, one revalidation, and the final
+    checkpoint, capped at a quarter of the phase so a long evaluation limit
+    cannot consume the search. The phase deadline remains the hard backstop.
+    """
+    reserve = min(
+        2 * evaluation_seconds + _CHECKPOINT_RESERVE_SECONDS,
+        _PHASE_RESERVE_FRACTION * phase_seconds,
+    )
+    return phase_seconds - reserve
+
+
+def verification_order(
+    scored: Sequence[tuple[str, float]],
+    baseline: EvaluationResult,
+    *,
+    limit: int = _VERIFICATION_ATTEMPTS,
+) -> list[str]:
+    """Choose the candidate programs worth revalidating, best first.
+
+    Args:
+        scored: Program source and trusted search-time metric for each fully
+            evaluated candidate.
+        baseline: Trusted baseline the selection must beat.
+        limit: Largest number of distinct programs to revalidate.
+
+    Returns:
+        Distinct program sources that beat the baseline during search, ordered
+        from best to worst metric. Candidates at or below the baseline are
+        omitted, because revalidating them cannot change the selection.
+    """
+    threshold = _quality(baseline.score, baseline.direction)
+    ranked = sorted(
+        (item for item in scored if _quality(item[1], baseline.direction) > threshold),
+        key=lambda item: _quality(item[1], baseline.direction),
+        reverse=True,
+    )
+    return list(dict.fromkeys(code for code, _ in ranked))[:limit]
 
 
 def search_fitness(

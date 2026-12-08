@@ -57,6 +57,7 @@ from .evolution import (
     EvolutionSettings,
     evaluate_program,
     run_evolution,
+    search_budget,
     validate_model_specs,
     write_seed_program,
 )
@@ -360,6 +361,9 @@ class MissionContext:
             evaluation_timeout_seconds=self.settings.evaluation_timeout_seconds,
             request_timeout_seconds=self.settings.agent_request_timeout_seconds,
             max_output_tokens=self.settings.evolution_max_output_tokens,
+            search_seconds=search_budget(
+                self.settings.phase_timeout_seconds, self.settings.evaluation_timeout_seconds
+            ),
         )
         state.evolution = await run_evolution(
             initial_program=Path(state.selected_program),
@@ -371,6 +375,17 @@ class MissionContext:
         )
         state.selected_program = state.evolution.program_path
         state.evolution_iterations = state.evolution.iterations
+        if state.evolution.stopped_early:
+            await self.emitter.emit(
+                "task-progress",
+                {
+                    "taskId": "evolution-budget",
+                    "progress": 100,
+                    "message": "Evolution reached its time budget after "
+                    f"{state.evolution.iterations} of {settings.iterations} iterations; "
+                    "selecting from the candidates measured so far",
+                },
+            )
         await self.check_control(state)
 
     async def submission(self, state: MissionState) -> None:

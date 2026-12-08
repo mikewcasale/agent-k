@@ -75,6 +75,14 @@ training data alone and lead the evolution prompt ahead of model-authored resear
 ranks minimized metrics relative to the measured baseline, so a relative improvement moves search
 fitness by the same amount at any metric scale.
 
+The native search has a time budget inside the evolution phase. The end of the phase, up to a
+quarter of `AGENT_K_PHASE_TIMEOUT_SECONDS`, is reserved for an evaluation already running, for
+revalidation, and for the final checkpoint. A search that reaches its budget is asked to shut down
+and is scored on the candidates it measured, and the mission reports the early stop as task
+progress. The phase timeout remains the hard limit. Up to three distinct candidates that beat the
+baseline during search are revalidated best first, so one that fails to reproduce yields to the
+next.
+
 The OpenEvolve population is sized to the iteration budget: one island per twenty iterations, up
 to five, each migrating about three times. Its defaults of five islands and a fifty-generation
 migration interval would split a mission budget into searches that never share an improvement.

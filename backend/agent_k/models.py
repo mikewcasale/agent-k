@@ -10,7 +10,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Final, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validator, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, computed_field, model_validator
 from pydantic.alias_generators import to_camel
 
 from .config import MAX_MISSION_EVOLUTION_ROUNDS
@@ -94,7 +94,7 @@ class Competition(BaseModel):
     metric_direction: MetricDirection = Field(
         default="maximize", description="Whether higher or lower metric values are better"
     )
-    deadline: datetime = Field(..., description="Competition submission deadline (UTC)")
+    deadline: AwareDatetime = Field(..., description="Competition submission deadline (UTC)")
     prize_pool: int | None = Field(default=None, ge=0, description="Total prize pool in USD")
     max_team_size: int = Field(default=1, ge=1, le=100, description="Maximum allowed team size")
     max_daily_submissions: int = Field(default=5, ge=1, description="Maximum submissions per day")
@@ -102,14 +102,6 @@ class Competition(BaseModel):
         default_factory=frozenset, description="Competition tags/categories"
     )
     url: str | None = Field(default=None, description="Full URL to competition page")
-
-    @field_validator("deadline")
-    @classmethod
-    def validate_deadline_timezone(cls, v: datetime) -> datetime:
-        """Ensure deadline has timezone information."""
-        if v.tzinfo is None:
-            raise ValueError("deadline must be timezone-aware")
-        return v
 
     @computed_field  # type: ignore[prop-decorator]
     @property

@@ -24,7 +24,8 @@ from typing import TYPE_CHECKING, Any, Final, Literal, TypeVar
 
 import httpx
 import logfire
-from pydantic import BaseModel, Field, JsonValue
+from pydantic import BaseModel, ConfigDict, Field, JsonValue
+from pydantic.alias_generators import to_camel
 from pydantic_ai import (
     Agent,
     ModelSettings,
@@ -91,6 +92,8 @@ OutputT = TypeVar("OutputT")
 """Type variable for validated agent output."""
 
 __all__ = (
+    "ArtifactPointer",
+    "CheckpointPayload",
     "DiscoveryNode",
     "EvolutionNode",
     "MissionContext",
@@ -112,6 +115,29 @@ AGENT_TOOL_TASKS: Final[dict[str, tuple[str, str]]] = {
 _EVENT_TEXT_LIMIT: Final[int] = 300
 _EXTRACTION_LIMIT_BYTES: Final[int] = 50_000_000_000
 _AGENT_FAILURES: Final = (AgentRunError, FallbackExceptionGroup, httpx.HTTPError)
+
+
+class ArtifactPointer(BaseModel):
+    """Identity and integrity evidence for one archive stored with a checkpoint."""
+
+    model_config = ConfigDict(frozen=True, alias_generator=to_camel, populate_by_name=True)
+    artifact_id: uuid.UUID
+    sha256: str = Field(min_length=64, max_length=64)
+    size_bytes: int = Field(ge=0)
+
+
+class CheckpointPayload(BaseModel):
+    """Snapshot payload a mission writes at each boundary and validates on restore.
+
+    ``state`` stays a plain mapping because workspace paths inside it are rebased
+    onto the restoring worker's directory before ``MissionState`` validates it.
+    """
+
+    model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True, extra="ignore")
+    workspace_root: str = ""
+    state: dict[str, Any] | None = None
+    data_artifact: ArtifactPointer | None = None
+    runtime_artifact: ArtifactPointer | None = None
 
 
 class MissionState(BaseModel):
@@ -161,7 +187,7 @@ class MissionContext:
     tracker: MissionTracker
     emitter: EventEmitter
     started: float = field(default_factory=time.monotonic)
-    data_artifact: dict[str, Any] | None = None
+    data_artifact: ArtifactPointer | None = None
 
     async def phase(
         self,
@@ -440,11 +466,11 @@ class MissionContext:
                 _archive_paths, data_path, self.workdir, ("dataset", "inputs", "trusted")
             )
             reference = await self.tracker.upload(data_path, role="dataset-checkpoint")
-            self.data_artifact = {
-                "artifactId": str(reference.artifact_id),
-                "sha256": await asyncio.to_thread(_digest, data_path),
-                "sizeBytes": data_path.stat().st_size,
-            }
+            self.data_artifact = ArtifactPointer(
+                artifact_id=reference.artifact_id,
+                sha256=await asyncio.to_thread(_digest, data_path),
+                size_bytes=data_path.stat().st_size,
+            )
         state_file = self.workdir / "mission.json"
         state_file.write_text(state.model_dump_json(), encoding="utf-8")
         state_file.chmod(0o600)
@@ -458,16 +484,16 @@ class MissionContext:
             names.append(str(Path(state.native_checkpoint).relative_to(self.workdir)))
         await asyncio.to_thread(_archive_paths, runtime, self.workdir, tuple(dict.fromkeys(names)))
         reference = await self.tracker.upload(runtime, role="runtime-checkpoint")
-        payload = {
-            "workspaceRoot": str(self.workdir),
-            "state": state.model_dump(mode="json"),
-            "dataArtifact": self.data_artifact,
-            "runtimeArtifact": {
-                "artifactId": str(reference.artifact_id),
-                "sha256": await asyncio.to_thread(_digest, runtime),
-                "sizeBytes": runtime.stat().st_size,
-            },
-        }
+        payload = CheckpointPayload(
+            workspace_root=str(self.workdir),
+            state=state.model_dump(mode="json"),
+            data_artifact=self.data_artifact,
+            runtime_artifact=ArtifactPointer(
+                artifact_id=reference.artifact_id,
+                sha256=await asyncio.to_thread(_digest, runtime),
+                size_bytes=runtime.stat().st_size,
+            ),
+        )
         await self.emitter.emit(
             "checkpoint-created",
             {
@@ -478,7 +504,9 @@ class MissionContext:
         await self.client.save_snapshot(
             self.job,
             MissionSnapshot(
-                sequence=self.tracker.sequence, created_at=datetime.now(UTC), payload=payload
+                sequence=self.tracker.sequence,
+                created_at=datetime.now(UTC),
+                payload=payload.model_dump(mode="json", by_alias=True),
             ),
         )
         runtime.unlink()
@@ -1096,35 +1124,34 @@ async def run_mission(job: JobLease, client: WorkerApiClient, workdir: Path) -> 
 
 async def _restore(context: MissionContext, snapshot_id: uuid.UUID) -> MissionState:
     snapshot = await context.client.get_snapshot(context.job, snapshot_id)
-    payload = snapshot.payload
-    if isinstance(payload.get("migration"), dict):
-        return await _restore_legacy(context, payload["migration"])
-    for key in ("dataArtifact", "runtimeArtifact"):
-        reference = payload.get(key)
-        if not isinstance(reference, dict):
+    migration = snapshot.payload.get("migration")
+    if isinstance(migration, dict):
+        return await _restore_legacy(context, migration)
+    payload = CheckpointPayload.model_validate(snapshot.payload)
+    for name, pointer in (
+        ("dataArtifact", payload.data_artifact),
+        ("runtimeArtifact", payload.runtime_artifact),
+    ):
+        if pointer is None:
             continue
-        signed = await context.client.request_download(
-            context.job, uuid.UUID(reference["artifactId"])
-        )
-        archive = context.workdir / f"{key}.tar.gz"
+        signed = await context.client.request_download(context.job, pointer.artifact_id)
+        archive = context.workdir / f"{name}.tar.gz"
         await context.client.download_file(
             signed,
             archive,
-            expected_sha256=reference["sha256"],
-            expected_size=reference["sizeBytes"],
+            expected_sha256=pointer.sha256,
+            expected_size=pointer.size_bytes,
         )
-        with tarfile.open(archive) as bundle:
-            bundle.extractall(context.workdir, filter="data")
-        archive.unlink()
-    previous = str(payload.get("workspaceRoot", ""))
-    state_data = payload.get("state")
-    if not isinstance(state_data, dict):
+        await asyncio.to_thread(_extract_checkpoint, archive, context.workdir)
+    previous = payload.workspace_root
+    state_data = payload.state
+    if state_data is None:
         raise ValueError("Legacy snapshot requires validated migration before execution")
     restored = _rebase(state_data, previous, str(context.workdir))
     state = MissionState.model_validate(restored)
     if state.mission_id != context.job.mission_id:
         raise ValueError("Checkpoint belongs to another mission")
-    context.data_artifact = payload.get("dataArtifact")
+    context.data_artifact = payload.data_artifact
     if state.baseline_spec is not None and state.splits is not None:
         for split in (state.splits.validation, state.splits.acceptance):
             context._offline_assets(state.baseline_spec.engine, Path(split.candidate_input_root))
@@ -1258,6 +1285,13 @@ def _archive_paths(destination: Path, root: Path, names: tuple[str, ...]) -> Non
             if path.exists():
                 archive.add(path, arcname=name, recursive=True)
     destination.chmod(0o600)
+
+
+def _extract_checkpoint(archive: Path, destination: Path) -> None:
+    """Unpack a digest-verified checkpoint archive, refusing links and escapes."""
+    with tarfile.open(archive) as bundle:
+        bundle.extractall(destination, filter="data")
+    archive.unlink()
 
 
 def _extract_archives(root: Path) -> None:

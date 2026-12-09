@@ -571,7 +571,7 @@ class MissionContext:
             spec=spec,
             image=self.settings.sandbox_image,
             workdir=str(self.workdir / "evolution"),
-            limits=SandboxLimits(wall_seconds=self.settings.evaluation_timeout_seconds),
+            limits=self._sandbox_limits(),
             gpu_devices=self.settings.gpu_devices
             if spec.engine
             in {
@@ -580,6 +580,14 @@ class MissionContext:
                 CandidateEngine.TRANSFORMER,
             }
             else (),
+        )
+
+    def _sandbox_limits(self) -> SandboxLimits:
+        """Size every candidate container, in search and at submission, from settings."""
+        return SandboxLimits(
+            cpus=self.settings.sandbox_cpus,
+            memory_bytes=self.settings.sandbox_memory_bytes,
+            wall_seconds=self.settings.evaluation_timeout_seconds,
         )
 
     async def _kumo_challenger(self, state: MissionState, program: Path) -> None:
@@ -821,7 +829,7 @@ class MissionContext:
                 input_root=input_root,
                 output_root=output_root,
                 candidate_program=Path(state.selected_program),
-                limits=SandboxLimits(wall_seconds=self.settings.evaluation_timeout_seconds),
+                limits=self._sandbox_limits(),
                 gpu_devices=self.settings.gpu_devices
                 if spec.engine
                 in {

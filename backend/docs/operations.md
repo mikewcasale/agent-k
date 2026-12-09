@@ -128,6 +128,18 @@ range instead.
 The Docker image command uses `python -m agent_k.worker run`. `run` is optional; an installed
 worker can also be started with `python -m agent_k.worker`.
 
+### Candidate container size
+
+Each candidate container is limited to `AGENT_K_SANDBOX_CPUS` CPUs and
+`AGENT_K_SANDBOX_MEMORY_BYTES` of memory with no swap, during the search and for the final
+submission run alike. The defaults are one CPU and 2 GiB, which a training table of a few hundred
+thousand rows can exhaust; a candidate that exceeds its memory limit is killed and scored as
+invalid. The sandbox sets the numeric thread-pool variables to the whole CPUs of the limit, and
+LightGBM trains on that many threads. Its predictions are identical at every thread count, so
+resizing a worker changes how many candidates fit in the evolution time budget and not their
+scores. A worker host needs `AGENT_K_EVALUATION_PARALLELISM` times these limits available to
+candidates, beside the mission process itself.
+
 ## CUDA and offline assets
 
 GPU devices are never exposed wholesale. `AGENT_K_GPU_DEVICES` is a JSON array containing explicit

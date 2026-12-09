@@ -260,7 +260,6 @@ def evaluate_program(program_path: Path, context: EvolutionContext) -> Evaluatio
             candidate_program=program_path,
             limits=context.limits,
             gpu_devices=context.gpu_devices,
-            environment={"OMP_NUM_THREADS": str(max(1, int(context.limits.cpus)))},
         ),
     )
     if (

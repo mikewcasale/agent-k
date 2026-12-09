@@ -42,15 +42,18 @@ and reports the fallback as a task error.
 
 ## LightGBM candidates
 
-LightGBM candidates accept five training-only controls beside the estimator hyperparameters.
+LightGBM candidates accept six training-only controls beside the estimator hyperparameters.
 `folds` averages one model per fold of the training rows. `early_stopping_rounds` stops boosting on
 held-out training rows; with a single fold the model is refit on every training row at the stopped
 iteration. `seeds` repeats the whole fit under that many random seeds, each with its own folds, and
 averages the results. `class_weight="balanced"` weights classification rows inversely to class
 frequency, for built-in and custom objectives alike. `target_transform="log1p"` fits regression
-targets greater than -1 in log space and inverts the averaged predictions. None of these controls
-reads validation or acceptance rows, and all default to the single fixed-length, unweighted fit on
-the raw target used by the baseline.
+targets greater than -1 in log space and inverts the averaged predictions.
+`decision_threshold="tuned"` applies to binary candidates scored on accuracy, balanced accuracy,
+F1, or Matthews correlation with at least two folds: each training row is scored by the fold
+models that did not fit it, and the 0.5 cutoff is replaced only when another cutoff scores clearly
+better on those rows. None of these controls reads validation or acceptance rows, and all default
+to the single fixed-length, unweighted fit on the raw target, cut at 0.5, used by the baseline.
 
 A custom objective starts boosting from a constant measured on the rows it is fitted on: the
 class-prior log-odds for classification and a location estimate for regression. LightGBM starts

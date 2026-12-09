@@ -241,6 +241,11 @@ def test_profile_measures_class_balance_without_exposing_labels() -> None:
     assert any("imbalanced" in hint and "6.2%" in hint for hint in profile.recommendations)
     assert any("Only 192 training rows" in hint for hint in profile.recommendations)
     assert not any("imbalanced" in hint for hint in balanced.recommendations)
+    assert not any("decision_threshold" in hint for hint in profile.recommendations)
+    labelled = profile_training_data(
+        rare, target_columns=("target",), classification=True, metric_id="balancedAccuracy"
+    )
+    assert any("decision_threshold='tuned'" in hint for hint in labelled.recommendations)
     assert summarize_profile(profile)["targets"] == [
         {
             "name": "target",

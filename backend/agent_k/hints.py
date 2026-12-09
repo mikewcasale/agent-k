@@ -26,6 +26,8 @@ __all__ = (
 _SMALL_TABLE_ROWS: Final[int] = 5_000
 _IMBALANCE_FRACTION: Final[float] = 0.2
 _SKEWNESS_LIMIT: Final[float] = 1.0
+_CUTOFF_METRICS: Final[frozenset[str]] = frozenset({"accuracy", "balancedaccuracy", "f1", "mcc"})
+"""Label metrics, in lowercase, for which a binary decision cutoff can be tuned."""
 
 
 class ColumnProfile(BaseModel):
@@ -193,6 +195,13 @@ def _target_hints(
                     "test class_weight='balanced' for ranking and label metrics; it distorts "
                     "probabilities, so expect it to hurt log loss."
                 )
+                if target.class_count == 2 and (metric_id or "").lower() in _CUTOFF_METRICS:
+                    hints.append(
+                        f"The metric scores hard labels and target {target.name!r} is "
+                        "imbalanced: test decision_threshold='tuned' with folds >= 2, which "
+                        "moves the 0.5 cutoff when out-of-fold training rows clearly favor "
+                        "another one."
+                    )
             continue
         transformable = target.minimum is not None and target.minimum > -1.0
         if transformable and logarithmic_metric:

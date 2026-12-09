@@ -9,7 +9,9 @@ from __future__ import annotations as _annotations
 import numpy as np
 import pytest
 
-from agent_k.metrics import MetricId, prediction_columns, score_predictions
+from agent_k.datasets import TaskKind, _metric_task
+from agent_k.metrics import MetricId, metric_spec, prediction_columns, score_predictions
+from agent_k.models import EvaluationMetric
 
 __all__ = ()
 
@@ -62,3 +64,79 @@ def test_prediction_columns_encode_probability_semantics() -> None:
         "target__probability__b",
         "target__probability__c",
     )
+
+
+def test_every_competition_metric_is_scored_with_the_same_direction() -> None:
+    for metric in EvaluationMetric:
+        assert metric_spec(MetricId(metric.value)).direction.value == metric.direction
+
+
+@pytest.mark.parametrize(
+    ("metric", "task"),
+    [
+        ("mcc", TaskKind.CLASSIFICATION),
+        ("balancedAccuracy", TaskKind.CLASSIFICATION),
+        ("qwk", TaskKind.CLASSIFICATION),
+        ("roc_auc", TaskKind.CLASSIFICATION),
+        ("logLoss", TaskKind.CLASSIFICATION),
+        ("r2", TaskKind.REGRESSION),
+        ("mape", TaskKind.REGRESSION),
+        ("smape", TaskKind.REGRESSION),
+        ("mse", TaskKind.REGRESSION),
+        ("ndcg", None),
+        (None, None),
+    ],
+)
+def test_metric_implies_its_task(metric: str | None, task: TaskKind | None) -> None:
+    assert _metric_task(metric) is task
+
+
+def test_regression_metrics_match_their_definitions() -> None:
+    truth = np.array([100.0, 200.0, 0.0, 50.0])
+    predictions = np.array([110.0, 180.0, 0.0, 100.0])
+
+    assert score_predictions(MetricId.MSE, truth, predictions) == pytest.approx(750.0)
+    # Residual sum of squares 3000 against a total sum of squares 21875.
+    assert score_predictions(MetricId.R2, truth, predictions) == pytest.approx(1 - 3000 / 21875)
+    # A zero label paired with a zero prediction contributes no error.
+    expected = 100 * (10 / 105 + 20 / 190 + 0 + 50 / 75) / 4
+    assert score_predictions(MetricId.SMAPE, truth, predictions) == pytest.approx(expected)
+    assert score_predictions(MetricId.MAPE, truth[[0, 1, 3]], predictions[[0, 1, 3]]) == (
+        pytest.approx((0.1 + 0.1 + 1.0) / 3)
+    )
+
+
+def test_r2_is_rejected_when_it_is_undefined() -> None:
+    with pytest.raises(ValueError, match="undefined"):
+        score_predictions(MetricId.R2, np.array([3.0]), np.array([2.0]))
+
+
+def test_label_metrics_score_imbalanced_predictions() -> None:
+    truth = np.array(["no"] * 8 + ["yes"] * 2)
+    predictions = np.array(["no"] * 7 + ["yes"] + ["yes", "no"])
+
+    # Confusion counts: tn=7, fp=1, fn=1, tp=1.
+    assert score_predictions(MetricId.BALANCED_ACCURACY, truth, predictions) == pytest.approx(
+        (7 / 8 + 1 / 2) / 2
+    )
+    assert score_predictions(MetricId.MCC, truth, predictions) == pytest.approx(
+        (1 * 7 - 1 * 1) / np.sqrt(2 * 2 * 8 * 8)
+    )
+
+
+def test_quadratic_kappa_weights_by_rating_distance() -> None:
+    truth = np.array(["0", "0", "1", "1", "4", "4"])
+    predictions = np.array(["0", "1", "1", "1", "4", "1"])
+
+    assert score_predictions(MetricId.QWK, truth, truth) == pytest.approx(1.0)
+    # Ratings 2 and 3 are unobserved but still separate 1 from 4 by three levels:
+    # observed squared distance 10 against an expected 82/3. Ranking the three
+    # observed ratings as adjacent levels would give 2/3 instead.
+    assert score_predictions(MetricId.QWK, truth, predictions) == pytest.approx(26 / 41)
+
+
+def test_quadratic_kappa_requires_integer_ratings() -> None:
+    with pytest.raises(ValueError, match="integer ratings"):
+        score_predictions(MetricId.QWK, np.array(["low", "high"]), np.array(["low", "high"]))
+    with pytest.raises(ValueError, match="integer ratings"):
+        score_predictions(MetricId.QWK, np.array(["1.5", "2"]), np.array(["2", "2"]))

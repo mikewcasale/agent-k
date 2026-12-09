@@ -56,10 +56,25 @@ def test_metric_accepts_kaggle_categorization_accuracy_name() -> None:
         ("MulticlassLoss", EvaluationMetric.LOG_LOSS),
         ("Root Mean Square Error", EvaluationMetric.RMSE),
         ("Root Mean Square Logarithmic Error", EvaluationMetric.RMSLE),
+        ("Matthews Correlation Coefficient", EvaluationMetric.MCC),
+        ("Balanced Accuracy", EvaluationMetric.BALANCED_ACCURACY),
+        ("Quadratic Weighted Kappa", EvaluationMetric.QWK),
+        ("Mean Squared Error", EvaluationMetric.MSE),
+        ("R2 Score", EvaluationMetric.R2),
+        ("Coefficient of Determination", EvaluationMetric.R2),
+        ("Mean Absolute Percentage Error", EvaluationMetric.MAPE),
+        ("Symmetric Mean Absolute Percentage Error", EvaluationMetric.SMAPE),
     ],
 )
 def test_metric_aliases_cover_kaggle_display_names(name: str, metric: EvaluationMetric) -> None:
     assert parse_metric(name) is metric
+
+
+def test_parsed_competition_takes_its_direction_from_the_metric() -> None:
+    assert EvaluationMetric.R2.direction == "maximize"
+    assert EvaluationMetric.MCC.direction == "maximize"
+    assert EvaluationMetric.SMAPE.direction == "minimize"
+    assert EvaluationMetric.LOG_LOSS.direction == "minimize"
 
 
 def test_mission_rejects_conflicting_constraints() -> None:

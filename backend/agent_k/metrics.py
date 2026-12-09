@@ -7,6 +7,7 @@ Licensed under the MIT License.
 from __future__ import annotations as _annotations
 
 from enum import StrEnum
+from typing import Final
 from urllib.parse import quote
 
 import numpy as np
@@ -15,12 +16,17 @@ from pydantic import BaseModel, ConfigDict
 from sklearn.metrics import (
     accuracy_score,
     average_precision_score,
+    balanced_accuracy_score,
+    cohen_kappa_score,
     f1_score,
     log_loss,
+    matthews_corrcoef,
     mean_absolute_error,
+    mean_absolute_percentage_error,
     mean_squared_error,
     mean_squared_log_error,
     ndcg_score,
+    r2_score,
     roc_auc_score,
 )
 from sklearn.preprocessing import label_binarize
@@ -47,6 +53,13 @@ class MetricId(StrEnum):
     RMSE = "rmse"
     MAE = "mae"
     RMSLE = "rmsle"
+    MSE = "mse"
+    R2 = "r2"
+    MAPE = "mape"
+    SMAPE = "smape"
+    MCC = "mcc"
+    BALANCED_ACCURACY = "balancedAccuracy"
+    QWK = "qwk"
     MAP = "map"
     NDCG = "ndcg"
 
@@ -77,52 +90,28 @@ class MetricSpec(BaseModel):
     prediction_kind: PredictionKind
 
 
-_METRICS: dict[MetricId, MetricSpec] = {
-    MetricId.ACCURACY: MetricSpec(
-        metric_id=MetricId.ACCURACY,
-        direction=MetricDirection.MAXIMIZE,
-        prediction_kind=PredictionKind.LABEL,
-    ),
-    MetricId.AUC: MetricSpec(
-        metric_id=MetricId.AUC,
-        direction=MetricDirection.MAXIMIZE,
-        prediction_kind=PredictionKind.PROBABILITY,
-    ),
-    MetricId.LOG_LOSS: MetricSpec(
-        metric_id=MetricId.LOG_LOSS,
-        direction=MetricDirection.MINIMIZE,
-        prediction_kind=PredictionKind.PROBABILITY,
-    ),
-    MetricId.F1: MetricSpec(
-        metric_id=MetricId.F1,
-        direction=MetricDirection.MAXIMIZE,
-        prediction_kind=PredictionKind.LABEL,
-    ),
-    MetricId.RMSE: MetricSpec(
-        metric_id=MetricId.RMSE,
-        direction=MetricDirection.MINIMIZE,
-        prediction_kind=PredictionKind.CONTINUOUS,
-    ),
-    MetricId.MAE: MetricSpec(
-        metric_id=MetricId.MAE,
-        direction=MetricDirection.MINIMIZE,
-        prediction_kind=PredictionKind.CONTINUOUS,
-    ),
-    MetricId.RMSLE: MetricSpec(
-        metric_id=MetricId.RMSLE,
-        direction=MetricDirection.MINIMIZE,
-        prediction_kind=PredictionKind.CONTINUOUS,
-    ),
-    MetricId.MAP: MetricSpec(
-        metric_id=MetricId.MAP,
-        direction=MetricDirection.MAXIMIZE,
-        prediction_kind=PredictionKind.PROBABILITY,
-    ),
-    MetricId.NDCG: MetricSpec(
-        metric_id=MetricId.NDCG,
-        direction=MetricDirection.MAXIMIZE,
-        prediction_kind=PredictionKind.RANKING_SCORE,
-    ),
+_BEHAVIOR: Final[dict[MetricId, tuple[MetricDirection, PredictionKind]]] = {
+    MetricId.ACCURACY: (MetricDirection.MAXIMIZE, PredictionKind.LABEL),
+    MetricId.AUC: (MetricDirection.MAXIMIZE, PredictionKind.PROBABILITY),
+    MetricId.LOG_LOSS: (MetricDirection.MINIMIZE, PredictionKind.PROBABILITY),
+    MetricId.F1: (MetricDirection.MAXIMIZE, PredictionKind.LABEL),
+    MetricId.RMSE: (MetricDirection.MINIMIZE, PredictionKind.CONTINUOUS),
+    MetricId.MAE: (MetricDirection.MINIMIZE, PredictionKind.CONTINUOUS),
+    MetricId.RMSLE: (MetricDirection.MINIMIZE, PredictionKind.CONTINUOUS),
+    MetricId.MSE: (MetricDirection.MINIMIZE, PredictionKind.CONTINUOUS),
+    MetricId.R2: (MetricDirection.MAXIMIZE, PredictionKind.CONTINUOUS),
+    MetricId.MAPE: (MetricDirection.MINIMIZE, PredictionKind.CONTINUOUS),
+    MetricId.SMAPE: (MetricDirection.MINIMIZE, PredictionKind.CONTINUOUS),
+    MetricId.MCC: (MetricDirection.MAXIMIZE, PredictionKind.LABEL),
+    MetricId.BALANCED_ACCURACY: (MetricDirection.MAXIMIZE, PredictionKind.LABEL),
+    MetricId.QWK: (MetricDirection.MAXIMIZE, PredictionKind.LABEL),
+    MetricId.MAP: (MetricDirection.MAXIMIZE, PredictionKind.PROBABILITY),
+    MetricId.NDCG: (MetricDirection.MAXIMIZE, PredictionKind.RANKING_SCORE),
+}
+
+_METRICS: Final[dict[MetricId, MetricSpec]] = {
+    metric_id: MetricSpec(metric_id=metric_id, direction=direction, prediction_kind=kind)
+    for metric_id, (direction, kind) in _BEHAVIOR.items()
 }
 
 
@@ -216,43 +205,119 @@ def score_predictions(
     if len(truth) != checked.shape[0]:
         raise ValueError("label and prediction row counts differ")
 
+    kind = metric_spec(metric_id).prediction_kind
+    if kind is PredictionKind.LABEL:
+        return _score_labels(metric_id, truth, checked, class_labels)
+    numeric = np.asarray(checked, dtype=np.float64)
+    if kind is PredictionKind.PROBABILITY:
+        return _score_probabilities(metric_id, truth, numeric, class_labels)
+    return _score_values(metric_id, np.asarray(truth, dtype=np.float64), numeric)
+
+
+def _score_labels(
+    metric_id: MetricId,
+    truth: npt.NDArray[np.generic],
+    predictions: npt.NDArray[np.float64] | npt.NDArray[np.object_],
+    class_labels: tuple[str, ...],
+) -> float:
+    if metric_id is MetricId.QWK:
+        return _score_quadratic_kappa(truth, predictions)
+    actual, predicted = _label_strings(truth), _label_strings(predictions)
     if metric_id is MetricId.ACCURACY:
-        return float(accuracy_score(_label_strings(truth), _label_strings(checked)))
+        return float(accuracy_score(actual, predicted))
+    if metric_id is MetricId.MCC:
+        return float(matthews_corrcoef(actual, predicted))
+    if metric_id is MetricId.BALANCED_ACCURACY:
+        return float(balanced_accuracy_score(actual, predicted))
     if metric_id is MetricId.F1:
         average = "binary" if len(np.unique(truth)) == 2 else "macro"
-        truth_strings = _label_strings(truth)
-        prediction_strings = _label_strings(checked)
-        positive = class_labels[-1] if class_labels else sorted(set(truth_strings))[-1]
-        return float(
-            f1_score(
-                truth_strings,
-                prediction_strings,
-                average=average,
-                pos_label=positive,
-            )
-        )
+        positive = class_labels[-1] if class_labels else sorted(set(actual))[-1]
+        return float(f1_score(actual, predicted, average=average, pos_label=positive))
+    raise AssertionError(f"unhandled label metric: {metric_id}")
+
+
+def _score_probabilities(
+    metric_id: MetricId,
+    truth: npt.NDArray[np.generic],
+    predictions: npt.NDArray[np.float64],
+    class_labels: tuple[str, ...],
+) -> float:
     if metric_id is MetricId.AUC:
-        return _score_auc(truth, np.asarray(checked, dtype=np.float64), class_labels)
+        return _score_auc(truth, predictions, class_labels)
     if metric_id is MetricId.LOG_LOSS:
-        return _score_log_loss(truth, np.asarray(checked, dtype=np.float64), class_labels)
-    if metric_id is MetricId.RMSE:
-        return float(mean_squared_error(truth, checked) ** 0.5)
-    if metric_id is MetricId.MAE:
-        return float(mean_absolute_error(truth, checked))
-    if metric_id is MetricId.RMSLE:
-        if (np.asarray(truth, dtype=np.float64) < 0.0).any() or (checked < 0.0).any():
-            raise ValueError("RMSLE requires non-negative labels and predictions")
-        return float(mean_squared_log_error(truth, checked) ** 0.5)
+        return _score_log_loss(truth, predictions, class_labels)
     if metric_id is MetricId.MAP:
-        return _score_average_precision(truth, np.asarray(checked, dtype=np.float64), class_labels)
+        return _score_average_precision(truth, predictions, class_labels)
+    raise AssertionError(f"unhandled probability metric: {metric_id}")
+
+
+def _score_values(
+    metric_id: MetricId,
+    truth: npt.NDArray[np.float64],
+    predictions: npt.NDArray[np.float64],
+) -> float:
+    if metric_id is MetricId.RMSE:
+        return float(mean_squared_error(truth, predictions) ** 0.5)
+    if metric_id is MetricId.MSE:
+        return float(mean_squared_error(truth, predictions))
+    if metric_id is MetricId.MAE:
+        return float(mean_absolute_error(truth, predictions))
+    if metric_id is MetricId.RMSLE:
+        if (truth < 0.0).any() or (predictions < 0.0).any():
+            raise ValueError("RMSLE requires non-negative labels and predictions")
+        return float(mean_squared_log_error(truth, predictions) ** 0.5)
+    if metric_id is MetricId.R2:
+        return _finite(float(r2_score(truth, predictions)), metric_id)
+    if metric_id is MetricId.MAPE:
+        return float(mean_absolute_percentage_error(truth, predictions))
+    if metric_id is MetricId.SMAPE:
+        return _score_smape(truth, predictions)
     if metric_id is MetricId.NDCG:
-        return float(
-            ndcg_score(
-                np.asarray(truth, dtype=np.float64).reshape(1, -1),
-                np.asarray(checked, dtype=np.float64).reshape(1, -1),
-            )
-        )
-    raise AssertionError(f"unhandled metric: {metric_id}")
+        return float(ndcg_score(truth.reshape(1, -1), predictions.reshape(1, -1)))
+    raise AssertionError(f"unhandled value metric: {metric_id}")
+
+
+def _finite(score: float, metric_id: MetricId) -> float:
+    if not np.isfinite(score):
+        raise ValueError(f"{metric_id.value} is undefined for these labels and predictions")
+    return score
+
+
+def _score_smape(
+    truth: npt.NDArray[np.float64],
+    predictions: npt.NDArray[np.float64],
+) -> float:
+    """Return symmetric MAPE in percent, counting a zero label and prediction as no error."""
+    predicted = predictions.reshape(truth.shape)
+    scale = (np.abs(truth) + np.abs(predicted)) / 2.0
+    error = np.abs(truth - predicted)
+    ratio = np.divide(error, scale, out=np.zeros_like(error), where=scale > 0.0)
+    return float(100.0 * ratio.mean())
+
+
+def _score_quadratic_kappa(
+    truth: npt.NDArray[np.generic],
+    predictions: npt.NDArray[np.float64] | npt.NDArray[np.object_],
+) -> float:
+    """Score ordinal ratings, weighting disagreement by squared rating distance.
+
+    Ratings must be integers. Every rating between the smallest and largest one
+    observed is treated as a level, so a level absent from these rows still
+    counts toward the distance between its neighbors.
+    """
+    try:
+        actual = np.asarray(truth, dtype=np.float64).reshape(-1)
+        predicted = np.asarray(predictions, dtype=np.float64).reshape(-1)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("quadratic weighted kappa requires integer ratings") from exc
+    values = np.concatenate((actual, predicted))
+    if not np.isfinite(values).all() or (values != np.round(values)).any():
+        raise ValueError("quadratic weighted kappa requires integer ratings")
+    levels = np.arange(int(values.min()), int(values.max()) + 1)
+    score = cohen_kappa_score(
+        actual.astype(np.int64), predicted.astype(np.int64), labels=levels, weights="quadratic"
+    )
+    return _finite(float(score), MetricId.QWK)
 
 
 def _label_strings(values: npt.ArrayLike) -> npt.NDArray[np.str_]:

@@ -62,11 +62,36 @@ class EvaluationMetric(StrEnum):
     AUC = "auc"
     LOG_LOSS = "logLoss"
     F1 = "f1"
+    MCC = "mcc"
+    BALANCED_ACCURACY = "balancedAccuracy"
+    QWK = "qwk"
 
     # Regression
     RMSE = "rmse"
     MAE = "mae"
     RMSLE = "rmsle"
+    MSE = "mse"
+    R2 = "r2"
+    MAPE = "mape"
+    SMAPE = "smape"
+
+    @property
+    def direction(self) -> MetricDirection:
+        """Whether a larger or a smaller value of this metric is better."""
+        return "maximize" if self in _MAXIMIZED_METRICS else "minimize"
+
+
+_MAXIMIZED_METRICS: Final[frozenset[EvaluationMetric]] = frozenset(
+    {
+        EvaluationMetric.ACCURACY,
+        EvaluationMetric.AUC,
+        EvaluationMetric.F1,
+        EvaluationMetric.MCC,
+        EvaluationMetric.BALANCED_ACCURACY,
+        EvaluationMetric.QWK,
+        EvaluationMetric.R2,
+    }
+)
 
 
 class Competition(BaseModel):

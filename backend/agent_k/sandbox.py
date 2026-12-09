@@ -109,7 +109,8 @@ class SandboxRequest(BaseModel):
         validate_default=True,
     )
 
-    image: str
+    image: str = Field(pattern=_DIGESTED_IMAGE.pattern)
+    """Image reference pinned by an immutable sha256 digest, never a mutable tag."""
     input_root: Path
     output_root: Path
     candidate_program: Path | None = None
@@ -118,15 +119,10 @@ class SandboxRequest(BaseModel):
     environment: dict[str, str] = Field(default_factory=dict)
     limits: SandboxLimits = Field(default_factory=SandboxLimits)
     lease_owner: uuid.UUID = Field(default_factory=_lease_owner_from_environment)
-    worker_owner: str = Field(default_factory=_worker_owner_from_environment)
-
-    @field_validator("image")
-    @classmethod
-    def validate_image(cls, value: str) -> str:
-        """Require an immutable OCI digest rather than a mutable tag."""
-        if not _DIGESTED_IMAGE.fullmatch(value):
-            raise ValueError("image must be pinned with an immutable sha256 digest")
-        return value
+    worker_owner: str = Field(
+        default_factory=_worker_owner_from_environment, pattern=_OWNER_TOKEN.pattern
+    )
+    """The trusted worker's stable, non-secret ownership token: 64 lowercase hex digits."""
 
     @field_validator("offline_assets")
     @classmethod
@@ -153,14 +149,6 @@ class SandboxRequest(BaseModel):
         """Allow only explicit NVIDIA indices, GPU UUIDs, or MIG device UUIDs."""
         if len(value) != len(set(value)) or any(not _GPU_DEVICE.fullmatch(item) for item in value):
             raise ValueError("gpu_devices must contain unique explicit NVIDIA device identifiers")
-        return value
-
-    @field_validator("worker_owner")
-    @classmethod
-    def validate_worker_owner(cls, value: str) -> str:
-        """Require the trusted worker's stable, non-secret ownership token."""
-        if not _OWNER_TOKEN.fullmatch(value):
-            raise ValueError("worker_owner must be a 64-character lowercase hexadecimal token")
         return value
 
     @model_validator(mode="after")

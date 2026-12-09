@@ -75,6 +75,14 @@ training data alone and lead the evolution prompt ahead of model-authored resear
 ranks minimized metrics relative to the measured baseline, so a relative improvement moves search
 fitness by the same amount at any metric scale.
 
+A competition is entered only when its metric is one the host can score: accuracy, balanced
+accuracy, F1, Matthews correlation, quadratic weighted kappa, AUC, and log loss for classification,
+and RMSE, MSE, MAE, RMSLE, MAPE, SMAPE, and R2 for regression. Any other metric is skipped during
+discovery and rejected for an explicit competition, never approximated by a supported one.
+Quadratic weighted kappa requires integer ratings and counts every rating between the smallest and
+largest observed as a level. SMAPE is reported in percent, and a zero label paired with a zero
+prediction counts as no error.
+
 The native search has a time budget inside the evolution phase. The end of the phase, up to a
 quarter of `AGENT_K_PHASE_TIMEOUT_SECONDS`, is reserved for an evaluation already running, for
 revalidation, and for the final checkpoint. A search that reaches its budget is asked to shut down

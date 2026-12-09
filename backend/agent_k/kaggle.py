@@ -55,6 +55,48 @@ _DESCRIPTION_LIMIT: Final[int] = 10_000
 _RETRYABLE_STATUSES: Final[frozenset[int]] = frozenset({429, 500, 502, 503, 504})
 _MAX_FILE_PAGES: Final[int] = 50
 _LISTING: Final[TypeAdapter[list[dict[str, Any]]]] = TypeAdapter(list[dict[str, Any]])
+_METRIC_ALIASES: Final[dict[str, EvaluationMetric]] = {
+    "accuracy": EvaluationMetric.ACCURACY,
+    "accuracyscore": EvaluationMetric.ACCURACY,
+    "categorizationaccuracy": EvaluationMetric.ACCURACY,
+    "areaunderreceiveroperatingcharacteristiccurve": EvaluationMetric.AUC,
+    "areaunderroccurve": EvaluationMetric.AUC,
+    "auc": EvaluationMetric.AUC,
+    "rocauc": EvaluationMetric.AUC,
+    "rocaucscore": EvaluationMetric.AUC,
+    "logloss": EvaluationMetric.LOG_LOSS,
+    "logarithmicloss": EvaluationMetric.LOG_LOSS,
+    "multiclasslogloss": EvaluationMetric.LOG_LOSS,
+    "multiclassloss": EvaluationMetric.LOG_LOSS,
+    "f1": EvaluationMetric.F1,
+    "f1score": EvaluationMetric.F1,
+    "mcc": EvaluationMetric.MCC,
+    "matthewscorrcoef": EvaluationMetric.MCC,
+    "matthewscorrelationcoefficient": EvaluationMetric.MCC,
+    "balancedaccuracy": EvaluationMetric.BALANCED_ACCURACY,
+    "balancedaccuracyscore": EvaluationMetric.BALANCED_ACCURACY,
+    "qwk": EvaluationMetric.QWK,
+    "quadraticweightedkappa": EvaluationMetric.QWK,
+    "rmse": EvaluationMetric.RMSE,
+    "rootmeansquarederror": EvaluationMetric.RMSE,
+    "rootmeansquareerror": EvaluationMetric.RMSE,
+    "mae": EvaluationMetric.MAE,
+    "meanabsoluteerror": EvaluationMetric.MAE,
+    "rmsle": EvaluationMetric.RMSLE,
+    "rootmeansquaredlogarithmicerror": EvaluationMetric.RMSLE,
+    "rootmeansquarelogarithmicerror": EvaluationMetric.RMSLE,
+    "mse": EvaluationMetric.MSE,
+    "meansquarederror": EvaluationMetric.MSE,
+    "r2": EvaluationMetric.R2,
+    "r2score": EvaluationMetric.R2,
+    "rsquared": EvaluationMetric.R2,
+    "coefficientofdetermination": EvaluationMetric.R2,
+    "mape": EvaluationMetric.MAPE,
+    "meanabsolutepercentageerror": EvaluationMetric.MAPE,
+    "smape": EvaluationMetric.SMAPE,
+    "symmetricmeanabsolutepercentageerror": EvaluationMetric.SMAPE,
+}
+"""Supported metrics keyed by a display name reduced to lowercase letters and digits."""
 
 
 class KaggleSettings(BaseSettings):
@@ -553,32 +595,9 @@ def validate_slug(value: str) -> str:
 def parse_metric(value: str) -> EvaluationMetric:
     """Normalize known metric names without an accuracy fallback."""
     key = re.sub(r"[^a-z0-9]", "", value.lower())
-    aliases = {
-        "accuracy": EvaluationMetric.ACCURACY,
-        "categorizationaccuracy": EvaluationMetric.ACCURACY,
-        "areaunderreceiveroperatingcharacteristiccurve": EvaluationMetric.AUC,
-        "areaunderroccurve": EvaluationMetric.AUC,
-        "auc": EvaluationMetric.AUC,
-        "rocauc": EvaluationMetric.AUC,
-        "rocaucscore": EvaluationMetric.AUC,
-        "logloss": EvaluationMetric.LOG_LOSS,
-        "logarithmicloss": EvaluationMetric.LOG_LOSS,
-        "multiclasslogloss": EvaluationMetric.LOG_LOSS,
-        "multiclassloss": EvaluationMetric.LOG_LOSS,
-        "f1": EvaluationMetric.F1,
-        "f1score": EvaluationMetric.F1,
-        "rmse": EvaluationMetric.RMSE,
-        "rootmeansquarederror": EvaluationMetric.RMSE,
-        "rootmeansquareerror": EvaluationMetric.RMSE,
-        "mae": EvaluationMetric.MAE,
-        "meanabsoluteerror": EvaluationMetric.MAE,
-        "rmsle": EvaluationMetric.RMSLE,
-        "rootmeansquaredlogarithmicerror": EvaluationMetric.RMSLE,
-        "rootmeansquarelogarithmicerror": EvaluationMetric.RMSLE,
-    }
-    if key not in aliases:
+    if key not in _METRIC_ALIASES:
         raise ValueError(f"Unsupported competition metric: {value}")
-    return aliases[key]
+    return _METRIC_ALIASES[key]
 
 
 def _parse_competition(payload: _CompetitionPayload) -> Competition:
@@ -593,14 +612,7 @@ def _parse_competition(payload: _CompetitionPayload) -> Competition:
         description=payload.description[:_DESCRIPTION_LIMIT] if payload.description else None,
         competition_type=CompetitionType(category),
         metric=metric,
-        metric_direction="maximize"
-        if metric
-        in {
-            EvaluationMetric.ACCURACY,
-            EvaluationMetric.AUC,
-            EvaluationMetric.F1,
-        }
-        else "minimize",
+        metric_direction=metric.direction,
         deadline=payload.deadline,
         prize_pool=prize,
         max_team_size=payload.max_team_size,

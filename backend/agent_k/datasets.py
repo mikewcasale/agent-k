@@ -15,6 +15,8 @@ from typing import Final, Self
 import pandas as pd
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from .metrics import MetricId, PredictionKind, metric_spec
+
 __all__ = (
     "DataAsset",
     "DataModality",
@@ -397,11 +399,9 @@ def _infer_text_column(train: pd.DataFrame, features: tuple[str, ...]) -> str | 
 
 
 def _infer_task(targets: pd.DataFrame, metric_id: str | None) -> TaskKind:
-    normalized_metric = (metric_id or "").lower().replace("_", "").replace("-", "")
-    if normalized_metric in {"accuracy", "auc", "f1", "logloss", "rocauc"}:
-        return TaskKind.CLASSIFICATION
-    if normalized_metric in {"mae", "rmse", "rmsle", "mse"}:
-        return TaskKind.REGRESSION
+    declared = _metric_task(metric_id)
+    if declared is not None:
+        return declared
     if targets.shape[1] != 1:
         numeric = all(pd.api.types.is_numeric_dtype(targets[column]) for column in targets)
         return TaskKind.REGRESSION if numeric else TaskKind.CLASSIFICATION
@@ -413,6 +413,21 @@ def _infer_task(targets: pd.DataFrame, metric_id: str | None) -> TaskKind:
     if unique_count <= classification_limit and unique_count / max(len(target), 1) <= 0.2:
         return TaskKind.CLASSIFICATION
     return TaskKind.REGRESSION
+
+
+def _metric_task(metric_id: str | None) -> TaskKind | None:
+    """Return the task a trusted metric implies, or nothing when it implies none."""
+    normalized = (metric_id or "").lower().replace("_", "").replace("-", "")
+    normalized = {"rocauc": "auc"}.get(normalized, normalized)
+    for metric in MetricId:
+        if metric.value.lower() != normalized:
+            continue
+        kind = metric_spec(metric).prediction_kind
+        if kind is PredictionKind.CONTINUOUS:
+            return TaskKind.REGRESSION
+        if kind in {PredictionKind.LABEL, PredictionKind.PROBABILITY}:
+            return TaskKind.CLASSIFICATION
+    return None
 
 
 def _class_labels(targets: pd.DataFrame) -> tuple[str, ...]:

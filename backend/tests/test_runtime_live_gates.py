@@ -19,6 +19,7 @@ import pytest
 from pydantic import JsonValue, ValidationError
 from sklearn.datasets import load_breast_cancer
 
+from agent_k.config import Settings
 from agent_k.datasets import discover_dataset
 from agent_k.evaluator import (
     CandidateEngine,
@@ -48,7 +49,7 @@ from agent_k.sandbox import (
     run_candidate_sandbox,
     validate_sandbox_runtime,
 )
-from agent_k.worker import _acquire_worker_lock
+from agent_k.worker import _MISSION_ENVIRONMENT, _acquire_worker_lock
 
 __all__ = ()
 
@@ -322,6 +323,60 @@ def test_sandbox_commands_are_scoped_to_worker_and_lease(tmp_path: Path) -> None
     assert f"label=agent-k.worker-owner={_WORKER_OWNER}" in query
     assert f"label=agent-k.lease-owner={_LEASE_OWNER}" in query
     assert "prune" not in query
+
+
+@pytest.mark.parametrize(
+    ("cpus", "override", "threads"),
+    [
+        (1.0, {}, "1"),
+        (4.0, {}, "4"),
+        (0.5, {}, "1"),
+        (2.5, {}, "2"),
+        (8.0, {"OMP_NUM_THREADS": "3"}, "3"),
+    ],
+)
+def test_sandbox_thread_pools_follow_the_cpu_limit(
+    tmp_path: Path, cpus: float, override: dict[str, str], threads: str
+) -> None:
+    input_root = tmp_path / "input"
+    output_root = tmp_path / "output"
+    input_root.mkdir()
+    output_root.mkdir()
+    request = SandboxRequest(
+        image=f"agent-k@sha256:{'0' * 64}",
+        input_root=input_root,
+        output_root=output_root,
+        environment=override,
+        limits=SandboxLimits(cpus=cpus, memory_bytes=4 * 1024**3),
+        lease_owner=_LEASE_OWNER,
+        worker_owner=_WORKER_OWNER,
+    )
+
+    create = _docker_create_command("/usr/bin/docker", "candidate", request)
+
+    assert f"OMP_NUM_THREADS={threads}" in create
+    assert create[create.index("--cpus") + 1] == str(cpus)
+    assert create[create.index("--memory") + 1] == str(4 * 1024**3)
+    assert create[create.index("--memory-swap") + 1] == str(4 * 1024**3)
+
+
+def test_worker_forwards_every_mission_setting_to_the_mission_process() -> None:
+    api_only = {
+        "database_url",
+        "gateway_audience",
+        "gateway_issuer",
+        "gateway_previous_secret",
+        "gateway_secret",
+        "gateway_token_ttl_seconds",
+        "s3_bucket",
+        "s3_region",
+        "worker_previous_token",
+        # Set explicitly from the worker's own validated settings.
+        "worker_token",
+    }
+    mission = {f"AGENT_K_{name.upper()}" for name in Settings.model_fields if name not in api_only}
+
+    assert mission <= _MISSION_ENVIRONMENT
 
 
 def test_worker_work_root_lock_is_exclusive(tmp_path: Path) -> None:

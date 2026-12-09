@@ -684,7 +684,7 @@ def _lightgbm_parameters(
         "n_estimators": 100,
         "learning_rate": 0.05,
         "num_leaves": 31,
-        "n_jobs": 1,
+        "n_jobs": _thread_budget(),
         "random_state": spec.seed,
         "verbosity": -1,
         "deterministic": True,
@@ -698,6 +698,19 @@ def _lightgbm_parameters(
             raise ValueError("LightGBM loss must be an object")
         loss = LossSpec.model_validate(raw_loss, strict=False)
     return defaults, loss, plan
+
+
+def _thread_budget() -> int:
+    """Return the worker threads the sandbox grants, and one when it grants none.
+
+    The sandbox sets ``OMP_NUM_THREADS`` to the container's whole CPU limit. With
+    ``deterministic`` and ``force_col_wise`` set, LightGBM produces the same model
+    at every thread count, so the budget changes training time and not the score.
+    """
+    try:
+        return max(1, int(os.environ.get("OMP_NUM_THREADS", "1")))
+    except ValueError:
+        return 1
 
 
 def _fit_lightgbm_classifier(

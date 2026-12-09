@@ -43,6 +43,8 @@ _SAFE_ENVIRONMENT = frozenset(
         "PYTHONHASHSEED",
     }
 )
+_THREAD_ENVIRONMENT = ("MKL_NUM_THREADS", "OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS")
+"""Thread-pool sizes set to the whole CPUs a container is limited to, unless overridden."""
 _SECRET_NAME = re.compile(
     r"(?:aws|credential|database|kaggle|key|password|secret|token)",
     re.IGNORECASE,
@@ -362,7 +364,12 @@ def _docker_create_command(
     for name, path in sorted(request.offline_assets.items()):
         destination = PurePosixPath("/run/assets") / name
         command.extend(["--mount", f"type=bind,src={path.resolve()},dst={destination},readonly"])
-    environment = {"PYTHONHASHSEED": "0", **request.environment}
+    threads = str(max(1, int(limits.cpus)))
+    environment = {
+        "PYTHONHASHSEED": "0",
+        **dict.fromkeys(_THREAD_ENVIRONMENT, threads),
+        **request.environment,
+    }
     for name, value in sorted(environment.items()):
         command.extend(["--env", f"{name}={value}"])
     if request.gpu_devices:

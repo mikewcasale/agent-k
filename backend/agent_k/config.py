@@ -49,6 +49,10 @@ class Settings(BaseSettings):
     evaluation_timeout_seconds: int = Field(default=1200, ge=1)
     evaluation_parallelism: int = Field(default=1, ge=1, le=16)
     sandbox_image: str | None = None
+    sandbox_cpus: float = Field(default=1.0, gt=0.0, le=64.0)
+    """CPU limit for one candidate container; engines size their thread pools to it."""
+    sandbox_memory_bytes: int = Field(default=2 * 1024**3, ge=256 * 1024**2)
+    """Memory limit for one candidate container, with no additional swap."""
     gpu_devices: tuple[str, ...] = ()
     kumo_cache: Path | None = None
     vision_weights: Path | None = None

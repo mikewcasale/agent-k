@@ -375,6 +375,23 @@ def test_tuned_decision_threshold_rejects_unsupported_candidates(
         )
 
 
+def test_lightgbm_threads_follow_the_sandbox_budget_without_changing_predictions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    frame = load_breast_cancer(as_frame=True).frame
+    parameters: dict[str, object] = {"subsample": 0.8, "subsample_freq": 1, "colsample_bytree": 0.7}
+    predictions = []
+    for threads in ("1", "3", "not-a-number"):
+        monkeypatch.setenv("OMP_NUM_THREADS", threads)
+        _, _, frame_predictions = _score(
+            tmp_path, f"threads-{threads}", frame, MetricId.AUC, parameters
+        )
+        predictions.append(frame_predictions)
+
+    pd.testing.assert_frame_equal(predictions[0], predictions[1], check_exact=True)
+    pd.testing.assert_frame_equal(predictions[0], predictions[2], check_exact=True)
+
+
 def test_class_weight_rejects_regression_candidates(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="classification candidates only"):
         _score(

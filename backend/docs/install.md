@@ -102,6 +102,8 @@ Mission subprocesses also use:
 | `AGENT_K_VISION_WEIGHTS` | Read-only ResNet18 state-dictionary file |
 | `AGENT_K_EVALUATION_PARALLELISM` | Concurrent isolated evaluations, from 1 to 16 |
 | `AGENT_K_EVALUATION_TIMEOUT_SECONDS` | Candidate evaluation wall-time policy |
+| `AGENT_K_SANDBOX_CPUS` | CPU limit for one candidate container, up to 64; defaults to 1. LightGBM trains on that many threads |
+| `AGENT_K_SANDBOX_MEMORY_BYTES` | Memory limit for one candidate container, with no swap; defaults to 2147483648 (2 GiB) |
 | `AGENT_K_PHASE_TIMEOUT_SECONDS` | Mission phase timeout |
 | `AGENT_K_EVOLUTION_ITERATIONS` | OpenEvolve iteration limit |
 | `AGENT_K_ALLOW_SUBMISSIONS` | Release gate; defaults to `false` |

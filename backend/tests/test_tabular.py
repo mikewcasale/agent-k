@@ -11,6 +11,7 @@ import shutil
 from pathlib import Path
 from typing import cast
 
+import numpy as np
 import pandas as pd
 import pytest
 from sklearn.datasets import load_breast_cancer, load_diabetes, load_wine
@@ -23,10 +24,12 @@ from agent_k.evaluator import (
     evaluate_candidate,
 )
 from agent_k.evolution import write_seed_program
-from agent_k.metrics import MetricId
+from agent_k.metrics import MetricId, score_predictions
 from agent_k.tabular import (
     FeatureTransform,
+    _confusion_score,
     _prepare_lightgbm_features,
+    _tune_threshold,
     describe_hyperparameters,
     run_candidate,
 )
@@ -280,6 +283,98 @@ def test_balanced_class_weight_raises_rare_class_probabilities(
     assert score > 0.9
 
 
+def test_tuned_decision_threshold_moves_the_cutoff_for_a_rare_class(tmp_path: Path) -> None:
+    frame = load_breast_cancer(as_frame=True).frame
+    rare = pd.concat((frame[frame["target"] == 1].head(40), frame[frame["target"] == 0]))
+    rare = rare.sample(frac=1.0, random_state=0)
+    parameters: dict[str, object] = {"folds": 5}
+
+    default, plain, half = _score(tmp_path, "half", rare, MetricId.BALANCED_ACCURACY, parameters)
+    score, diagnostics, tuned = _score(
+        tmp_path,
+        "tuned",
+        rare,
+        MetricId.BALANCED_ACCURACY,
+        {**parameters, "decision_threshold": "tuned"},
+    )
+
+    assert plain["decision_threshold"] is None
+    threshold = cast("float", diagnostics["decision_threshold"])
+    assert 0.0 < threshold < 0.5
+    # The fold models are identical, so a lower cutoff can only add positive labels.
+    assert set(half.index[half["target"] == 1]) <= set(tuned.index[tuned["target"] == 1])
+    assert score >= default
+
+
+@pytest.mark.parametrize("metric", ["accuracy", "balancedAccuracy", "f1", "mcc"])
+def test_cutoff_scores_match_the_trusted_scorer_on_real_breast_cancer(metric: str) -> None:
+    frame = load_breast_cancer(as_frame=True).frame
+    positive = frame["target"].to_numpy() == 1
+    # A single real feature, rescaled to the unit interval, stands in for a probability.
+    feature = frame["mean concavity"].to_numpy()
+    probability = 1.0 - feature / feature.max()
+    predicted = probability >= 0.75
+    counts = [
+        np.array([float((predicted & positive).sum())]),
+        np.array([float((predicted & ~positive).sum())]),
+        np.array([float((~predicted & positive).sum())]),
+        np.array([float((~predicted & ~positive).sum())]),
+    ]
+
+    expected = score_predictions(
+        MetricId(metric),
+        positive.astype(int).astype(str),
+        predicted.astype(int).astype(str),
+        class_labels=("0", "1"),
+    )
+
+    assert _confusion_score(MetricId(metric), *counts)[0] == pytest.approx(expected)
+
+
+def test_cutoff_stays_at_one_half_without_clear_held_out_evidence() -> None:
+    frame = load_breast_cancer(as_frame=True).frame
+    positive = frame["target"].to_numpy() == 1
+    feature = frame["mean concavity"].to_numpy()
+    informative = 1.0 - feature / feature.max()
+
+    # Probabilities that already separate the classes at 0.5 leave nothing to gain.
+    assert _tune_threshold(MetricId.F1, positive, np.where(positive, 0.9, 0.1)) == 0.5
+    # This feature separates the classes far above 0.5, so the cutoff has to move.
+    assert _tune_threshold(MetricId.F1, positive, informative) > 0.5
+
+
+@pytest.mark.parametrize(
+    ("frame_name", "metric", "parameters", "message"),
+    [
+        ("wine", MetricId.ACCURACY, {"folds": 3}, "requires binary classification"),
+        ("cancer", MetricId.AUC, {"folds": 3}, "requires binary classification"),
+        ("cancer", MetricId.F1, {}, "requires binary classification"),
+        ("diabetes", MetricId.RMSE, {"folds": 3}, "classification candidates only"),
+    ],
+)
+def test_tuned_decision_threshold_rejects_unsupported_candidates(
+    tmp_path: Path,
+    frame_name: str,
+    metric: MetricId,
+    parameters: dict[str, object],
+    message: str,
+) -> None:
+    frames = {
+        "wine": load_wine(as_frame=True).frame.sample(frac=1.0, random_state=3),
+        "cancer": load_breast_cancer(as_frame=True).frame,
+        "diabetes": load_diabetes(as_frame=True).frame,
+    }
+
+    with pytest.raises(ValueError, match=message):
+        _score(
+            tmp_path,
+            "rejected",
+            frames[frame_name],
+            metric,
+            {**parameters, "decision_threshold": "tuned"},
+        )
+
+
 def test_class_weight_rejects_regression_candidates(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="classification candidates only"):
         _score(
@@ -527,6 +622,7 @@ def test_lightgbm_contract_names_every_accepted_hyperparameter() -> None:
         "early_stopping_rounds",
         "seeds",
         "class_weight",
+        "decision_threshold",
         "colsample_bynode",
         "target_transform",
         "smooth_quantile",

@@ -51,6 +51,13 @@ _KUMO_REPOSITORY: Final[str] = "nvidia/Kumo-Tabular"
 _KUMO_REVISION: Final[str] = "v1.0.1"
 
 _HOLDOUT_FRACTION: Final[float] = 0.15
+_THRESHOLD_GRID: Final[int] = 99
+_THRESHOLD_WINDOW: Final[int] = 9
+_THRESHOLD_NOISE: Final[float] = 0.5
+_THRESHOLD_METRICS: Final[frozenset[MetricId]] = frozenset(
+    {MetricId.ACCURACY, MetricId.BALANCED_ACCURACY, MetricId.F1, MetricId.MCC}
+)
+"""Label metrics a binary cutoff can be tuned for from confusion counts."""
 
 _TIMESTAMP_SAMPLE: Final[int] = 500
 _TIMESTAMP_FRACTION: Final[float] = 0.95
@@ -66,6 +73,7 @@ _LIGHTGBM_PARAMETERS: Final[frozenset[str]] = frozenset(
         "cat_l2",
         "cat_smooth",
         "class_weight",
+        "decision_threshold",
         "colsample_bynode",
         "colsample_bytree",
         "early_stopping_rounds",
@@ -120,6 +128,7 @@ class _TrainingPlan(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     class_weight: Literal["none", "balanced"] = "none"
+    decision_threshold: Literal["half", "tuned"] = "half"
     early_stopping_rounds: int = Field(default=0, ge=0, le=1_000)
     folds: int = Field(default=1, ge=1, le=10)
     seeds: int = Field(default=1, ge=1, le=8)
@@ -136,6 +145,8 @@ type _Partition = tuple[np.ndarray[Any, Any], np.ndarray[Any, Any] | None]
 type _Offset = float | np.ndarray[Any, Any]
 type _Center = Callable[[np.ndarray[Any, Any], np.ndarray[Any, Any] | None], _Offset]
 """Starting score for a custom objective, from training targets and row weights."""
+type _Predict = Callable[[lgb.LGBMModel, _Offset, pd.DataFrame], np.ndarray[Any, Any]]
+"""Model output for the rows of one frame, given the model's starting score."""
 type _EvalMetric = (
     str | Callable[[np.ndarray[Any, Any], np.ndarray[Any, Any]], tuple[str, float, bool]]
 )
@@ -209,6 +220,10 @@ def describe_hyperparameters(engine: CandidateEngine) -> str:
         "random seeds and averages them, which lowers variance at proportional "
         "training cost, class_weight='balanced' weights classification rows inversely "
         "to class frequency, which shifts probabilities toward rare classes, "
+        "decision_threshold='tuned' replaces the 0.5 cutoff of a binary accuracy, "
+        "balancedAccuracy, f1, or mcc candidate with the cutoff that scores clearly "
+        "better on out-of-fold training rows, requires folds >= 2, and matters most "
+        "when one class is rare, "
         "and target_transform='log1p' fits regression targets "
         "greater than -1 in log space and inverts predictions, which optimizes RMSLE "
         "directly and steadies right-skewed targets. "
@@ -282,13 +297,14 @@ def _lightgbm_prediction_frame(
     parameters, loss, plan = _lightgbm_parameters(spec)
     best_iterations: list[int] = []
     outputs: dict[str, np.ndarray[Any, Any]] = {}
+    threshold: float | None = None
     if spec.problem_type.task is TaskKind.CLASSIFICATION:
         if len(spec.target_columns) != 1:
             raise ValueError("classification candidates require exactly one target")
         if plan.target_transform != "none":
             raise ValueError("target_transform applies to regression candidates only")
         target = bundle.train_targets.iloc[:, 0].astype(str)
-        outputs = _fit_lightgbm_classifier(
+        outputs, threshold = _fit_lightgbm_classifier(
             spec,
             train_features,
             target,
@@ -302,6 +318,8 @@ def _lightgbm_prediction_frame(
     else:
         if plan.class_weight != "none":
             raise ValueError("class_weight applies to classification candidates only")
+        if plan.decision_threshold != "half":
+            raise ValueError("decision_threshold applies to classification candidates only")
         outputs = _fit_lightgbm_regressors(
             spec,
             train_features,
@@ -319,6 +337,7 @@ def _lightgbm_prediction_frame(
         "folds": plan.folds,
         "seeds": plan.seeds,
         "class_weight": plan.class_weight,
+        "decision_threshold": threshold,
         "early_stopping_rounds": plan.early_stopping_rounds,
         "target_transform": plan.target_transform,
         "best_iterations": cast("list[JsonValue]", best_iterations),
@@ -691,8 +710,14 @@ def _fit_lightgbm_classifier(
     loss: LossSpec | None,
     plan: _TrainingPlan,
     best_iterations: list[int],
-) -> dict[str, np.ndarray[Any, Any]]:
+) -> tuple[dict[str, np.ndarray[Any, Any]], float | None]:
     labels = spec.class_labels
+    tuned = plan.decision_threshold == "tuned"
+    if tuned and (len(labels) != 2 or spec.metric_id not in _THRESHOLD_METRICS or plan.folds < 2):
+        raise ValueError(
+            "decision_threshold='tuned' requires binary classification, folds >= 2, and one of "
+            f"the metrics {sorted(metric.value for metric in _THRESHOLD_METRICS)}"
+        )
     observed = set(target)
     if observed != set(labels):
         raise ValueError(
@@ -717,17 +742,20 @@ def _fit_lightgbm_classifier(
     if custom:
         metric = _log_loss_metric(len(labels))
 
-    def predict_probabilities(model: lgb.LGBMModel, offset: _Offset) -> np.ndarray[Any, Any]:
+    def predict_probabilities(
+        model: lgb.LGBMModel, offset: _Offset, rows: pd.DataFrame
+    ) -> np.ndarray[Any, Any]:
         classifier = cast("lgb.LGBMClassifier", model)
         if not custom:
-            return np.asarray(classifier.predict_proba(predict), dtype=np.float64)
-        margins = np.asarray(classifier.predict(predict, raw_score=True), dtype=np.float64)
+            return np.asarray(classifier.predict_proba(rows), dtype=np.float64)
+        margins = np.asarray(classifier.predict(rows, raw_score=True), dtype=np.float64)
         return _margins_to_probabilities(margins + offset)
 
-    probabilities = _fit_lightgbm_ensemble(
+    probabilities, held_out = _fit_lightgbm_ensemble(
         lambda overrides: lgb.LGBMClassifier(**{**parameters, **overrides}),
         train,
         encoded,
+        predict,
         categorical,
         plan,
         metric,
@@ -737,15 +765,21 @@ def _fit_lightgbm_classifier(
         strata=encoded,
         weights=weights,
         center=_class_prior_margins(len(labels)) if custom else None,
+        hold_out=tuned,
     )
     kind = metric_spec(spec.metric_id).prediction_kind
     columns = prediction_columns(spec.metric_id, spec.target_columns, labels)
     if kind is PredictionKind.PROBABILITY:
         if len(labels) == 2:
-            return {columns[0]: probabilities[:, 1]}
-        return {column: probabilities[:, index] for index, column in enumerate(columns)}
-    hard = np.argmax(probabilities, axis=1)
-    return {columns[0]: np.asarray([labels[index] for index in hard], dtype=object)}
+            return {columns[0]: probabilities[:, 1]}, None
+        return {column: probabilities[:, index] for index, column in enumerate(columns)}, None
+    threshold: float | None = None
+    if held_out is None:
+        hard = np.argmax(probabilities, axis=1)
+    else:
+        threshold = _tune_threshold(spec.metric_id, encoded == 1, held_out[:, 1])
+        hard = (probabilities[:, 1] >= threshold).astype(np.int64)
+    return {columns[0]: np.asarray([labels[index] for index in hard], dtype=object)}, threshold
 
 
 def _fit_lightgbm_regressors(
@@ -772,14 +806,15 @@ def _fit_lightgbm_regressors(
             if values.min() <= -1.0:
                 raise ValueError(f"log1p target_transform requires targets above -1: {target}")
             values = np.log1p(values)
-        prediction = _fit_lightgbm_ensemble(
+        prediction, _ = _fit_lightgbm_ensemble(
             lambda overrides: lgb.LGBMRegressor(**{**parameters, **overrides}),
             train,
             values,
+            predict,
             categorical,
             plan,
             metric,
-            lambda model, offset: np.asarray(model.predict(predict), dtype=np.float64) + offset,
+            lambda model, offset, rows: np.asarray(model.predict(rows), dtype=np.float64) + offset,
             best_iterations,
             seed=spec.seed,
             center=_regression_center(loss),
@@ -828,24 +863,31 @@ def _fit_lightgbm_ensemble(
     build: Callable[[dict[str, Any]], lgb.LGBMModel],
     train: pd.DataFrame,
     target: np.ndarray[Any, Any],
+    unlabeled: pd.DataFrame,
     categorical: list[str],
     plan: _TrainingPlan,
     metric: _EvalMetric,
-    predict: Callable[[lgb.LGBMModel, _Offset], np.ndarray[Any, Any]],
+    predict: _Predict,
     best_iterations: list[int],
     *,
     seed: int,
     strata: np.ndarray[Any, Any] | None = None,
     weights: np.ndarray[Any, Any] | None = None,
     center: _Center | None = None,
-) -> np.ndarray[Any, Any]:
+    hold_out: bool = False,
+) -> tuple[np.ndarray[Any, Any], np.ndarray[Any, Any] | None]:
     """Average fold models over every seed, refitting early-stopped single fits.
 
     Each seed draws its own training-only partitions and estimator randomness.
     A custom objective starts from ``center`` of the rows it is fitted on, and
     ``predict`` receives that starting score to add back to the raw output.
+
+    With ``hold_out`` and at least two folds, the second value holds each training
+    row's output from the fold models that did not fit it, averaged over seeds.
+    Early stopping also reads those rows, so the outputs are slightly optimistic.
     """
     predictions: list[np.ndarray[Any, Any]] = []
+    held_out: np.ndarray[Any, Any] | None = None
 
     def fit(
         model: lgb.LGBMModel,
@@ -882,8 +924,100 @@ def _fit_lightgbm_ensemble(
                 if plan.folds == 1:
                     model = build({**randomness, "n_estimators": best})
                     offset = fit(model, everything, None)
-            predictions.append(predict(model, offset))
-    return np.mean(predictions, axis=0)
+            predictions.append(predict(model, offset, unlabeled))
+            if hold_out and plan.folds > 1 and holdout_rows is not None:
+                output = predict(model, offset, train.iloc[holdout_rows])
+                if held_out is None:
+                    held_out = np.zeros((len(train), *output.shape[1:]), dtype=np.float64)
+                held_out[holdout_rows] += output / plan.seeds
+    return np.mean(predictions, axis=0), held_out
+
+
+def _tune_threshold(
+    metric_id: MetricId,
+    positive: np.ndarray[Any, Any],
+    probability: np.ndarray[Any, Any],
+) -> float:
+    """Choose the positive-class cutoff that scores best on held-out training rows.
+
+    Args:
+        metric_id: Label metric the candidate is scored on.
+        positive: Whether each training row belongs to the positive class.
+        probability: Each row's positive-class probability from models that did
+            not fit it.
+
+    Returns:
+        The best of ninety-nine evenly spaced cutoffs, or 0.5 when no cutoff
+        clearly beats it.
+
+    A label metric moves in steps as the cutoff crosses single rows, so the score
+    is averaged over neighboring cutoffs before the best is chosen. The default is
+    kept unless the best averaged score exceeds the score at 0.5 by more than
+    ``0.5 / sqrt(rows)``, the scale of the metric's sampling noise.
+    """
+    grid = np.linspace(0.0, 1.0, _THRESHOLD_GRID + 2)[1:-1]
+    ranked_positive = np.sort(probability[positive])
+    ranked_negative = np.sort(probability[~positive])
+    true_positive = len(ranked_positive) - np.searchsorted(ranked_positive, grid)
+    false_positive = len(ranked_negative) - np.searchsorted(ranked_negative, grid)
+    scores = _confusion_score(
+        metric_id,
+        true_positive.astype(np.float64),
+        false_positive.astype(np.float64),
+        (len(ranked_positive) - true_positive).astype(np.float64),
+        (len(ranked_negative) - false_positive).astype(np.float64),
+    )
+    margin = _THRESHOLD_WINDOW // 2
+    smoothed = np.convolve(
+        np.pad(scores, margin, mode="edge"),
+        np.full(_THRESHOLD_WINDOW, 1.0 / _THRESHOLD_WINDOW),
+        mode="valid",
+    )
+    default = smoothed[_THRESHOLD_GRID // 2]
+    if smoothed.max() - default <= _THRESHOLD_NOISE / np.sqrt(len(probability)):
+        return 0.5
+    best = grid[smoothed >= smoothed.max() - 1e-12]
+    return float(best[np.argmin(np.abs(best - 0.5))])
+
+
+def _confusion_score(
+    metric_id: MetricId,
+    true_positive: np.ndarray[Any, Any],
+    false_positive: np.ndarray[Any, Any],
+    false_negative: np.ndarray[Any, Any],
+    true_negative: np.ndarray[Any, Any],
+) -> np.ndarray[Any, Any]:
+    """Score binary confusion counts; an undefined ratio scores zero, as scikit-learn does."""
+
+    def ratio(numerator: np.ndarray[Any, Any], denominator: np.ndarray[Any, Any]) -> Any:
+        return np.divide(
+            numerator, denominator, out=np.zeros_like(numerator), where=denominator > 0.0
+        )
+
+    if metric_id is MetricId.ACCURACY:
+        total = true_positive + false_positive + false_negative + true_negative
+        return cast("np.ndarray[Any, Any]", ratio(true_positive + true_negative, total))
+    if metric_id is MetricId.F1:
+        return cast(
+            "np.ndarray[Any, Any]",
+            ratio(2.0 * true_positive, 2.0 * true_positive + false_positive + false_negative),
+        )
+    if metric_id is MetricId.BALANCED_ACCURACY:
+        recall = ratio(true_positive, true_positive + false_negative)
+        specificity = ratio(true_negative, true_negative + false_positive)
+        return cast("np.ndarray[Any, Any]", (recall + specificity) / 2.0)
+    if metric_id is MetricId.MCC:
+        spread = np.sqrt(
+            (true_positive + false_positive)
+            * (true_positive + false_negative)
+            * (true_negative + false_positive)
+            * (true_negative + false_negative)
+        )
+        return cast(
+            "np.ndarray[Any, Any]",
+            ratio(true_positive * true_negative - false_positive * false_negative, spread),
+        )
+    raise ValueError(f"no decision threshold can be tuned for {metric_id.value}")
 
 
 def _repeat(offset: _Offset, rows: int) -> np.ndarray[Any, Any]:

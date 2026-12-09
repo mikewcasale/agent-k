@@ -255,14 +255,25 @@ def test_sandbox_contract_rejects_mutable_images_and_secrets(tmp_path: Path) -> 
     output_root = tmp_path / "output"
     input_root.mkdir()
     output_root.mkdir()
-    with pytest.raises(ValidationError, match="immutable sha256"):
+    for image in ("agent-k:latest", f"agent-k@sha256:{'0' * 64}\n"):
+        with pytest.raises(ValidationError) as rejected:
+            SandboxRequest(
+                image=image,
+                input_root=input_root,
+                output_root=output_root,
+                lease_owner=_LEASE_OWNER,
+                worker_owner=_WORKER_OWNER,
+            )
+        assert [error["loc"] for error in rejected.value.errors()] == [("image",)]
+    with pytest.raises(ValidationError) as unowned:
         SandboxRequest(
-            image="agent-k:latest",
+            image=f"agent-k@sha256:{'0' * 64}",
             input_root=input_root,
             output_root=output_root,
             lease_owner=_LEASE_OWNER,
-            worker_owner=_WORKER_OWNER,
+            worker_owner="not-a-token",
         )
+    assert [error["loc"] for error in unowned.value.errors()] == [("worker_owner",)]
     with pytest.raises(ValidationError, match="not candidate-safe"):
         SandboxRequest(
             image=f"agent-k@sha256:{'0' * 64}",

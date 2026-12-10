@@ -10,12 +10,13 @@ import base64
 
 import httpx
 import pytest
-from pydantic import SecretStr
+from pydantic import SecretStr, ValidationError
 
 from agent_k.kaggle import (
     KaggleAuth,
     KaggleSettings,
     _CompetitionPayload,
+    _parse_competition,
     _parse_file_listing,
     _SubmissionPayload,
     parse_metric,
@@ -156,3 +157,90 @@ def test_file_listings_expose_the_next_page_token_in_either_shape() -> None:
     assert [item.name for item in paged.files] == ["train.csv", "test.csv"]
     assert paged.next_page_token == "abc"
     assert not last.next_page_token and bare.next_page_token is None
+
+
+@pytest.mark.parametrize(
+    ("payload", "outcome", "score"),
+    [
+        (
+            {"ref": 7, "fileName": "s.csv", "status": "COMPLETE", "publicScore": "0.91"},
+            "complete",
+            0.91,
+        ),
+        ({"ref": 7, "status": "SubmissionStatus.COMPLETE", "publicScore": "0.5"}, "complete", 0.5),
+        ({"ref": 7, "status": "PENDING", "publicScore": "", "privateScore": ""}, "pending", None),
+        ({"ref": 7, "status": "pending", "publicScore": None}, "pending", None),
+        ({"ref": 7, "status": "ERROR", "errorDescription": "Bad columns"}, "error", None),
+        ({"ref": 7, "status": "COMPLETE", "errorDescription": "Scoring failed"}, "error", None),
+        (
+            {"ref": 7, "fileName": "s.csv", "hasPublicScore": True, "publicScore": 0.3},
+            "complete",
+            0.3,
+        ),
+        ({"ref": 7, "fileName": "s.csv"}, "pending", None),
+    ],
+)
+def test_submission_state_follows_each_form_of_kaggle_status_evidence(
+    payload: dict[str, object], outcome: str, score: float | None
+) -> None:
+    submission = _SubmissionPayload.model_validate(payload)
+
+    assert submission.outcome == outcome
+    assert submission.public_score == score and submission.private_score is None
+
+
+def test_submission_scores_must_be_finite_numbers() -> None:
+    for score in ("nan", "inf", "not-a-score"):
+        with pytest.raises(ValidationError):
+            _SubmissionPayload.model_validate({"ref": 7, "publicScore": score})
+
+
+def test_competition_limits_kaggle_does_not_report_keep_model_defaults() -> None:
+    base = {
+        "ref": "https://www.kaggle.com/competitions/real-slug",
+        "evaluationMetric": "AUC",
+        "deadline": "2027-01-01T00:00:00Z",
+    }
+    unreported = _parse_competition(
+        _CompetitionPayload.model_validate(
+            {**base, "title": None, "maxTeamSize": None, "maxDailySubmissions": 0}
+        )
+    )
+    reported = _parse_competition(
+        _CompetitionPayload.model_validate(
+            {**base, "title": "Real", "maxTeamSize": 4, "maxDailySubmissions": 10}
+        )
+    )
+
+    assert (unreported.id, unreported.title) == ("real-slug", "real-slug")
+    assert (unreported.max_team_size, unreported.max_daily_submissions) == (1, 5)
+    assert (reported.title, reported.max_team_size, reported.max_daily_submissions) == (
+        "Real",
+        4,
+        10,
+    )
+
+
+@pytest.mark.parametrize(
+    ("flags", "accepted"),
+    [
+        ({}, True),
+        ({"isKernelsSubmissionsOnly": False, "submissionsDisabled": False}, True),
+        ({"isKernelsSubmissionsOnly": True}, False),
+        ({"submissionsDisabled": True}, False),
+    ],
+)
+def test_only_competitions_that_take_a_prediction_file_are_discoverable(
+    flags: dict[str, bool], accepted: bool
+) -> None:
+    payload = _CompetitionPayload.model_validate(
+        {
+            "ref": "real-slug",
+            "title": "Title",
+            "evaluationMetric": "AUC",
+            "deadline": "2027-01-01T00:00:00Z",
+            **flags,
+        }
+    )
+
+    assert payload.accepts_file_submissions is accepted

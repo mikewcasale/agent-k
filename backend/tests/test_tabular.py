@@ -25,6 +25,7 @@ from agent_k.evaluator import (
 )
 from agent_k.evolution import write_seed_program
 from agent_k.metrics import MetricId, score_predictions
+from agent_k.mission import _RESAMPLED_LIGHTGBM
 from agent_k.tabular import (
     FeatureTransform,
     _confusion_score,
@@ -667,3 +668,20 @@ def test_early_stopping_follows_the_candidate_metric_under_a_custom_objective(
     # LightGBM's own log loss, read off raw margins, used to stop three folds by round five.
     assert custom["best_iterations"] == builtin["best_iterations"]
     assert custom_score == pytest.approx(builtin_score, abs=1e-3)
+
+
+def test_resampled_challenger_runs_and_beats_the_plain_baseline_on_real_wine(
+    tmp_path: Path,
+) -> None:
+    frame = load_wine(as_frame=True).frame.sample(frac=1.0, random_state=0)
+    loss = {"loss": {"loss_id": "multiclass_log_loss"}}
+
+    plain, _, _ = _score(tmp_path, "plain", frame, MetricId.LOG_LOSS, dict(loss))
+    resampled, diagnostics, _ = _score(
+        tmp_path, "resampled", frame, MetricId.LOG_LOSS, {**loss, **_RESAMPLED_LIGHTGBM}
+    )
+
+    best_iterations = diagnostics["best_iterations"]
+    assert isinstance(best_iterations, list) and len(best_iterations) == 5
+    assert all(50 < int(iteration) < 1000 for iteration in best_iterations)
+    assert resampled < plain

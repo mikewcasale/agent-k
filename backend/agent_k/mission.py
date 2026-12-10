@@ -101,6 +101,7 @@ __all__ = (
     "PrototypeNode",
     "ResearchNode",
     "SubmissionNode",
+    "challenger_affordable",
     "run_agent",
     "run_mission",
 )
@@ -115,6 +116,16 @@ AGENT_TOOL_TASKS: Final[dict[str, tuple[str, str]]] = {
 _EVENT_TEXT_LIMIT: Final[int] = 300
 _EXTRACTION_LIMIT_BYTES: Final[int] = 50_000_000_000
 _AGENT_FAILURES: Final = (AgentRunError, FallbackExceptionGroup, httpx.HTTPError)
+_RESAMPLED_LIGHTGBM: Final[dict[str, JsonValue]] = {
+    "n_estimators": 1000,
+    "folds": 5,
+    "early_stopping_rounds": 50,
+}
+"""Training-only resampling for the LightGBM challenger: one early-stopped model per fold."""
+
+_RESAMPLING_COST: Final[float] = 10.0
+"""Least a resampled fit costs relative to the plain baseline: five folds on four
+fifths of the rows, each allowed ten times the trees and usually stopped early."""
 
 
 class ArtifactPointer(BaseModel):
@@ -336,11 +347,15 @@ class MissionContext:
         program = self.workdir / "baseline.py"
         write_seed_program(program)
         context = self._evaluation_context(state, spec)
+        phase_started = time.monotonic()
         score = await asyncio.to_thread(evaluate_program, program, context)
+        elapsed = time.monotonic() - phase_started
         state.baseline, state.baseline_spec = score, spec
         state.reference_baseline, state.reference_spec = score, spec
         state.baselines.append(score)
         state.selected_program = str(program)
+        if engine is CandidateEngine.LIGHTGBM:
+            await self._resampled_challenger(state, program, parameters, elapsed)
         if state.criteria.enable_kumo and manifest.problem_type.modality is DataModality.TABULAR:
             await self._kumo_challenger(state, program)
         if state.legacy_program_code:
@@ -590,6 +605,75 @@ class MissionContext:
             memory_bytes=self.settings.sandbox_memory_bytes,
             wall_seconds=self.settings.evaluation_timeout_seconds,
         )
+
+    async def _resampled_challenger(
+        self,
+        state: MissionState,
+        program: Path,
+        parameters: dict[str, Any],
+        baseline_seconds: float,
+    ) -> None:
+        """Measure a fold-averaged, early-stopped LightGBM against the plain baseline.
+
+        The plain baseline fits one model with a fixed tree count. The challenger
+        becomes the starting point for evolution only when it scores better on the
+        same trusted validation rows; the plain baseline stays the acceptance
+        reference either way. It is skipped when the baseline's measured duration
+        shows it cannot finish inside the evaluation limit and the phase.
+        """
+        _, splits = _dataset(state)
+        if state.baseline is None:
+            raise ValueError("A plain baseline is required before its challenger")
+        if not challenger_affordable(
+            baseline_seconds,
+            evaluation_seconds=self.settings.evaluation_timeout_seconds,
+            remaining_seconds=self.settings.phase_timeout_seconds - baseline_seconds,
+        ):
+            await self.emitter.emit(
+                "task-progress",
+                {
+                    "taskId": "prototype-baseline",
+                    "progress": 100,
+                    "message": "Cross-validated LightGBM skipped: the plain baseline took "
+                    f"{baseline_seconds:.0f} seconds, so five folds would not fit the budget",
+                },
+            )
+            return
+        spec = build_candidate_spec(
+            splits.validation,
+            candidate_id="baseline-resampled",
+            engine=CandidateEngine.LIGHTGBM,
+            metric_id=_metric(_competition(state)),
+            hyperparameters={**parameters, **_RESAMPLED_LIGHTGBM},
+        )
+        try:
+            result = await asyncio.to_thread(
+                evaluate_program, program, self._evaluation_context(state, spec)
+            )
+        except (ValueError, OSError) as exc:
+            await self.emitter.emit(
+                "task-error",
+                {
+                    "taskId": "prototype-baseline",
+                    "error": _bounded(str(exc)),
+                    "message": "Cross-validated LightGBM failed; retaining the plain baseline",
+                },
+            )
+            return
+        state.baselines.append(result)
+        selected = _better(result, state.baseline)
+        await self.emitter.emit(
+            "task-progress",
+            {
+                "taskId": "prototype-baseline",
+                "progress": 100,
+                "message": f"Cross-validated LightGBM scored {result.score:.6g} against the "
+                f"plain baseline's {state.baseline.score:.6g} on validation; "
+                + ("evolution starts from it" if selected else "the plain baseline is kept"),
+            },
+        )
+        if selected:
+            state.baseline, state.baseline_spec = result, spec
 
     async def _kumo_challenger(self, state: MissionState, program: Path) -> None:
         _, splits = _dataset(state)
@@ -1061,6 +1145,31 @@ async def _iterate_agent(
         if run.result is None:
             raise AgentRunError(f"Agent {agent.name} ended without a result")
         return run.result.output
+
+
+def challenger_affordable(
+    baseline_seconds: float,
+    *,
+    evaluation_seconds: float,
+    remaining_seconds: float,
+) -> bool:
+    """Decide whether a resampled LightGBM challenger fits the prototype budget.
+
+    Args:
+        baseline_seconds: Measured duration of the plain baseline evaluation.
+        evaluation_seconds: Longest a single candidate evaluation may run.
+        remaining_seconds: Time left before the phase deadline.
+
+    Returns:
+        Whether the challenger is expected to finish inside one evaluation and
+        the phase keeps room for a further evaluation after it.
+
+    The projection is a lower bound on the challenger's cost, so a challenger
+    can still reach the evaluation limit; it is then reported and the plain
+    baseline is kept. The remaining-time check is what protects the phase.
+    """
+    projected = baseline_seconds * _RESAMPLING_COST
+    return projected <= evaluation_seconds and remaining_seconds >= 2 * evaluation_seconds
 
 
 def rank_candidates(candidates: Sequence[Competition]) -> list[Competition]:

@@ -51,6 +51,7 @@ from agent_k.mission import (
     ArtifactPointer,
     CheckpointPayload,
     _tool_arguments,
+    challenger_affordable,
     rank_candidates,
     run_agent,
     summarize_tool_result,
@@ -572,3 +573,12 @@ async def test_agent_run_deadline_is_reported_as_a_run_failure() -> None:
         )
         == "done"
     )
+
+
+def test_resampled_challenger_runs_only_when_evaluation_and_phase_can_absorb_it() -> None:
+    limits = {"evaluation_seconds": 1200.0}
+
+    assert challenger_affordable(20.0, remaining_seconds=3580.0, **limits)
+    assert challenger_affordable(120.0, remaining_seconds=3480.0, **limits)
+    assert not challenger_affordable(121.0, remaining_seconds=3479.0, **limits)
+    assert not challenger_affordable(20.0, remaining_seconds=2399.0, **limits)

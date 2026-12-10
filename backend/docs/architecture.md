@@ -21,8 +21,10 @@ Pydantic Graph defined in `agent_k.lycurgus`:
 2. Research downloads the actual competition files, discovers their structure, and creates trusted
    validation and acceptance splits. The research agent is advisory: when its provider or tools
    fail, the mission continues with guidance derived from the training profile and records why.
-3. Prototype evaluates a generic baseline, preferring LightGBM for tabular problems. Kumo may run
-   as a challenger when enabled.
+3. Prototype evaluates a generic baseline, preferring LightGBM for tabular problems. A
+   fold-averaged, early-stopped LightGBM is measured on the same validation rows when the
+   baseline's duration shows it fits the budget, and evolution starts from whichever scores
+   better. Kumo may run as a challenger when enabled.
 4. Evolution executes native OpenEvolve search, publishes per-iteration checkpoints, and never
    accesses hidden acceptance labels from candidate code. Its prompt states the measured objective
    and baseline, the hyperparameters the configured engine accepts, and research recommendations

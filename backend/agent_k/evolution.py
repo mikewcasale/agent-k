@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, Final
 
 from openevolve.evaluation_result import EvaluationResult as NativeEvaluationResult
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .datasets import DataModality
 from .evaluator import (
@@ -39,6 +39,7 @@ __all__ = (
     "EvolutionOutcome",
     "EvolutionSettings",
     "build_system_message",
+    "checkpoint_scores",
     "evaluate",
     "evaluate_program",
     "evaluate_stage1",
@@ -110,6 +111,22 @@ class EvolutionOutcome(BaseModel):
     selected_baseline: bool
     stopped_early: bool = False
     """Whether the search ended at its time budget before its iteration budget."""
+
+
+class _ProgramMetrics(BaseModel):
+    """Metrics this module's evaluator records for one program in a native checkpoint."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+    combined_score: float = Field(allow_inf_nan=False)
+    valid: float = 0.0
+    full_evaluation: float = 0.0
+
+
+class _ProgramRecord(BaseModel):
+    """The part of an OpenEvolve program file that progress reporting reads."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+    metrics: _ProgramMetrics
 
 
 def write_seed_program(path: Path) -> None:
@@ -495,6 +512,29 @@ async def run_evolution(
         selected_baseline=selected == initial_program,
         stopped_early=stopped_early,
     )
+
+
+def checkpoint_scores(checkpoint: Path) -> list[float]:
+    """Read the search fitness of every fully evaluated program in a native checkpoint.
+
+    Args:
+        checkpoint: Checkpoint directory OpenEvolve has finished writing.
+
+    Returns:
+        One fitness per program whose predictions were scored, in file-name order.
+        Programs that failed, stopped at the syntax gate, or whose files cannot
+        be validated are omitted, so a damaged file narrows a progress report
+        instead of ending the search.
+    """
+    scores: list[float] = []
+    for path in sorted(checkpoint.glob("programs/*.json")):
+        try:
+            metrics = _ProgramRecord.model_validate_json(path.read_bytes()).metrics
+        except (OSError, ValidationError):
+            continue
+        if metrics.valid == 1.0 and metrics.full_evaluation == 1.0:
+            scores.append(metrics.combined_score)
+    return scores
 
 
 def search_budget(phase_seconds: float, evaluation_seconds: float) -> float:

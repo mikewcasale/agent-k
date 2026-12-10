@@ -56,6 +56,7 @@ from .evolution import (
     EvolutionContext,
     EvolutionOutcome,
     EvolutionSettings,
+    checkpoint_scores,
     evaluate_program,
     run_evolution,
     search_budget,
@@ -371,15 +372,7 @@ class MissionContext:
             state.native_checkpoint = str(checkpoint)
             state.evolution_iterations = iteration
             await self.checkpoint(state)
-            metrics = [
-                json.loads(path.read_text(encoding="utf-8")).get("metrics", {})
-                for path in checkpoint.glob("programs/*.json")
-            ]
-            scores = [
-                float(item["combined_score"])
-                for item in metrics
-                if item.get("valid") == 1 and item.get("full_evaluation") == 1
-            ]
+            scores = await asyncio.to_thread(checkpoint_scores, checkpoint)
             if scores:
                 await self.emitter.emit_generation_complete(
                     iteration,

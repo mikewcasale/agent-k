@@ -36,6 +36,7 @@ from agent_k.evolution import (
     EvolutionSettings,
     _model_config,
     build_system_message,
+    checkpoint_scores,
     search_budget,
     search_fitness,
     search_shape,
@@ -582,3 +583,27 @@ def test_resampled_challenger_runs_only_when_evaluation_and_phase_can_absorb_it(
     assert challenger_affordable(120.0, remaining_seconds=3480.0, **limits)
     assert not challenger_affordable(121.0, remaining_seconds=3479.0, **limits)
     assert not challenger_affordable(20.0, remaining_seconds=2399.0, **limits)
+
+
+def test_checkpoint_scores_read_only_fully_evaluated_programs(tmp_path: Path) -> None:
+    from openevolve.config import Config
+    from openevolve.database import Program, ProgramDatabase
+
+    database = ProgramDatabase(Config().database)
+    full = {"valid": 1.0, "full_evaluation": 1.0}
+    database.add(Program(id="a", code="a = 1", metrics={"combined_score": 0.8, **full}))
+    database.add(Program(id="b", code="b = 1", metrics={"combined_score": 0.65, **full}))
+    database.add(
+        Program(
+            id="c",
+            code="c = 1",
+            metrics={"combined_score": -1.0, "valid": 0.0, "full_evaluation": 0.0},
+        )
+    )
+    database.add(Program(id="d", code="d = 1", metrics={"combined_score": 0.05}))
+    database.save(str(tmp_path), 4)
+    (tmp_path / "programs" / "e.json").write_text('{"id": "e", "metrics": {"valid"', "utf-8")
+    (tmp_path / "programs" / "f.json").write_text('{"id": "f", "metrics": {"valid": 1.0}}', "utf-8")
+
+    assert checkpoint_scores(tmp_path) == [0.8, 0.65]
+    assert checkpoint_scores(tmp_path / "absent") == []

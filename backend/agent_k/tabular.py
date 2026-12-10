@@ -754,6 +754,9 @@ def _fit_lightgbm_classifier(
     metric: _EvalMetric = "binary_logloss" if len(labels) == 2 else "multi_logloss"
     if custom:
         metric = _log_loss_metric(len(labels))
+        # LightGBM would also score its built-in log loss on the raw margins a custom
+        # objective returns, and early stopping halts on whichever metric stalls first.
+        parameters["metric"] = "None"
 
     def predict_probabilities(
         model: lgb.LGBMModel, offset: _Offset, rows: pd.DataFrame
@@ -809,6 +812,8 @@ def _fit_lightgbm_regressors(
     if loss is not None:
         parameters["objective"] = build_lightgbm_objective(loss)
     metric = _regression_metric(absolute=spec.metric_id is MetricId.MAE)
+    # Early stopping follows the supplied metric alone, not LightGBM's default beside it.
+    parameters["metric"] = "None"
     outputs: dict[str, np.ndarray[Any, Any]] = {}
     for target in spec.target_columns:
         values = pd.to_numeric(targets[target], errors="raise").to_numpy(dtype=np.float64)

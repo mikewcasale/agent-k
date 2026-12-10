@@ -647,3 +647,23 @@ def test_lightgbm_contract_names_every_accepted_hyperparameter() -> None:
         "engineer_features",
     ):
         assert name in contract
+
+
+def test_early_stopping_follows_the_candidate_metric_under_a_custom_objective(
+    tmp_path: Path,
+) -> None:
+    frame = load_breast_cancer(as_frame=True).frame.sample(frac=1.0, random_state=0)
+    resampling: dict[str, object] = {"n_estimators": 1000, "folds": 5, "early_stopping_rounds": 50}
+
+    builtin_score, builtin, _ = _score(tmp_path, "builtin", frame, MetricId.LOG_LOSS, resampling)
+    custom_score, custom, _ = _score(
+        tmp_path,
+        "custom",
+        frame,
+        MetricId.LOG_LOSS,
+        {**resampling, "loss": {"loss_id": "binary_log_loss"}},
+    )
+
+    # LightGBM's own log loss, read off raw margins, used to stop three folds by round five.
+    assert custom["best_iterations"] == builtin["best_iterations"]
+    assert custom_score == pytest.approx(builtin_score, abs=1e-3)

@@ -16,13 +16,14 @@ from collections.abc import AsyncIterator, Generator
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Final, Literal, Self
+from typing import Annotated, Any, Final, Literal, Self
 from urllib.parse import quote, urlparse
 
 import httpx
 from pydantic import (
     AliasChoices,
     BaseModel,
+    BeforeValidator,
     ConfigDict,
     Field,
     SecretStr,
@@ -154,16 +155,23 @@ class KaggleAuth(httpx.Auth):
 class _CompetitionPayload(BaseModel):
     model_config = ConfigDict(extra="ignore", alias_generator=to_camel, populate_by_name=True)
     ref: str
-    title: str
+    title: str | None = None
     description: str | None = None
     category: str = "Community"
     evaluation_metric: str
     deadline: datetime
     reward: str | int | None = None
-    max_team_size: int = 1
-    max_daily_submissions: int = 5
+    max_team_size: int | None = None
+    max_daily_submissions: int | None = None
     tags: list[str | _TagPayload] = Field(default_factory=list)
     url: str | None = None
+    is_kernels_submissions_only: bool = False
+    submissions_disabled: bool = False
+
+    @property
+    def accepts_file_submissions(self) -> bool:
+        """Whether a prediction file can be uploaded, as opposed to a notebook."""
+        return not (self.is_kernels_submissions_only or self.submissions_disabled)
 
 
 class _TagPayload(BaseModel):
@@ -193,14 +201,40 @@ class _SubmissionReceipt(BaseModel):
     ref: str | int
 
 
+def _blank_to_none(value: object) -> object:
+    return None if isinstance(value, str) and not value.strip() else value
+
+
+_Score = Annotated[
+    Annotated[float, Field(allow_inf_nan=False)] | None, BeforeValidator(_blank_to_none)
+]
+"""A score Kaggle reports as text; an unscored submission carries an empty string."""
+
+
 class _SubmissionPayload(BaseModel):
-    model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)
+    model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True, extra="ignore")
     ref: str | int
-    file_name: str
+    file_name: str | None = None
+    status: str | None = None
     has_public_score: bool = False
-    public_score: float | None = None
-    private_score: float | None = None
+    public_score: _Score = None
+    private_score: _Score = None
     error_description: str | None = None
+
+    @property
+    def outcome(self) -> Literal["pending", "complete", "error"]:
+        """Reduce Kaggle's status evidence to one state, never assuming completion.
+
+        Current responses carry a ``status`` enumeration and omit the legacy
+        ``hasPublicScore`` flag, so each form of evidence is accepted. An error
+        description or status wins over a score.
+        """
+        status = (self.status or "").rsplit(".", maxsplit=1)[-1].lower()
+        if self.error_description or status == "error":
+            return "error"
+        if status == "complete" or self.has_public_score or self.public_score is not None:
+            return "complete"
+        return "pending"
 
 
 class _LeaderboardRow(BaseModel):
@@ -252,7 +286,9 @@ class KaggleAdapter:
 
         Listing pages are read until one is empty, repeats earlier results, or the
         configured page limit is reached. Entries with unsupported metrics or
-        malformed metadata are skipped rather than guessed.
+        malformed metadata are skipped rather than guessed, as are competitions
+        that accept only notebook submissions or none at all, because a mission
+        can submit nothing but a prediction file.
         """
         seen: set[str] = set()
         for page in range(1, self.config.max_listing_pages + 1):
@@ -262,13 +298,16 @@ class KaggleAdapter:
             fresh = 0
             for item in items:
                 try:
-                    competition = _parse_competition(_CompetitionPayload.model_validate(item))
+                    payload = _CompetitionPayload.model_validate(item)
+                    competition = _parse_competition(payload)
                 except ValueError:
                     continue
                 if competition.id in seen:
                     continue
                 seen.add(competition.id)
                 fresh += 1
+                if not payload.accepts_file_submissions:
+                    continue
                 if active_only and not competition.is_active:
                     continue
                 if categories and competition.competition_type.value not in categories:
@@ -284,7 +323,23 @@ class KaggleAdapter:
                 return
 
     async def get_competition(self, competition_id: str) -> Competition:
-        """Fetch exact metadata; unsupported or unknown metrics fail closed."""
+        """Fetch exact metadata; unsupported or unknown metrics fail closed.
+
+        Args:
+            competition_id: Competition slug or canonical Kaggle competition URL.
+
+        Returns:
+            The competition whose slug matches exactly.
+
+        Raises:
+            CompetitionNotFoundError: Neither the search listing nor the direct
+                lookup returns the competition.
+            ValueError: The competition reports an unsupported metric.
+            httpx.HTTPError: A request fails.
+
+        The search listing returns one page of the default competition group, so
+        a competition outside it is looked up directly by slug.
+        """
         slug = validate_slug(competition_id)
         response = await self._request("GET", "/competitions/list", params={"search": slug})
         response.raise_for_status()
@@ -297,7 +352,18 @@ class KaggleAdapter:
                 continue
             if matches:
                 return _parse_competition(payload)
-        raise CompetitionNotFoundError(slug)
+        direct = await self._request("GET", f"/competitions/get/{slug}")
+        if direct.status_code == 404:
+            raise CompetitionNotFoundError(slug)
+        direct.raise_for_status()
+        try:
+            payload = _CompetitionPayload.model_validate(direct.json())
+            matches = validate_slug(payload.ref) == slug
+        except ValueError as exc:
+            raise CompetitionNotFoundError(slug) from exc
+        if not matches:
+            raise CompetitionNotFoundError(slug)
+        return _parse_competition(payload)
 
     async def get_competition_by_url(self, url: str) -> Competition:
         """Resolve an exact Kaggle competition URL."""
@@ -399,28 +465,52 @@ class KaggleAdapter:
         return Submission(id=str(reference.ref), competition_id=slug, file_name=path.name)
 
     async def get_submission_status(self, competition_id: str, submission_id: str) -> Submission:
-        """Return only scores actually reported by Kaggle."""
+        """Return only scores actually reported by Kaggle.
+
+        Args:
+            competition_id: Competition slug or canonical Kaggle competition URL.
+            submission_id: Receipt reference returned when the file was submitted.
+
+        Returns:
+            The receipt's current state and any scores Kaggle has published.
+
+        Raises:
+            SubmissionError: No listed submission carries the receipt reference.
+            httpx.HTTPError: A listing request fails.
+
+        Submission pages are followed up to the configured page limit, so an
+        older receipt is still found. Entries that cannot be parsed are skipped
+        instead of hiding the requested one.
+        """
         slug = validate_slug(competition_id)
-        response = await self._request("GET", f"/competitions/submissions/list/{slug}")
-        response.raise_for_status()
-        for raw in _listing_items(response, "submissions"):
-            item = _SubmissionPayload.model_validate(raw)
-            if str(item.ref) != submission_id:
-                continue
-            status: Literal["pending", "complete", "error"] = "pending"
-            if item.error_description:
-                status = "error"
-            elif item.has_public_score:
-                status = "complete"
-            return Submission(
-                id=submission_id,
-                competition_id=slug,
-                file_name=item.file_name,
-                status=status,
-                public_score=item.public_score,
-                private_score=item.private_score,
-                error_message=item.error_description,
+        token: str | None = None
+        for _ in range(self.config.max_listing_pages):
+            response = await self._request(
+                "GET",
+                f"/competitions/submissions/list/{slug}",
+                params={"pageToken": token} if token else None,
             )
+            response.raise_for_status()
+            body = response.json()
+            for raw in _listing_items(response, "submissions"):
+                try:
+                    item = _SubmissionPayload.model_validate(raw)
+                except ValidationError:
+                    continue
+                if str(item.ref) != submission_id:
+                    continue
+                return Submission(
+                    id=submission_id,
+                    competition_id=slug,
+                    file_name=item.file_name or "",
+                    status=item.outcome,
+                    public_score=item.public_score,
+                    private_score=item.private_score,
+                    error_message=item.error_description,
+                )
+            token = body.get("nextPageToken") if isinstance(body, dict) else None
+            if not token:
+                break
         raise SubmissionError(slug, "Submission receipt not found", submission_id=submission_id)
 
     async def _list_data_files(self, slug: str) -> list[str]:
@@ -606,17 +696,27 @@ def _parse_competition(payload: _CompetitionPayload) -> Competition:
     reward = str(payload.reward or "")
     prize = int(re.sub(r"[^0-9]", "", reward)) if re.search(r"\d", reward) else None
     tags = frozenset(tag if isinstance(tag, str) else tag.name for tag in payload.tags)
+    slug = validate_slug(payload.ref)
     return Competition(
-        id=validate_slug(payload.ref),
-        title=payload.title[:_TITLE_LIMIT],
+        id=slug,
+        title=(payload.title or slug)[:_TITLE_LIMIT],
         description=payload.description[:_DESCRIPTION_LIMIT] if payload.description else None,
         competition_type=CompetitionType(category),
         metric=metric,
         metric_direction=metric.direction,
         deadline=payload.deadline,
         prize_pool=prize,
-        max_team_size=payload.max_team_size,
-        max_daily_submissions=payload.max_daily_submissions,
+        max_team_size=_reported_limit(payload.max_team_size, "max_team_size"),
+        max_daily_submissions=_reported_limit(
+            payload.max_daily_submissions, "max_daily_submissions"
+        ),
         tags=tags,
         url=payload.url,
     )
+
+
+def _reported_limit(value: int | None, field: str) -> int:
+    """Use a limit Kaggle reports; one it omits or zeroes keeps the model default."""
+    if value is not None and value >= 1:
+        return value
+    return int(Competition.model_fields[field].default)

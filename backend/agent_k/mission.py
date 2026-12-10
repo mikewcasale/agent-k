@@ -555,6 +555,7 @@ class MissionContext:
                 request_limit=self.settings.agent_request_limit,
                 tool_calls_limit=self.settings.agent_tool_call_limit,
             ),
+            timeout_seconds=self.settings.agent_run_timeout_seconds,
         )
 
     def _agent_model(self) -> Model | str:
@@ -953,6 +954,7 @@ async def run_agent(
     model: Model | str,
     model_settings: ModelSettings | None = None,
     usage_limits: UsageLimits | None = None,
+    timeout_seconds: float | None = None,
 ) -> OutputT:
     """Run an agent node by node, reporting its tool calls as mission events.
 
@@ -964,17 +966,49 @@ async def run_agent(
         model: Resolved model or fallback chain.
         model_settings: Per-request settings such as the provider timeout.
         usage_limits: Request and tool-call budget for the whole run.
+        timeout_seconds: Wall-clock deadline for the whole run; unbounded when unset.
 
     Returns:
         The validated agent output.
 
     Raises:
-        AgentRunError: The run exceeds its budget or the model misbehaves.
+        AgentRunError: The run exceeds its budget or deadline, or the model misbehaves.
         FallbackExceptionGroup: Every model in a fallback chain fails.
 
     Only tools named in ``AGENT_TOOL_TASKS`` are reported. Events carry bounded
-    arguments and a result summary, never prompts or full tool content.
+    arguments and a result summary, never prompts or full tool content. The
+    request limit and per-request timeout bound a run only by their product, so
+    the deadline keeps one slow advisory run from consuming its whole phase.
     """
+    try:
+        async with asyncio.timeout(timeout_seconds) as deadline:
+            return await _iterate_agent(
+                agent,
+                prompt,
+                deps=deps,
+                emitter=emitter,
+                model=model,
+                model_settings=model_settings,
+                usage_limits=usage_limits,
+            )
+    except TimeoutError as exc:
+        if not deadline.expired():
+            raise
+        raise AgentRunError(
+            f"Agent {agent.name} exceeded its {timeout_seconds:g}-second run deadline"
+        ) from exc
+
+
+async def _iterate_agent(
+    agent: Agent[DepsT, OutputT],
+    prompt: str,
+    *,
+    deps: DepsT,
+    emitter: EventEmitter,
+    model: Model | str,
+    model_settings: ModelSettings | None,
+    usage_limits: UsageLimits | None,
+) -> OutputT:
     started: dict[str, float] = {}
     async with agent.iter(
         prompt,

@@ -6,6 +6,7 @@ Licensed under the MIT License.
 
 from __future__ import annotations as _annotations
 
+import asyncio
 import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -21,6 +22,7 @@ from pydantic_ai import (
     ToolCallPart,
     ToolReturnPart,
 )
+from pydantic_ai.exceptions import AgentRunError
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.openai import OpenAIChatModel
@@ -29,6 +31,7 @@ from sklearn.datasets import load_breast_cancer, load_diabetes
 from agent_k.config import Settings
 from agent_k.datasets import discover_dataset
 from agent_k.evaluator import CandidateEngine, EvaluationResult, build_submission_spec
+from agent_k.events import AgentKEvent, EventData, EventEmitter, EventType
 from agent_k.evolution import (
     EvolutionSettings,
     _model_config,
@@ -49,6 +52,7 @@ from agent_k.mission import (
     CheckpointPayload,
     _tool_arguments,
     rank_candidates,
+    run_agent,
     summarize_tool_result,
 )
 from agent_k.models import Competition, CompetitionType, EvaluationMetric, LeaderboardEntry
@@ -100,8 +104,11 @@ def test_agent_run_budgets_are_validated_settings(monkeypatch: pytest.MonkeyPatc
     assert settings.fallback_models == ("openrouter:a/b", "openai:gpt-5.2")
     assert settings.agent_request_limit == 7
     assert settings.agent_tool_call_limit == 9
+    assert settings.agent_run_timeout_seconds == 900
     with pytest.raises(ValueError):
         Settings(_env_file=None, agent_request_limit=0)  # type: ignore[call-arg]
+    with pytest.raises(ValueError):
+        Settings(_env_file=None, agent_run_timeout_seconds=5)  # type: ignore[call-arg]
 
 
 def _competition(slug: str, *, days: int, prize: int | None = None) -> Competition:
@@ -511,3 +518,57 @@ def test_memory_tools_return_correctable_mistakes_to_the_model(tmp_path: Path) -
     assert "65536 bytes" in returned[2].model_response()
     assert returned[4].content == "Stratify folds."
     assert [path.name for path in tmp_path.iterdir()] == ["plan.md"]
+
+
+class _ClosedSink:
+    """Event sink for runs that call no reported tool, so any event is a defect."""
+
+    async def append_event(
+        self, mission_id: str, event_type: EventType, data: EventData, *, timestamp: datetime
+    ) -> AgentKEvent:
+        raise AssertionError(f"unexpected {event_type} event for {mission_id}")
+
+
+async def test_agent_run_deadline_is_reported_as_a_run_failure() -> None:
+    async def stalled(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        await asyncio.sleep(60)
+        return ModelResponse(parts=[TextPart("late")])
+
+    def prompt_reply(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart("done")])
+
+    def provider_timeout(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        raise TimeoutError("provider socket timed out")
+
+    agent = Agent(model=None, name="advisor")
+    emitter = EventEmitter("mission", _ClosedSink())
+
+    with pytest.raises(AgentRunError, match="advisor exceeded its 0.05-second run deadline"):
+        await run_agent(
+            agent,
+            "Advise.",
+            deps=None,
+            emitter=emitter,
+            model=FunctionModel(stalled),
+            timeout_seconds=0.05,
+        )
+    with pytest.raises(TimeoutError, match="provider socket"):
+        await run_agent(
+            agent,
+            "Advise.",
+            deps=None,
+            emitter=emitter,
+            model=FunctionModel(provider_timeout),
+            timeout_seconds=30,
+        )
+    assert (
+        await run_agent(
+            agent,
+            "Advise.",
+            deps=None,
+            emitter=emitter,
+            model=FunctionModel(prompt_reply),
+            timeout_seconds=30,
+        )
+        == "done"
+    )

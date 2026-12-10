@@ -32,6 +32,8 @@ class Settings(BaseSettings):
     agent_request_limit: int = Field(default=20, ge=1, le=200)
     agent_tool_call_limit: int = Field(default=40, ge=1, le=400)
     agent_request_timeout_seconds: int = Field(default=180, ge=5, le=3600)
+    agent_run_timeout_seconds: int = Field(default=900, ge=30, le=86_400)
+    """Wall-clock deadline for one whole agent run, across all of its requests."""
     database_url: SecretStr | None = None
     s3_bucket: str | None = None
     s3_region: str = "us-east-1"

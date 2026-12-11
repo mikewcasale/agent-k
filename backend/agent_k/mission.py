@@ -58,6 +58,7 @@ from .evolution import (
     EvolutionSettings,
     checkpoint_scores,
     evaluate_program,
+    evaluate_with_feedback,
     run_evolution,
     search_budget,
     validate_model_specs,
@@ -166,6 +167,8 @@ class MissionState(BaseModel):
     training_hints: tuple[str, ...] = ()
     baseline_spec: CandidateSpec | None = None
     baseline: EvaluationResult | None = None
+    baseline_feedback: str | None = None
+    """Training evidence reported by the candidate evolution starts from."""
     reference_baseline: EvaluationResult | None = None
     reference_spec: CandidateSpec | None = None
     baselines: list[EvaluationResult] = Field(default_factory=list)
@@ -349,9 +352,9 @@ class MissionContext:
         write_seed_program(program)
         context = self._evaluation_context(state, spec)
         phase_started = time.monotonic()
-        score = await asyncio.to_thread(evaluate_program, program, context)
+        score, feedback = await asyncio.to_thread(evaluate_with_feedback, program, context)
         elapsed = time.monotonic() - phase_started
-        state.baseline, state.baseline_spec = score, spec
+        state.baseline, state.baseline_spec, state.baseline_feedback = score, spec, feedback
         state.reference_baseline, state.reference_spec = score, spec
         state.baselines.append(score)
         state.selected_program = str(program)
@@ -391,6 +394,7 @@ class MissionContext:
             minimum_improvements=state.criteria.min_improvements_required,
             model_specs=state.criteria.evolution_models or (self.settings.model,),
             guidance=_evolution_guidance(state),
+            baseline_feedback=state.baseline_feedback,
             parallel_evaluations=self.settings.evaluation_parallelism,
             evaluation_timeout_seconds=self.settings.evaluation_timeout_seconds,
             request_timeout_seconds=self.settings.agent_request_timeout_seconds,
@@ -640,8 +644,8 @@ class MissionContext:
             hyperparameters={**parameters, **_RESAMPLED_LIGHTGBM},
         )
         try:
-            result = await asyncio.to_thread(
-                evaluate_program, program, self._evaluation_context(state, spec)
+            result, feedback = await asyncio.to_thread(
+                evaluate_with_feedback, program, self._evaluation_context(state, spec)
             )
         except (ValueError, OSError) as exc:
             await self.emitter.emit(
@@ -666,7 +670,7 @@ class MissionContext:
             },
         )
         if selected:
-            state.baseline, state.baseline_spec = result, spec
+            state.baseline, state.baseline_spec, state.baseline_feedback = result, spec, feedback
 
     async def _kumo_challenger(self, state: MissionState, program: Path) -> None:
         _, splits = _dataset(state)
@@ -702,8 +706,8 @@ class MissionContext:
             offline_assets=assets,
         )
         try:
-            result = await asyncio.to_thread(
-                evaluate_program, program, self._evaluation_context(state, spec)
+            result, feedback = await asyncio.to_thread(
+                evaluate_with_feedback, program, self._evaluation_context(state, spec)
             )
         except (ValueError, RuntimeError, FileNotFoundError) as exc:
             await self.emitter.emit(
@@ -717,7 +721,7 @@ class MissionContext:
             return
         state.baselines.append(result)
         if state.baseline is not None and _better(result, state.baseline):
-            state.baseline, state.baseline_spec = result, spec
+            state.baseline, state.baseline_spec, state.baseline_feedback = result, spec, feedback
 
     def _offline_assets(self, engine: CandidateEngine, input_root: Path) -> dict[str, str]:
         sources = {
@@ -877,6 +881,7 @@ class MissionContext:
             state.baselines.append(result)
             if _better(result, state.baseline):
                 state.baseline = result
+                state.baseline_feedback = None
                 state.selected_program = str(program)
         state.legacy_program_code = None
 

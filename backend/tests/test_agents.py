@@ -30,7 +30,13 @@ from sklearn.datasets import load_breast_cancer, load_diabetes
 
 from agent_k.config import Settings
 from agent_k.datasets import discover_dataset
-from agent_k.evaluator import CandidateEngine, EvaluationResult, build_submission_spec
+from agent_k.evaluator import (
+    CandidateEngine,
+    CandidateResult,
+    CandidateStatus,
+    EvaluationResult,
+    build_submission_spec,
+)
 from agent_k.events import AgentKEvent, EventData, EventEmitter, EventType
 from agent_k.evolution import (
     EvolutionSettings,
@@ -40,6 +46,7 @@ from agent_k.evolution import (
     search_budget,
     search_fitness,
     search_shape,
+    training_feedback,
     validate_model_specs,
     verification_order,
 )
@@ -59,6 +66,7 @@ from agent_k.mission import (
 )
 from agent_k.models import Competition, CompetitionType, EvaluationMetric, LeaderboardEntry
 from agent_k.providers import resolve_model
+from agent_k.sandbox import SandboxLimits
 from agent_k.scientist import (
     _normalize_url,
     profile_report,
@@ -337,9 +345,56 @@ def test_evolution_prompt_states_objective_contract_and_labeled_guidance(tmp_pat
     assert "Unverified research suggestions" in message
     assert "(1) Try monotone constraints." in message
     assert "idea 10" not in message
-    assert "Unverified" not in build_system_message(
+    unguided = build_system_message(
         spec, baseline, EvolutionSettings(model_specs=("devstral:local",))
     )
+    assert "Unverified" not in unguided and "Budget:" not in unguided
+    budgeted = build_system_message(
+        spec,
+        baseline,
+        settings,
+        limits=SandboxLimits(cpus=4, memory_bytes=6 * 1024**3, wall_seconds=600),
+    )
+    assert "within 600 seconds on 4 CPU with 6 GiB of memory" in budgeted
+    assert budgeted.index("Budget:") < budgeted.index("Contract:")
+    assert "already sets these hyperparameters" not in budgeted
+    seeded = build_system_message(
+        spec.model_copy(update={"hyperparameters": {"n_estimators": 1000, "folds": 5}}),
+        baseline,
+        EvolutionSettings(
+            model_specs=("devstral:local",), baseline_feedback="Ran 12.0 of 600 seconds allowed"
+        ),
+    )
+    assert 'may override: {"folds":5,"n_estimators":1000}' in seeded
+    assert "Baseline training evidence. Ran 12.0 of 600 seconds allowed" in seeded
+
+
+def test_training_feedback_states_runtime_and_bounds_candidate_diagnostics() -> None:
+    result = CandidateResult(
+        candidate_id="candidate",
+        status=CandidateStatus.SUCCEEDED,
+        predictions_path="predictions.csv",
+        predictions_sha256="0" * 64,
+        row_count=92,
+        duration_seconds=300.0,
+        diagnostics={
+            "best_iterations": [41, 1000],
+            "feature_gain_shares": {"bmi": 0.21, "s5": 0.4},
+            "noise": "x" * 10_000,
+            "folds": 5,
+        },
+    )
+
+    feedback = training_feedback(result, SandboxLimits(cpus=2, wall_seconds=1200))
+
+    assert feedback.startswith("Ran 300.0 of 1200 seconds allowed (25%) on 2 CPU.")
+    assert "not verified" in feedback
+    assert "best_iterations: [41,1000]" in feedback
+    assert 'feature_gain_shares: {"bmi":0.21,"s5":0.4}' in feedback
+    # One oversized entry is dropped without hiding the smaller ones after it.
+    assert "folds: 5" in feedback and "noise" not in feedback
+    assert feedback.endswith("1 longer diagnostics omitted")
+    assert len(feedback) < 4200
 
 
 def test_unreachable_evolution_models_fail_before_the_mission_starts(

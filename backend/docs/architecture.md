@@ -114,7 +114,8 @@ Each mutation request carries an explicit timeout, retry count, and output-token
 The mutation prompt states the resources one candidate container receives, the hyperparameters the
 starting spec already sets, and the training evidence the baseline reported. Each scored candidate
 returns its running time against the evaluation limit and its diagnostics to the mutations made
-from it, bounded to a fixed size and labeled as unverified.
+from it, bounded to a fixed size and labeled as unverified. The directory an evaluation ran in is
+removed once its predictions are scored or the run fails.
 
 Custom regression objectives start boosting from a constant computed on the training target: the
 mean for squared losses, the median for pseudo-Huber and smooth L1, and the configured quantile for

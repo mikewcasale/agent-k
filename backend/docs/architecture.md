@@ -61,6 +61,10 @@ A custom objective starts boosting from a constant measured on the rows it is fi
 class-prior log-odds for classification and a location estimate for regression. LightGBM starts
 custom objectives at zero otherwise, which spends the first trees relearning the base rate.
 
+Every LightGBM candidate reports how it trained: the round at which each early-stopped model
+scored best, that model's held-out score, and the twenty features that carried the most split gain,
+as shares. These diagnostics are written by candidate code and never affect fitness.
+
 Feature columns are encoded before training. Date and timestamp columns, including text that
 consistently parses as dates with a four-digit year, become numeric calendar parts: elapsed days,
 year, month, day, weekday, and hour, omitting any part that never varies. Other text columns stay

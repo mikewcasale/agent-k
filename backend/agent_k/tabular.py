@@ -13,6 +13,7 @@ import os
 import time
 import warnings
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final, Literal, cast
 
@@ -51,6 +52,9 @@ _KUMO_REPOSITORY: Final[str] = "nvidia/Kumo-Tabular"
 _KUMO_REVISION: Final[str] = "v1.0.1"
 
 _HOLDOUT_FRACTION: Final[float] = 0.15
+_REPORTED_FEATURES: Final[int] = 20
+"""Most features, by share of split gain, a candidate reports back to the search."""
+
 _THRESHOLD_GRID: Final[int] = 99
 _THRESHOLD_WINDOW: Final[int] = 9
 _THRESHOLD_NOISE: Final[float] = 0.5
@@ -150,6 +154,56 @@ type _Predict = Callable[[lgb.LGBMModel, _Offset, pd.DataFrame], np.ndarray[Any,
 type _EvalMetric = (
     str | Callable[[np.ndarray[Any, Any], np.ndarray[Any, Any]], tuple[str, float, bool]]
 )
+
+
+@dataclass
+class _FitRecord:
+    """Training evidence gathered while an ensemble is fitted, for search feedback."""
+
+    best_iterations: list[int] = field(default_factory=list)
+    """Round at which each early-stopped model scored best on its held-out rows."""
+
+    holdout_metric: str | None = None
+    """Name of the metric early stopping read; log-space when the target is transformed."""
+
+    holdout_scores: list[float] = field(default_factory=list)
+    """Best held-out value of that metric for each early-stopped model."""
+
+    gain: dict[str, float] = field(default_factory=dict)
+    """Split gain accumulated per model feature across every predicting model."""
+
+    def observe_stopping(self, model: lgb.LGBMModel) -> int:
+        """Record where one model stopped and return its best round."""
+        best = int(model.best_iteration_ or model.n_estimators_)
+        self.best_iterations.append(best)
+        for name, score in next(iter(model.best_score_.values()), {}).items():
+            self.holdout_metric = str(name)
+            self.holdout_scores.append(float(score))
+        return best
+
+    def observe_gain(self, model: lgb.LGBMModel) -> None:
+        """Add one predicting model's split gain, normalized so models weigh equally."""
+        booster = model.booster_
+        gains = np.asarray(booster.feature_importance(importance_type="gain"), dtype=np.float64)
+        total = float(gains.sum())
+        if not np.isfinite(total) or total <= 0.0:
+            return
+        for name, gain in zip(booster.feature_name(), gains / total, strict=True):
+            self.gain[name] = self.gain.get(name, 0.0) + float(gain)
+
+    def diagnostics(self) -> dict[str, JsonValue]:
+        """Summarize the evidence as bounded, JSON-ready candidate diagnostics."""
+        total = sum(self.gain.values())
+        ranked = sorted(self.gain.items(), key=lambda item: (-item[1], item[0]))
+        return {
+            "best_iterations": cast("list[JsonValue]", self.best_iterations),
+            "holdout_metric": self.holdout_metric,
+            "holdout_scores": [float(f"{score:.6g}") for score in self.holdout_scores],
+            "feature_gain_shares": {
+                name: round(gain / total, 4) for name, gain in ranked[:_REPORTED_FEATURES]
+            },
+            "unused_feature_count": sum(gain <= 0.0 for gain in self.gain.values()),
+        }
 
 
 class _KumoConfig(BaseModel):
@@ -295,7 +349,7 @@ def _lightgbm_prediction_frame(
         supplied_predict,
     )
     parameters, loss, plan = _lightgbm_parameters(spec)
-    best_iterations: list[int] = []
+    record = _FitRecord()
     outputs: dict[str, np.ndarray[Any, Any]] = {}
     threshold: float | None = None
     if spec.problem_type.task is TaskKind.CLASSIFICATION:
@@ -313,7 +367,7 @@ def _lightgbm_prediction_frame(
             parameters,
             loss,
             plan,
-            best_iterations,
+            record,
         )
     else:
         if plan.class_weight != "none":
@@ -329,7 +383,7 @@ def _lightgbm_prediction_frame(
             parameters,
             loss,
             plan,
-            best_iterations,
+            record,
         )
     columns = prediction_columns(spec.metric_id, spec.target_columns, spec.class_labels)
     prediction_frame = pd.DataFrame({column: outputs[column] for column in columns})
@@ -340,9 +394,9 @@ def _lightgbm_prediction_frame(
         "decision_threshold": threshold,
         "early_stopping_rounds": plan.early_stopping_rounds,
         "target_transform": plan.target_transform,
-        "best_iterations": cast("list[JsonValue]", best_iterations),
         "supplied_feature_count": len(spec.feature_columns),
         "model_feature_count": train_features.shape[1],
+        **record.diagnostics(),
     }
     return prediction_frame, len(categorical), loss, training
 
@@ -722,7 +776,7 @@ def _fit_lightgbm_classifier(
     parameters: dict[str, Any],
     loss: LossSpec | None,
     plan: _TrainingPlan,
-    best_iterations: list[int],
+    record: _FitRecord,
 ) -> tuple[dict[str, np.ndarray[Any, Any]], float | None]:
     labels = spec.class_labels
     tuned = plan.decision_threshold == "tuned"
@@ -776,7 +830,7 @@ def _fit_lightgbm_classifier(
         plan,
         metric,
         predict_probabilities,
-        best_iterations,
+        record,
         seed=spec.seed,
         strata=encoded,
         weights=weights,
@@ -807,7 +861,7 @@ def _fit_lightgbm_regressors(
     parameters: dict[str, Any],
     loss: LossSpec | None,
     plan: _TrainingPlan,
-    best_iterations: list[int],
+    record: _FitRecord,
 ) -> dict[str, np.ndarray[Any, Any]]:
     if loss is not None:
         parameters["objective"] = build_lightgbm_objective(loss)
@@ -833,7 +887,7 @@ def _fit_lightgbm_regressors(
             plan,
             metric,
             lambda model, offset, rows: np.asarray(model.predict(rows), dtype=np.float64) + offset,
-            best_iterations,
+            record,
             seed=spec.seed,
             center=_regression_center(loss),
         )
@@ -886,7 +940,7 @@ def _fit_lightgbm_ensemble(
     plan: _TrainingPlan,
     metric: _EvalMetric,
     predict: _Predict,
-    best_iterations: list[int],
+    record: _FitRecord,
     *,
     seed: int,
     strata: np.ndarray[Any, Any] | None = None,
@@ -937,11 +991,11 @@ def _fit_lightgbm_ensemble(
             stopping = holdout_rows is not None and plan.early_stopping_rounds > 0
             offset = fit(model, fit_rows, holdout_rows if stopping else None)
             if stopping:
-                best = int(model.best_iteration_ or model.n_estimators_)
-                best_iterations.append(best)
+                best = record.observe_stopping(model)
                 if plan.folds == 1:
                     model = build({**randomness, "n_estimators": best})
                     offset = fit(model, everything, None)
+            record.observe_gain(model)
             predictions.append(predict(model, offset, unlabeled))
             if hold_out and plan.folds > 1 and holdout_rows is not None:
                 output = predict(model, offset, train.iloc[holdout_rows])

@@ -685,3 +685,34 @@ def test_resampled_challenger_runs_and_beats_the_plain_baseline_on_real_wine(
     assert isinstance(best_iterations, list) and len(best_iterations) == 5
     assert all(50 < int(iteration) < 1000 for iteration in best_iterations)
     assert resampled < plain
+
+
+def test_candidates_report_where_training_stopped_and_which_features_carried_gain(
+    tmp_path: Path,
+) -> None:
+    frame = load_wine(as_frame=True).frame.sample(frac=1.0, random_state=0)
+    features = set(frame.columns) - {"target"}
+
+    _, plain, _ = _score(tmp_path, "plain", frame, MetricId.LOG_LOSS, {})
+    _, resampled, _ = _score(
+        tmp_path,
+        "resampled",
+        frame,
+        MetricId.LOG_LOSS,
+        {"loss": {"loss_id": "multiclass_log_loss"}, **_RESAMPLED_LIGHTGBM},
+    )
+
+    # A single fixed-length fit holds nothing out, so it reports gain shares only.
+    assert plain["holdout_metric"] is None and plain["holdout_scores"] == []
+    for diagnostics in (plain, resampled):
+        shares = cast("dict[str, float]", diagnostics["feature_gain_shares"])
+        assert set(shares) <= features
+        assert list(shares.values()) == sorted(shares.values(), reverse=True)
+        assert sum(shares.values()) == pytest.approx(1.0, abs=1e-2)
+        assert diagnostics["unused_feature_count"] == len(features) - len(
+            [share for share in shares.values() if share > 0.0]
+        )
+    scores = cast("list[float]", resampled["holdout_scores"])
+    assert resampled["holdout_metric"] == "log_loss"
+    assert len(scores) == len(cast("list[int]", resampled["best_iterations"])) == 5
+    assert all(0.0 <= score < 1.0 for score in scores)

@@ -61,6 +61,12 @@ A custom objective starts boosting from a constant measured on the rows it is fi
 class-prior log-odds for classification and a location estimate for regression. LightGBM starts
 custom objectives at zero otherwise, which spends the first trees relearning the base rate.
 
+Two estimator hyperparameters fit a linear model in each leaf: `linear_tree` and its
+regularization `linear_lambda`. They are an option for the search to test, not a default. On
+scikit-learn's diabetes, breast cancer, and wine tables, a regularized linear leaf changed the
+cross-validated candidate's held-out score by a few percent in either direction, and an
+unregularized one was clearly worse on small tables.
+
 Every LightGBM candidate reports how it trained: the round at which each early-stopped model
 scored best, that model's held-out score, and the twenty features that carried the most split gain,
 as shares. These diagnostics are written by candidate code and never affect fitness.

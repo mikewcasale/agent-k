@@ -84,6 +84,8 @@ _LIGHTGBM_PARAMETERS: Final[frozenset[str]] = frozenset(
         "extra_trees",
         "folds",
         "learning_rate",
+        "linear_lambda",
+        "linear_tree",
         "max_bin",
         "max_cat_to_onehot",
         "max_depth",
@@ -268,6 +270,9 @@ def describe_hyperparameters(engine: CandidateEngine) -> str:
     estimator = sorted(_LIGHTGBM_PARAMETERS - set(_TrainingPlan.model_fields))
     return (
         f"LightGBM estimator hyperparameters: {', '.join(estimator)}. "
+        "linear_tree=true fits a linear model in each leaf, which can help smooth numeric "
+        "relationships; set linear_lambda (for example 1.0) with it, because "
+        "unregularized leaves overfit small tables. "
         f"Training-only resampling (JSON schema): {hyperparameter_schema(_TrainingPlan)}; "
         "folds >= 2 averages one model per fold, early_stopping_rounds > 0 stops on "
         "held-out training rows, seeds >= 2 repeats the whole fit under that many "

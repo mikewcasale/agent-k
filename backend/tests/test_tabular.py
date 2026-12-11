@@ -642,6 +642,8 @@ def test_lightgbm_contract_names_every_accepted_hyperparameter() -> None:
         "class_weight",
         "decision_threshold",
         "colsample_bynode",
+        "linear_tree",
+        "linear_lambda",
         "target_transform",
         "smooth_quantile",
         "min_hessian",
@@ -716,3 +718,23 @@ def test_candidates_report_where_training_stopped_and_which_features_carried_gai
     assert resampled["holdout_metric"] == "log_loss"
     assert len(scores) == len(cast("list[int]", resampled["best_iterations"])) == 5
     assert all(0.0 <= score < 1.0 for score in scores)
+
+
+def test_linear_leaves_train_under_a_custom_objective_on_real_diabetes(tmp_path: Path) -> None:
+    frame = load_diabetes(as_frame=True).frame.sample(frac=1.0, random_state=0)
+    resampled: dict[str, object] = {"loss": {"loss_id": "squared_error"}, **_RESAMPLED_LIGHTGBM}
+
+    constant, _, constant_predictions = _score(
+        tmp_path, "constant", frame, MetricId.RMSE, resampled
+    )
+    linear, _, linear_predictions = _score(
+        tmp_path,
+        "linear",
+        frame,
+        MetricId.RMSE,
+        {**resampled, "linear_tree": True, "linear_lambda": 1.0},
+    )
+
+    # Linear leaves are an option to test, not a default: the gain here is within noise.
+    assert not np.allclose(constant_predictions["target"], linear_predictions["target"])
+    assert linear == pytest.approx(constant, rel=0.05)

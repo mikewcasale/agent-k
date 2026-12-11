@@ -690,7 +690,12 @@ def validate_model_specs(specs: Sequence[str]) -> None:
 def _execute_program(
     program_path: Path, context: EvolutionContext
 ) -> tuple[CandidateResult, EvaluationResult]:
-    """Run one candidate and return its own result metadata beside the trusted score."""
+    """Run one candidate and return its own result metadata beside the trusted score.
+
+    The run directory holds links to the split and the candidate's output. It is
+    removed once the predictions are scored, or the run fails, so a long search
+    keeps no artifacts beyond the programs and scores OpenEvolve records.
+    """
     code_hash = hashlib.sha256(
         program_path.read_bytes() + context.spec.model_dump_json().encode(),
     ).hexdigest()
@@ -698,7 +703,10 @@ def _execute_program(
     input_root = run_root / "input"
     output_root = run_root / "output"
     run_root.mkdir(parents=True, mode=0o700)
-    return _run_and_score(program_path, context, code_hash, input_root, output_root)
+    try:
+        return _run_and_score(program_path, context, code_hash, input_root, output_root)
+    finally:
+        shutil.rmtree(run_root, ignore_errors=True)
 
 
 def _run_and_score(

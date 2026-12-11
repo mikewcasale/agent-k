@@ -35,14 +35,18 @@ from agent_k.evaluator import (
     CandidateResult,
     CandidateStatus,
     EvaluationResult,
+    build_candidate_spec,
     build_submission_spec,
+    materialize_trusted_splits,
 )
 from agent_k.events import AgentKEvent, EventData, EventEmitter, EventType
 from agent_k.evolution import (
+    EvolutionContext,
     EvolutionSettings,
     _model_config,
     build_system_message,
     checkpoint_scores,
+    evaluate_program,
     search_budget,
     search_fitness,
     search_shape,
@@ -395,6 +399,39 @@ def test_training_feedback_states_runtime_and_bounds_candidate_diagnostics() -> 
     assert "folds: 5" in feedback and "noise" not in feedback
     assert feedback.endswith("1 longer diagnostics omitted")
     assert len(feedback) < 4200
+
+
+def test_failed_evaluation_leaves_no_run_directory_behind(tmp_path: Path) -> None:
+    root = tmp_path / "dataset"
+    root.mkdir()
+    frame = load_diabetes(as_frame=True).frame
+    frame.insert(0, "row_id", [f"row-{index}" for index in range(len(frame))])
+    frame.iloc[:350].to_csv(root / "train.csv", index=False)
+    frame.iloc[350:].drop(columns="target").to_csv(root / "test.csv", index=False)
+    frame.iloc[350:][["row_id", "target"]].to_csv(root / "sample_submission.csv", index=False)
+    splits = materialize_trusted_splits(
+        discover_dataset(root, metric_id="rmse"), root, tmp_path / "inputs", tmp_path / "trusted"
+    )
+    context = EvolutionContext(
+        split=splits.validation,
+        spec=build_candidate_spec(
+            splits.validation,
+            candidate_id="baseline",
+            engine=CandidateEngine.LIGHTGBM,
+            metric_id=MetricId.RMSE,
+        ),
+        image="registry.invalid/agent-k@sha256:" + "0" * 64,
+        workdir=str(tmp_path / "evolution"),
+    )
+    program = tmp_path / "program.py"
+    program.write_text("raise SystemExit(1)\n", encoding="utf-8")
+
+    # The image cannot be pulled, so the run fails whether or not Docker is present.
+    with pytest.raises((ValueError, OSError, RuntimeError)):
+        evaluate_program(program, context)
+
+    assert list((tmp_path / "evolution" / "evaluations").iterdir()) == []
+    assert (Path(splits.validation.candidate_input_root) / "train.csv").is_file()
 
 
 def test_unreachable_evolution_models_fail_before_the_mission_starts(

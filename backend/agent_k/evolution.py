@@ -42,12 +42,14 @@ __all__ = (
     "checkpoint_scores",
     "evaluate",
     "evaluate_program",
+    "evaluate_with_feedback",
     "evaluate_stage1",
     "evaluate_stage2",
     "run_evolution",
     "search_budget",
     "search_fitness",
     "search_shape",
+    "training_feedback",
     "validate_model_specs",
     "verification_order",
     "write_seed_program",
@@ -56,6 +58,7 @@ __all__ = (
 _CONTEXT_ENVIRONMENT = "AGENT_K_EVOLUTION_CONTEXT"
 _GUIDANCE_ITEMS: Final[int] = 12
 _GUIDANCE_CHARACTERS: Final[int] = 600
+_FEEDBACK_CHARACTERS: Final[int] = 4000
 _MAX_ISLANDS: Final[int] = 5
 _ITERATIONS_PER_ISLAND: Final[int] = 20
 _MIN_MIGRATION_INTERVAL: Final[int] = 3
@@ -83,6 +86,8 @@ class EvolutionSettings(BaseModel):
     """Advisory research recommendations; never treated as measured evidence."""
     search_seconds: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     """Wall-clock budget for the native search; unbounded when unset."""
+    baseline_feedback: str | None = None
+    """Training evidence the baseline candidate reported; advisory and unverified."""
 
 
 class EvolutionContext(BaseModel):
@@ -192,6 +197,8 @@ def build_system_message(
     spec: CandidateSpec,
     baseline: EvaluationResult,
     settings: EvolutionSettings,
+    *,
+    limits: SandboxLimits | None = None,
 ) -> str:
     """Compose the mutation prompt from the candidate contract and advisory research.
 
@@ -199,10 +206,11 @@ def build_system_message(
         spec: Validation candidate contract whose engine and problem stay fixed.
         baseline: Trusted validation score the search must beat.
         settings: Search settings carrying bounded research guidance.
+        limits: Resources one candidate container receives, stated as a budget.
 
     Returns:
-        Instructions naming the measured objective, the accepted hyperparameters,
-        and research recommendations labeled as unverified.
+        Instructions naming the measured objective, the resource budget, the
+        accepted hyperparameters, and research recommendations labeled as unverified.
     """
     direction = "higher" if baseline.direction is MetricDirection.MAXIMIZE else "lower"
     sections = [
@@ -221,6 +229,25 @@ def build_system_message(
         "names outside the accepted set fail validation and score as invalid. "
         + _hyperparameter_contract(spec.engine, spec.problem_type.modality),
     ]
+    if spec.hyperparameters:
+        sections.append(
+            "The spec already sets these hyperparameters, which the baseline score reflects "
+            "and the program may override: "
+            + json.dumps(spec.hyperparameters, separators=(",", ":"), sort_keys=True)[
+                :_FEEDBACK_CHARACTERS
+            ]
+        )
+    if settings.baseline_feedback:
+        sections.append("Baseline training evidence. " + settings.baseline_feedback)
+    if limits is not None:
+        sections.insert(
+            2,
+            f"Budget: one evaluation must finish within {limits.wall_seconds:g} seconds on "
+            f"{limits.cpus:g} CPU with {limits.memory_bytes / 1024**3:.3g} GiB of memory; a "
+            "candidate that exceeds either limit scores as invalid. Each scored candidate "
+            "reports its running time and training diagnostics, so spend spare time on "
+            "folds, seeds, or trees only while it fits.",
+        )
     guidance = [
         " ".join(item.split())[:_GUIDANCE_CHARACTERS]
         for item in settings.guidance[:_GUIDANCE_ITEMS]
@@ -251,62 +278,61 @@ def evaluate_program(program_path: Path, context: EvolutionContext) -> Evaluatio
     Hidden labels remain on the host. Candidate stdout and claimed scores never
     determine the returned fitness.
     """
-    code_hash = hashlib.sha256(
-        program_path.read_bytes() + context.spec.model_dump_json().encode(),
-    ).hexdigest()
-    run_root = Path(context.workdir) / "evaluations" / f"{code_hash[:16]}-{uuid.uuid4().hex}"
-    input_root = run_root / "input"
-    output_root = run_root / "output"
-    run_root.mkdir(parents=True, mode=0o700)
-    shutil.copytree(context.split.candidate_input_root, input_root, copy_function=os.link)
-    output_root.mkdir()
-    spec = CandidateSpec.model_validate_json(
-        json.dumps(
-            {
-                **context.spec.model_dump(mode="json"),
-                "candidate_id": code_hash,
-            }
-        )
-    )
-    (input_root / "spec.json").write_text(spec.model_dump_json(), encoding="utf-8")
-    outcome = run_candidate_sandbox_sync(
-        SandboxRequest(
-            image=context.image,
-            input_root=input_root,
-            output_root=output_root,
-            candidate_program=program_path,
-            limits=context.limits,
-            gpu_devices=context.gpu_devices,
-        ),
-    )
-    if (
-        outcome.exit_code
-        or outcome.timed_out
-        or outcome.oom_killed
-        or outcome.output_limit_exceeded
-    ):
-        raise ValueError(
-            f"Candidate failed: exit={outcome.exit_code}, timeout={outcome.timed_out}, "
-            f"oom={outcome.oom_killed}, output_limit={outcome.output_limit_exceeded}; "
-            f"stderr={outcome.stderr[-4000:]}",
-        )
-    result_path = output_root / "result.json"
-    if result_path.is_symlink() or result_path.stat().st_size > 1_000_000:
-        raise ValueError("Invalid candidate result metadata")
-    result = CandidateResult.model_validate_json(result_path.read_bytes())
-    if result.candidate_id != spec.candidate_id:
-        raise ValueError("Candidate result identity does not match the evaluated program")
-    return evaluate_candidate(
-        EvaluationRequest(
-            candidate_result=result,
-            metric_id=spec.metric_id,
-            prediction_root=str(output_root),
-            trusted_labels_path=context.split.trusted_labels_path,
-            id_columns=spec.id_columns,
-            target_columns=spec.target_columns,
-            class_labels=spec.class_labels,
-        ),
-    )
+    return _execute_program(program_path, context)[1]
+
+
+def evaluate_with_feedback(
+    program_path: Path, context: EvolutionContext
+) -> tuple[EvaluationResult, str]:
+    """Score a candidate as ``evaluate_program`` does and describe how it trained.
+
+    Args:
+        program_path: Candidate Python file mounted read-only into the container.
+        context: Trusted split, prediction contract, immutable image, and runtime limits.
+
+    Returns:
+        The host-computed score and the candidate's own training feedback, which
+        seeds the search with evidence about the baseline it starts from.
+
+    Raises:
+        ValueError: Candidate execution fails or its output violates the contract.
+        OSError: Required candidate inputs or result artifacts cannot be read.
+    """
+    candidate, result = _execute_program(program_path, context)
+    return result, training_feedback(candidate, context.limits)
+
+
+def training_feedback(result: CandidateResult, limits: SandboxLimits) -> str:
+    """Describe how a scored candidate trained, for the next mutation prompt.
+
+    Args:
+        result: Result metadata the candidate wrote inside its container.
+        limits: Resources the candidate's container was given.
+
+    Returns:
+        The running time against the evaluation limit, then as many diagnostics
+        as fit a fixed character budget, labeled as reported by the candidate.
+
+    The text is advisory. It comes from candidate code, so it never contributes
+    to fitness, which is computed on the host from the predictions alone.
+    """
+    share = result.duration_seconds / limits.wall_seconds
+    lines = [
+        f"Ran {result.duration_seconds:.1f} of {limits.wall_seconds:g} seconds allowed "
+        f"({share:.0%}) on {limits.cpus:g} CPU. Reported by the candidate, not verified:"
+    ]
+    used = len(lines[0])
+    omitted = 0
+    for name, value in result.diagnostics.items():
+        line = f"{name}: {json.dumps(value, separators=(',', ':'))}"
+        if used + len(line) > _FEEDBACK_CHARACTERS:
+            omitted += 1
+            continue
+        lines.append(line)
+        used += len(line)
+    if omitted:
+        lines.append(f"{omitted} longer diagnostics omitted")
+    return "\n".join(lines)
 
 
 def evaluate_stage1(program_path: str) -> dict[str, float]:
@@ -332,7 +358,7 @@ def evaluate(program_path: str) -> NativeEvaluationResult:
         context = EvolutionContext.model_validate_json(
             Path(os.environ[_CONTEXT_ENVIRONMENT]).read_bytes(),
         )
-        result = evaluate_program(Path(program_path), context)
+        candidate, result = _execute_program(Path(program_path), context)
         return NativeEvaluationResult(
             metrics={
                 "combined_score": search_fitness(
@@ -343,7 +369,10 @@ def evaluate(program_path: str) -> NativeEvaluationResult:
                 "full_evaluation": 1.0,
                 "rows": float(result.row_count),
             },
-            artifacts={"validation": result.model_dump_json()},
+            artifacts={
+                "validation": result.model_dump_json(),
+                "training": training_feedback(candidate, context.limits),
+            },
         )
     except Exception as exc:
         # Invalid, incomplete, timed-out, and failed runs cannot outrank a full result.
@@ -415,7 +444,9 @@ async def run_evolution(
         settings.iterations
     )
     config.llm.models = [_model_config(spec, settings) for spec in settings.model_specs]
-    config.prompt.system_message = build_system_message(context.spec, baseline, settings)
+    config.prompt.system_message = build_system_message(
+        context.spec, baseline, settings, limits=context.limits
+    )
     evolver = OpenEvolve(
         initial_program_path=str(initial_program),
         evaluation_file=str(evaluator_file),
@@ -654,6 +685,78 @@ def validate_model_specs(specs: Sequence[str]) -> None:
             raise ValueError(
                 f"Evolution model {spec!r} requires the {exc.args[0]} environment variable"
             ) from exc
+
+
+def _execute_program(
+    program_path: Path, context: EvolutionContext
+) -> tuple[CandidateResult, EvaluationResult]:
+    """Run one candidate and return its own result metadata beside the trusted score."""
+    code_hash = hashlib.sha256(
+        program_path.read_bytes() + context.spec.model_dump_json().encode(),
+    ).hexdigest()
+    run_root = Path(context.workdir) / "evaluations" / f"{code_hash[:16]}-{uuid.uuid4().hex}"
+    input_root = run_root / "input"
+    output_root = run_root / "output"
+    run_root.mkdir(parents=True, mode=0o700)
+    return _run_and_score(program_path, context, code_hash, input_root, output_root)
+
+
+def _run_and_score(
+    program_path: Path,
+    context: EvolutionContext,
+    code_hash: str,
+    input_root: Path,
+    output_root: Path,
+) -> tuple[CandidateResult, EvaluationResult]:
+    shutil.copytree(context.split.candidate_input_root, input_root, copy_function=os.link)
+    output_root.mkdir()
+    spec = CandidateSpec.model_validate_json(
+        json.dumps(
+            {
+                **context.spec.model_dump(mode="json"),
+                "candidate_id": code_hash,
+            }
+        )
+    )
+    (input_root / "spec.json").write_text(spec.model_dump_json(), encoding="utf-8")
+    outcome = run_candidate_sandbox_sync(
+        SandboxRequest(
+            image=context.image,
+            input_root=input_root,
+            output_root=output_root,
+            candidate_program=program_path,
+            limits=context.limits,
+            gpu_devices=context.gpu_devices,
+        ),
+    )
+    if (
+        outcome.exit_code
+        or outcome.timed_out
+        or outcome.oom_killed
+        or outcome.output_limit_exceeded
+    ):
+        raise ValueError(
+            f"Candidate failed: exit={outcome.exit_code}, timeout={outcome.timed_out}, "
+            f"oom={outcome.oom_killed}, output_limit={outcome.output_limit_exceeded}; "
+            f"stderr={outcome.stderr[-4000:]}",
+        )
+    result_path = output_root / "result.json"
+    if result_path.is_symlink() or result_path.stat().st_size > 1_000_000:
+        raise ValueError("Invalid candidate result metadata")
+    result = CandidateResult.model_validate_json(result_path.read_bytes())
+    if result.candidate_id != spec.candidate_id:
+        raise ValueError("Candidate result identity does not match the evaluated program")
+    return result, evaluate_candidate(
+        EvaluationRequest(
+            candidate_result=result,
+            metric_id=spec.metric_id,
+            prediction_root=str(output_root),
+            trusted_labels_path=context.split.trusted_labels_path,
+            id_columns=spec.id_columns,
+            target_columns=spec.target_columns,
+            class_labels=spec.class_labels,
+        ),
+    )
 
 
 async def _publish_new_checkpoints(

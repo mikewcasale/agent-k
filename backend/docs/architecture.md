@@ -42,6 +42,11 @@ each tool call is reported as a mission event. When the discovery agent fails, t
 among the candidates that already satisfy its hard constraints by time remaining, then prize pool,
 and reports the fallback as a task error.
 
+Research searches arXiv one request at a time, at least three seconds apart, which is the rate
+arXiv's API terms ask of a client. A run makes at most eight requests; a repeated query is answered
+from the run's own results, and a search past the budget returns a notice telling the model to write
+its report, so the run ends with the evidence it has instead of at its tool-call limit.
+
 ## LightGBM candidates
 
 LightGBM candidates accept six training-only controls beside the estimator hyperparameters.

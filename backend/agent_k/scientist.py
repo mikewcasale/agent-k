@@ -6,6 +6,8 @@ Licensed under the MIT License.
 
 from __future__ import annotations as _annotations
 
+import asyncio
+import time
 import xml.etree.ElementTree as ET
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -30,12 +32,19 @@ __all__ = (
     "ScientistDeps",
     "profile_report",
     "rank_scores",
+    "request_delay",
     "scientist_agent",
     "scientist_toolset",
 )
 
 _LEADERBOARD_LIMIT: Final[int] = 50
 _PAPER_LIMIT: Final[int] = 5
+_PAPER_REQUESTS: Final[int] = 8
+"""Most arXiv requests one research run may make; repeated queries cost none."""
+
+_PAPER_INTERVAL_SECONDS: Final[float] = 3.0
+"""Spacing between arXiv requests, the rate its API terms ask of a client."""
+
 _SUMMARY_LIMIT: Final[int] = 1200
 _TOOL_RETRIES: Final[int] = 2
 """Retries per tool; a toolset built outside its agent does not inherit the agent's."""
@@ -99,6 +108,10 @@ class ScientistDeps:
     """Leaderboard read once per run; a failed read is retried on the next call."""
     papers: dict[str, list[_Paper]] = field(default_factory=dict)
     """Paper results keyed by normalized query, so a repeated search costs no request."""
+    paper_requests: int = 0
+    """arXiv requests made in this run, whether or not they succeeded."""
+    paper_requested_at: float | None = None
+    """Monotonic time of the latest arXiv request, for spacing the next one."""
 
 
 class _Paper(BaseModel):
@@ -127,7 +140,7 @@ async def leaderboard(ctx: RunContext[ScientistDeps]) -> list[RankedScore] | str
     return ctx.deps.leaderboard_scores
 
 
-@scientist_toolset.tool
+@scientist_toolset.tool(sequential=True)
 async def search_papers(ctx: RunContext[ScientistDeps], query: PaperQuery) -> list[_Paper] | str:
     """Search arXiv for a bounded set of relevant primary research sources.
 
@@ -135,9 +148,19 @@ async def search_papers(ctx: RunContext[ScientistDeps], query: PaperQuery) -> li
         ctx: Research dependencies for the current mission.
         query: Plain keywords describing the technique or problem to look up.
     """
+    # The tool is sequential, so searches the model requests together run one at
+    # a time and the spacing below holds between them.
     key = " ".join(query.lower().split())
     if key in ctx.deps.papers:
         return ctx.deps.papers[key]
+    if ctx.deps.paper_requests >= _PAPER_REQUESTS:
+        return (
+            f"The budget of {_PAPER_REQUESTS} paper searches is spent; write the report "
+            "from the papers already returned."
+        )
+    await asyncio.sleep(request_delay(ctx.deps.paper_requested_at, time.monotonic()))
+    ctx.deps.paper_requests += 1
+    ctx.deps.paper_requested_at = time.monotonic()
     try:
         response = await ctx.deps.http_client.get(
             "https://export.arxiv.org/api/query",
@@ -206,6 +229,24 @@ def _validate_evidence(ctx: RunContext[ScientistDeps], report: ResearchReport) -
     if report.external_data_allowed:
         raise ModelRetry("No external-data rules have been verified by this research toolset")
     return report
+
+
+def request_delay(
+    previous: float | None, now: float, *, interval: float = _PAPER_INTERVAL_SECONDS
+) -> float:
+    """Return how long to wait before the next request to a rate-limited source.
+
+    Args:
+        previous: Monotonic time of the latest request, or nothing before the first.
+        now: Current monotonic time.
+        interval: Least spacing the source asks for between requests.
+
+    Returns:
+        Seconds still to wait, and zero once the interval has passed.
+    """
+    if previous is None:
+        return 0.0
+    return min(interval, max(0.0, previous + interval - now))
 
 
 def rank_scores(entries: Sequence[LeaderboardEntry]) -> list[RankedScore]:

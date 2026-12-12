@@ -11,8 +11,10 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import httpx
 import pandas as pd
 import pytest
+from pydantic import SecretStr
 from pydantic_ai import (
     Agent,
     ModelMessage,
@@ -55,6 +57,7 @@ from agent_k.evolution import (
     verification_order,
 )
 from agent_k.hints import describe_columns, profile_training_data, summarize_profile
+from agent_k.kaggle import KaggleAdapter, KaggleSettings
 from agent_k.lobbyist import CompetitionSummary, _summarize, lobbyist_agent, lobbyist_toolset
 from agent_k.memory import MemoryDeps, memory_toolset
 from agent_k.metrics import MetricDirection, MetricId
@@ -72,9 +75,11 @@ from agent_k.models import Competition, CompetitionType, EvaluationMetric, Leade
 from agent_k.providers import resolve_model
 from agent_k.sandbox import SandboxLimits
 from agent_k.scientist import (
+    ScientistDeps,
     _normalize_url,
     profile_report,
     rank_scores,
+    request_delay,
     scientist_agent,
     scientist_toolset,
 )
@@ -610,6 +615,59 @@ def test_paper_search_arguments_are_bounded_in_the_tool_schema() -> None:
     assert schema["required"] == ["query"]
     assert schema["properties"]["query"]["minLength"] == 3
     assert schema["properties"]["query"]["maxLength"] == 200
+
+
+async def test_paper_search_stops_at_its_request_budget_without_ending_the_run() -> None:
+    frame = load_breast_cancer(as_frame=True).frame
+    asked: list[str] = []
+
+    def scripted(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        returned = [
+            part
+            for message in messages
+            for part in message.parts
+            if isinstance(part, ToolReturnPart)
+        ]
+        if not returned:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart("search_papers", {"query": "gradient boosting"}),
+                    ToolCallPart("search_papers", {"query": "Gradient   Boosting"}),
+                    ToolCallPart("search_papers", {"query": "tabular deep learning"}),
+                ]
+            )
+        asked.extend(str(part.content) for part in returned)
+        return ModelResponse(parts=[TextPart("done")])
+
+    async with httpx.AsyncClient() as client:
+        deps = ScientistDeps(
+            client,
+            KaggleAdapter(KaggleSettings(api_token=SecretStr("never-sent")), client),
+            _competition("observed", days=30),
+            profile_training_data(frame),
+            papers={"gradient boosting": []},
+            paper_requests=8,
+        )
+        agent = Agent(model=None, deps_type=ScientistDeps, toolsets=[scientist_toolset])
+        result = await agent.run("Research.", model=FunctionModel(scripted), deps=deps)
+
+    assert result.output == "done"
+    # Both spellings of a searched query are answered from the run's own results.
+    assert asked[:2] == ["[]", "[]"]
+    assert asked[2].startswith("The budget of 8 paper searches is spent")
+    assert deps.paper_requests == 8 and deps.paper_requested_at is None
+    assert scientist_toolset.tools["search_papers"].sequential
+    assert not scientist_toolset.tools["leaderboard"].sequential
+
+
+def test_paper_requests_are_spaced_by_the_interval_arxiv_asks_for() -> None:
+    assert request_delay(None, 100.0) == 0.0
+    assert request_delay(100.0, 100.0) == 3.0
+    assert request_delay(100.0, 101.25) == 1.75
+    assert request_delay(100.0, 103.0) == 0.0
+    assert request_delay(100.0, 250.0) == 0.0
+    # A clock that steps backwards never waits longer than one interval.
+    assert request_delay(100.0, 40.0) == 3.0
 
 
 def test_checkpoint_payload_keeps_its_wire_keys_and_rejects_malformed_pointers() -> None:

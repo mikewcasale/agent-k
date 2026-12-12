@@ -714,10 +714,29 @@ def test_candidates_report_where_training_stopped_and_which_features_carried_gai
         assert diagnostics["unused_feature_count"] == len(features) - len(
             [share for share in shares.values() if share > 0.0]
         )
+        assert diagnostics["unused_features"] == sorted(
+            features - {name for name, share in shares.items() if share > 0.0}
+        )
     scores = cast("list[float]", resampled["holdout_scores"])
     assert resampled["holdout_metric"] == "log_loss"
     assert len(scores) == len(cast("list[int]", resampled["best_iterations"])) == 5
     assert all(0.0 <= score < 1.0 for score in scores)
+
+
+def test_candidates_name_the_features_no_tree_split_on(tmp_path: Path) -> None:
+    frame = load_breast_cancer(as_frame=True).frame.sample(frac=1.0, random_state=0)
+
+    _, diagnostics, _ = _score(
+        tmp_path, "shallow", frame, MetricId.LOG_LOSS, {"n_estimators": 3, "num_leaves": 4}
+    )
+
+    shares = cast("dict[str, float]", diagnostics["feature_gain_shares"])
+    unused = cast("list[str]", diagnostics["unused_features"])
+    used = {name for name, share in shares.items() if share > 0.0}
+    assert 0 < len(used) <= 9
+    assert diagnostics["unused_feature_count"] == 30 - len(used)
+    assert unused == sorted(set(frame.columns) - {"target"} - used)[:20]
+    assert "unused_features" in describe_hyperparameters(CandidateEngine.LIGHTGBM)
 
 
 def test_linear_leaves_train_under_a_custom_objective_on_real_diabetes(tmp_path: Path) -> None:

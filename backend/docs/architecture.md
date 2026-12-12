@@ -68,8 +68,10 @@ cross-validated candidate's held-out score by a few percent in either direction,
 unregularized one was clearly worse on small tables.
 
 Every LightGBM candidate reports how it trained: the round at which each early-stopped model
-scored best, that model's held-out score, and the twenty features that carried the most split gain,
-as shares. These diagnostics are written by candidate code and never affect fitness.
+scored best, that model's held-out score, the twenty features that carried the most split gain, as
+shares, and up to twenty features no tree split on. LightGBM does not split on a category whose
+values each cover few rows, so mostly distinct text, such as names or ticket codes, carries no gain
+as supplied. These diagnostics are written by candidate code and never affect fitness.
 
 Feature columns are encoded before training. Date and timestamp columns, including text that
 consistently parses as dates with a four-digit year, become numeric calendar parts: elapsed days,

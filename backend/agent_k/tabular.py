@@ -12,7 +12,7 @@ import json
 import os
 import time
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final, Literal, cast
@@ -183,20 +183,26 @@ class _FitRecord:
             self.holdout_scores.append(float(score))
         return best
 
-    def observe_gain(self, model: lgb.LGBMModel) -> None:
-        """Add one predicting model's split gain, normalized so models weigh equally."""
-        booster = model.booster_
-        gains = np.asarray(booster.feature_importance(importance_type="gain"), dtype=np.float64)
+    def observe_gain(self, model: lgb.LGBMModel, names: Sequence[str]) -> None:
+        """Add one predicting model's split gain, normalized so models weigh equally.
+
+        Gain is recorded under the supplied column names, because LightGBM
+        rewrites names that contain spaces or punctuation.
+        """
+        gains = np.asarray(
+            model.booster_.feature_importance(importance_type="gain"), dtype=np.float64
+        )
         total = float(gains.sum())
         if not np.isfinite(total) or total <= 0.0:
             return
-        for name, gain in zip(booster.feature_name(), gains / total, strict=True):
+        for name, gain in zip(names, gains / total, strict=True):
             self.gain[name] = self.gain.get(name, 0.0) + float(gain)
 
     def diagnostics(self) -> dict[str, JsonValue]:
         """Summarize the evidence as bounded, JSON-ready candidate diagnostics."""
         total = sum(self.gain.values())
         ranked = sorted(self.gain.items(), key=lambda item: (-item[1], item[0]))
+        unused = sorted(name for name, gain in self.gain.items() if gain <= 0.0)
         return {
             "best_iterations": cast("list[JsonValue]", self.best_iterations),
             "holdout_metric": self.holdout_metric,
@@ -204,7 +210,8 @@ class _FitRecord:
             "feature_gain_shares": {
                 name: round(gain / total, 4) for name, gain in ranked[:_REPORTED_FEATURES]
             },
-            "unused_feature_count": sum(gain <= 0.0 for gain in self.gain.values()),
+            "unused_feature_count": len(unused),
+            "unused_features": cast("list[JsonValue]", unused[:_REPORTED_FEATURES]),
         }
 
 
@@ -297,7 +304,10 @@ def describe_hyperparameters(engine: CandidateEngine) -> str:
         "targets holds training labels only, so fit encodings, aggregates, and "
         "out-of-fold target statistics on train. Text columns become LightGBM "
         "categories and date or timestamp text becomes numeric calendar parts "
-        "unless the function replaces them."
+        "unless the function replaces them. LightGBM does not split on a category "
+        "whose values each cover few rows, so mostly distinct text carries no gain "
+        "as supplied and is reported under unused_features; derive counts, lengths, "
+        "prefixes, or indicators for its common words to use it."
     )
 
 
@@ -988,6 +998,7 @@ def _fit_lightgbm_ensemble(
         return offset
 
     everything = np.arange(len(train))
+    names = [str(column) for column in train.columns]
     for member in range(plan.seeds):
         member_seed = seed + member
         randomness = {"random_state": member_seed}
@@ -1000,7 +1011,7 @@ def _fit_lightgbm_ensemble(
                 if plan.folds == 1:
                     model = build({**randomness, "n_estimators": best})
                     offset = fit(model, everything, None)
-            record.observe_gain(model)
+            record.observe_gain(model, names)
             predictions.append(predict(model, offset, unlabeled))
             if hold_out and plan.folds > 1 and holdout_rows is not None:
                 output = predict(model, offset, train.iloc[holdout_rows])

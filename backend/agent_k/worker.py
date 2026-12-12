@@ -20,10 +20,11 @@ import sys
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal, Self
+from typing import Annotated, Literal, Self
 
 import logfire
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import AliasChoices, Field, field_validator, model_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from .observability import configure_observability
 from .runner import (
@@ -86,15 +87,25 @@ _MISSION_ENVIRONMENT = frozenset(
 _MAX_PROCESS_LOG_BYTES = 256 * 1024
 
 
-class WorkerSettings(BaseModel):
-    """Validated worker process configuration sourced from environment variables."""
+class WorkerSettings(BaseSettings):
+    """Validated worker process configuration sourced from environment variables.
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    Each field reads the ``AGENT_K_`` variable of its own name, except
+    ``capabilities``, which reads the comma-separated ``AGENT_K_WORKER_CAPABILITIES``.
+    ``AGENT_K_GPU_DEVICES`` is a JSON array, as it is for the mission process.
+    """
+
+    model_config = SettingsConfigDict(
+        env_prefix="AGENT_K_", extra="forbid", frozen=True, populate_by_name=True
+    )
 
     api_url: str
     worker_id: str = Field(min_length=1, max_length=200)
     worker_token: str = Field(min_length=16, repr=False)
-    capabilities: tuple[str, ...] = ()
+    capabilities: Annotated[tuple[str, ...], NoDecode] = Field(
+        default=("cpu",),
+        validation_alias=AliasChoices("capabilities", "AGENT_K_WORKER_CAPABILITIES"),
+    )
     work_root: Path
     sandbox_image: str
     gpu_devices: tuple[str, ...] = ()
@@ -112,6 +123,14 @@ class WorkerSettings(BaseModel):
         if not value.startswith(("http://", "https://")):
             raise ValueError("api_url must be HTTP or HTTPS")
         return value.rstrip("/")
+
+    @field_validator("capabilities", mode="before")
+    @classmethod
+    def split_capabilities(cls, value: object) -> object:
+        """Read a comma-separated list, ignoring blank entries."""
+        if isinstance(value, str):
+            return tuple(item.strip() for item in value.split(",") if item.strip())
+        return value
 
     @field_validator("work_root")
     @classmethod
@@ -132,29 +151,7 @@ class WorkerSettings(BaseModel):
     @classmethod
     def from_environment(cls) -> WorkerSettings:
         """Load worker settings without accepting storage or database credentials."""
-        capabilities = tuple(
-            item.strip()
-            for item in os.environ.get("AGENT_K_WORKER_CAPABILITIES", "cpu").split(",")
-            if item.strip()
-        )
-        gpu_value = json.loads(os.environ.get("AGENT_K_GPU_DEVICES", "[]"))
-        if not isinstance(gpu_value, list) or any(not isinstance(item, str) for item in gpu_value):
-            raise ValueError("AGENT_K_GPU_DEVICES must be a JSON array of device identifiers")
-        return cls(
-            api_url=os.environ["AGENT_K_API_URL"],
-            worker_id=os.environ["AGENT_K_WORKER_ID"],
-            worker_token=os.environ["AGENT_K_WORKER_TOKEN"],
-            capabilities=capabilities,
-            work_root=Path(os.environ["AGENT_K_WORK_ROOT"]),
-            sandbox_image=os.environ["AGENT_K_SANDBOX_IMAGE"],
-            gpu_devices=tuple(gpu_value),
-            lease_seconds=int(os.environ.get("AGENT_K_LEASE_SECONDS", "60")),
-            heartbeat_seconds=float(os.environ.get("AGENT_K_HEARTBEAT_SECONDS", "15")),
-            poll_seconds=float(os.environ.get("AGENT_K_POLL_SECONDS", "5")),
-            control_grace_seconds=float(os.environ.get("AGENT_K_CONTROL_GRACE_SECONDS", "300")),
-            shutdown_grace_seconds=float(os.environ.get("AGENT_K_SHUTDOWN_GRACE_SECONDS", "60")),
-            environment=os.environ.get("AGENT_K_ENVIRONMENT", "production"),
-        )
+        return cls()
 
 
 class _LeaseMonitor:

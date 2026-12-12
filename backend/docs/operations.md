@@ -202,6 +202,13 @@ to `resume` from the latest snapshot, and remains unclaimable until an owner res
 terminal. Retryable worker failures remain nonterminal; the store inserts `mission-complete`
 atomically only when a failure is actually terminal.
 
+A mission process that raises leaves the exception type and a bounded message for its worker, which
+reports them as a `mission_failed` job failure; URL query strings are removed first, because
+presigned artifact URLs carry their signature there. Rejected Kaggle credentials, a competition that
+does not exist, unaccepted rules, and a passed deadline are not retried. Every other failure,
+including a process that was killed and left no outcome (`mission_process_failed`), is retried up to
+the job's attempt limit.
+
 Set `AGENT_K_HEARTBEAT_SECONDS` to less than half `AGENT_K_LEASE_SECONDS`; invalid settings fail
 worker startup. Attempt and lease IDs fence stale workers. An expired attempt resumes from its
 latest verified snapshot when one exists.

@@ -26,16 +26,16 @@ import logfire
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from .observability import configure_observability
-from .runner import WorkerApiClient, WorkerApiError
-from .sandbox import remove_owned_sandbox_containers, validate_sandbox_runtime
-from .stores import (
-    ControlAction,
-    JobFailure,
-    JobFailureRequest,
-    JobLease,
-    MissionRunResult,
-    WorkerEvent,
+from .runner import (
+    MissionCompleted,
+    MissionFailed,
+    MissionInterrupted,
+    WorkerApiClient,
+    WorkerApiError,
+    read_outcome,
 )
+from .sandbox import remove_owned_sandbox_containers, validate_sandbox_runtime
+from .stores import ControlAction, JobFailure, JobFailureRequest, JobLease, WorkerEvent
 
 __all__ = ("WorkerSettings", "main", "run_worker")
 
@@ -83,7 +83,6 @@ _MISSION_ENVIRONMENT = frozenset(
         "XDG_RUNTIME_DIR",
     }
 )
-_MAX_RESULT_BYTES = 10 * 1024 * 1024
 _MAX_PROCESS_LOG_BYTES = 256 * 1024
 
 
@@ -335,48 +334,25 @@ async def _commit_process_outcome(
     result_path: Path,
     monitor: _LeaseMonitor,
 ) -> None:
-    outcome: dict[str, object] | None = None
-    if result_path.is_file() and result_path.stat().st_size <= _MAX_RESULT_BYTES:
-        with contextlib.suppress(json.JSONDecodeError, OSError):
-            parsed = json.loads(result_path.read_text(encoding="utf-8"))
-            if isinstance(parsed, dict):
-                outcome = parsed
-    if exit_code == 0 and outcome is not None and outcome.get("status") == "completed":
-        try:
-            result = MissionRunResult.model_validate(outcome.get("result"))
-        except ValueError:
-            pass
-        else:
-            await client.complete_job(
-                lease,
-                result,
-                idempotency_key=_idempotency_key(lease, "complete"),
-            )
-            return
-    interrupted_sequence = outcome.get("final_event_sequence") if outcome is not None else None
-    if (
-        outcome is not None
-        and outcome.get("status") == "interrupted"
-        and isinstance(interrupted_sequence, int)
-    ):
-        sequence = interrupted_sequence
-        action: Literal["pause", "cancel"] = (
-            "cancel" if outcome.get("action") == "cancel" else "pause"
+    outcome = read_outcome(result_path)
+    if exit_code == 0 and isinstance(outcome, MissionCompleted):
+        await client.complete_job(
+            lease,
+            outcome.result,
+            idempotency_key=_idempotency_key(lease, "complete"),
         )
+        return
+    if isinstance(outcome, MissionInterrupted):
+        sequence = outcome.final_event_sequence
         failure = JobFailure(
-            code=f"mission_{action}",
-            message=f"Mission acknowledged {action} after durable checkpoint",
-            retryable=action == "pause",
+            code=f"mission_{outcome.action}",
+            message=f"Mission acknowledged {outcome.action} after durable checkpoint",
+            retryable=outcome.action == "pause",
             category="control",
         )
     else:
-        control_action = monitor.control_action
-        failure = JobFailure(
-            code="mission_process_failed",
-            message="Mission subprocess exited without a valid terminal result",
-            retryable=control_action != "cancel",
-            category="worker",
-            details={"exitCode": exit_code},
+        failure = _process_failure(
+            outcome, exit_code, cancelling=monitor.control_action == "cancel"
         )
         sequence = await _append_failure_event(client, lease, failure)
     request = JobFailureRequest(
@@ -387,6 +363,33 @@ async def _commit_process_outcome(
         final_event_sequence=sequence,
     )
     await client.fail_job(lease, request)
+
+
+def _process_failure(
+    outcome: MissionCompleted | MissionFailed | None, exit_code: int, *, cancelling: bool
+) -> JobFailure:
+    """Describe a mission process that ended without completing or acknowledging control.
+
+    A process that reported why it failed is retried only when its error
+    classification allows it. One that left no outcome was killed or crashed,
+    which says nothing about the mission, so it stays retryable. Neither is
+    retried once the user has asked to cancel.
+    """
+    if isinstance(outcome, MissionFailed):
+        return JobFailure(
+            code="mission_failed",
+            message=f"{outcome.error_type}: {outcome.message}",
+            retryable=outcome.retryable and not cancelling,
+            category="mission",
+            details={"errorType": outcome.error_type, "exitCode": exit_code},
+        )
+    return JobFailure(
+        code="mission_process_failed",
+        message="Mission subprocess exited without a valid terminal result",
+        retryable=not cancelling,
+        category="worker",
+        details={"exitCode": exit_code},
+    )
 
 
 async def _append_failure_event(

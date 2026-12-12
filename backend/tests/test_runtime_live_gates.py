@@ -14,6 +14,7 @@ import shutil
 import uuid
 from pathlib import Path
 
+import httpx
 import pandas as pd
 import pytest
 from pydantic import JsonValue, ValidationError
@@ -33,8 +34,16 @@ from agent_k.evaluator import (
     evaluate_candidate,
     materialize_trusted_splits,
 )
+from agent_k.exceptions import AuthenticationError, CompetitionNotFoundError, RateLimitError
 from agent_k.metrics import MetricId
 from agent_k.migration import inspect_legacy_root
+from agent_k.runner import (
+    MissionCompleted,
+    MissionFailed,
+    MissionInterrupted,
+    describe_failure,
+    read_outcome,
+)
 from agent_k.sandbox import (
     _DOCKER_RESOURCE_INFO_FORMAT,
     SandboxError,
@@ -49,7 +58,8 @@ from agent_k.sandbox import (
     run_candidate_sandbox,
     validate_sandbox_runtime,
 )
-from agent_k.worker import _MISSION_ENVIRONMENT, _acquire_worker_lock
+from agent_k.stores import MissionRunResult
+from agent_k.worker import _MISSION_ENVIRONMENT, _acquire_worker_lock, _process_failure
 
 __all__ = ()
 
@@ -388,6 +398,80 @@ def test_worker_forwards_every_mission_setting_to_the_mission_process() -> None:
     mission = {f"AGENT_K_{name.upper()}" for name in Settings.model_fields if name not in api_only}
 
     assert mission <= _MISSION_ENVIRONMENT
+
+
+def test_mission_outcomes_round_trip_through_the_file_the_worker_reads(tmp_path: Path) -> None:
+    mission_id = uuid.uuid4()
+    outcomes = (
+        MissionCompleted(result=MissionRunResult(mission_id=mission_id, final_event_sequence=7)),
+        MissionInterrupted(action="pause", reason="operator", final_event_sequence=4),
+        MissionFailed(error_type="ValueError", message="no baseline", retryable=True),
+    )
+
+    for index, outcome in enumerate(outcomes):
+        path = tmp_path / f"{index}.json"
+        path.write_text(
+            json.dumps(outcome.model_dump(mode="json", by_alias=True)), encoding="utf-8"
+        )
+        assert read_outcome(path) == outcome
+
+    invalid = tmp_path / "invalid.json"
+    assert read_outcome(invalid) is None
+    for content in (
+        "",
+        "[]",
+        '{"status":"finished"}',
+        '{"status":"completed","result":null}',
+        '{"status":"interrupted","action":"pause"}',
+        '{"status":"failed","error_type":"ValueError","message":"","retryable":true}',
+    ):
+        invalid.write_text(content, encoding="utf-8")
+        assert read_outcome(invalid) is None
+
+
+def test_mission_failures_keep_their_cause_without_presigned_url_signatures() -> None:
+    signed = "https://bucket.s3.amazonaws.com/a/b.tar.gz?X-Amz-Signature=abc123&X-Amz-Expires=60"
+    request = httpx.Request("PUT", signed)
+    transport = httpx.HTTPStatusError(
+        f"Client error '403 Forbidden' for url '{signed}'",
+        request=request,
+        response=httpx.Response(403, request=request),
+    )
+
+    failure = describe_failure(transport)
+    long = describe_failure(ValueError("x" * 5_000))
+    silent = describe_failure(RuntimeError())
+
+    assert failure.error_type == "HTTPStatusError"
+    assert "https://bucket.s3.amazonaws.com/a/b.tar.gz?<redacted>" in failure.message
+    assert "abc123" not in failure.message and "X-Amz" not in failure.message
+    assert failure.retryable
+    assert len(long.message) == 1_000 and long.message.endswith("...")
+    assert silent.message == "RuntimeError"
+
+
+def test_only_failures_another_attempt_can_fix_are_retried() -> None:
+    transient = describe_failure(TimeoutError("Kaggle evaluation is pending"))
+    rate_limited = describe_failure(RateLimitError("kaggle", "slow down", retry_after=30))
+    credentials = describe_failure(AuthenticationError("kaggle", "token rejected"))
+    missing = describe_failure(CompetitionNotFoundError("retired-competition"))
+
+    assert transient.retryable and rate_limited.retryable
+    assert not credentials.retryable and not missing.retryable
+
+    reported = _process_failure(credentials, 1, cancelling=False)
+    assert reported.code == "mission_failed" and not reported.retryable
+    assert (
+        reported.message.startswith("AuthenticationError: ")
+        and "token rejected" in reported.message
+    )
+    assert reported.details == {"errorType": "AuthenticationError", "exitCode": 1}
+    assert _process_failure(transient, 1, cancelling=False).retryable
+    assert not _process_failure(transient, 1, cancelling=True).retryable
+
+    killed = _process_failure(None, -9, cancelling=False)
+    assert killed.code == "mission_process_failed" and killed.retryable
+    assert not _process_failure(None, -9, cancelling=True).retryable
 
 
 def test_worker_work_root_lock_is_exclusive(tmp_path: Path) -> None:

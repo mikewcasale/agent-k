@@ -12,17 +12,20 @@ import hashlib
 import inspect
 import json
 import os
+import re
 import sys
+import traceback
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
-from typing import Any, Literal, Self
+from typing import Annotated, Any, Final, Literal, Self
 
 import httpx
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from .datasets import DataModality
 from .evaluator import CandidateResult, CandidateSpec, CandidateStatus
+from .exceptions import classify_error
 from .observability import configure_observability
 from .stores import (
     AppendEventsReceipt,
@@ -52,12 +55,22 @@ from .stores import (
 )
 
 __all__ = (
+    "MissionCompleted",
+    "MissionFailed",
+    "MissionInterrupted",
+    "MissionOutcome",
     "WorkerApiClient",
     "WorkerApiError",
+    "describe_failure",
     "main",
+    "read_outcome",
 )
 
 _CHUNK_SIZE = 1024 * 1024
+_FAILURE_MESSAGE_LIMIT: Final[int] = 1000
+_MAX_OUTCOME_BYTES: Final[int] = 10 * 1024 * 1024
+_URL_QUERY: Final[re.Pattern[str]] = re.compile(r"(https?://[^\s'\"<>?]+)\?[^\s'\"<>]*")
+"""A URL's query string, which carries the signature of a presigned artifact URL."""
 
 
 class WorkerApiError(RuntimeError):
@@ -79,16 +92,46 @@ class WorkerApiError(RuntimeError):
         self.details = details
 
 
-class _MissionProcessOutcome(BaseModel):
-    """Private child-process envelope for success or checkpointed control."""
+class MissionCompleted(BaseModel):
+    """A mission that ran every phase and produced a terminal result."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", frozen=True)
 
-    status: Literal["completed", "interrupted"]
-    result: MissionRunResult | None = None
-    action: Literal["pause", "cancel"] | None = None
+    status: Literal["completed"] = "completed"
+    result: MissionRunResult
+
+
+class MissionInterrupted(BaseModel):
+    """A pause or cancellation acknowledged after a durable checkpoint."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    status: Literal["interrupted"] = "interrupted"
+    action: Literal["pause", "cancel"]
     reason: str | None = None
-    final_event_sequence: int | None = None
+    final_event_sequence: int = Field(ge=0)
+
+
+class MissionFailed(BaseModel):
+    """A mission that raised, with the cause the worker reports for the job."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    status: Literal["failed"] = "failed"
+    error_type: str = Field(min_length=1, max_length=200)
+    message: str = Field(min_length=1, max_length=_FAILURE_MESSAGE_LIMIT)
+    retryable: bool
+    """Whether another attempt can succeed without an operator changing something."""
+
+
+MissionOutcome = Annotated[
+    MissionCompleted | MissionInterrupted | MissionFailed, Field(discriminator="status")
+]
+"""Envelope a mission process leaves for its worker, selected by ``status``."""
+
+_OUTCOME: Final[TypeAdapter[MissionCompleted | MissionInterrupted | MissionFailed]] = TypeAdapter(
+    MissionOutcome
+)
 
 
 class WorkerApiClient:
@@ -523,18 +566,68 @@ async def _run_mission(job_path: Path, output_path: Path) -> int:
             from .mission import run_mission
 
             result = await run_mission(lease, client, workdir)
-            outcome = _MissionProcessOutcome(status="completed", result=result)
+            outcome: MissionCompleted | MissionInterrupted | MissionFailed = MissionCompleted(
+                result=result
+            )
             code = 0
         except MissionInterruptedError as error:
-            outcome = _MissionProcessOutcome(
-                status="interrupted",
+            outcome = MissionInterrupted(
                 action=error.action,
                 reason=error.reason,
                 final_event_sequence=error.final_event_sequence,
             )
             code = 3
+        except Exception as error:
+            # The worker removes this process's directory, logs included, so the
+            # outcome file is the only place the cause survives.
+            traceback.print_exc()
+            outcome = describe_failure(error)
+            code = 1
     _write_private_json(output_path, outcome.model_dump(mode="json", by_alias=True))
     return code
+
+
+def describe_failure(error: Exception) -> MissionFailed:
+    """Reduce an exception that ended a mission to what the worker may report.
+
+    Args:
+        error: Exception raised out of the mission graph.
+
+    Returns:
+        The exception's type, a bounded message with URL query strings removed,
+        and whether the error classification allows another attempt.
+
+    Presigned artifact URLs carry their signature in the query string and appear
+    in transport errors, so every query string is dropped before the message is
+    stored with the job and shown in the browser.
+    """
+    text = _URL_QUERY.sub(r"\1?<redacted>", " ".join(str(error).split()))
+    if len(text) > _FAILURE_MESSAGE_LIMIT:
+        text = text[: _FAILURE_MESSAGE_LIMIT - 3].rstrip() + "..."
+    _, strategy = classify_error(error)
+    return MissionFailed(
+        error_type=type(error).__name__,
+        message=text or type(error).__name__,
+        retryable=strategy == "retry",
+    )
+
+
+def read_outcome(path: Path) -> MissionCompleted | MissionInterrupted | MissionFailed | None:
+    """Read the outcome a mission process left behind, when it left a valid one.
+
+    Args:
+        path: Outcome file inside the mission process's private directory.
+
+    Returns:
+        The validated outcome, or nothing when the file is absent, oversized,
+        unreadable, or does not match any outcome the mission process writes.
+    """
+    try:
+        if not path.is_file() or path.stat().st_size > _MAX_OUTCOME_BYTES:
+            return None
+        return _OUTCOME.validate_json(path.read_bytes())
+    except (OSError, ValidationError):
+        return None
 
 
 def _file_metadata(path: Path) -> tuple[int, str]:

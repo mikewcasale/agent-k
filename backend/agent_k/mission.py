@@ -64,7 +64,7 @@ from .evolution import (
     validate_model_specs,
     write_seed_program,
 )
-from .hints import profile_training_data, summarize_profile
+from .hints import describe_columns, profile_training_data, summarize_profile
 from .kaggle import KaggleAdapter, KaggleSettings
 from .lobbyist import LobbyistDeps, lobbyist_agent, search_candidates
 from .metrics import MetricDirection, MetricId
@@ -165,6 +165,8 @@ class MissionState(BaseModel):
     splits: PreparedSplitSet | None = None
     research: ResearchReport | None = None
     training_hints: tuple[str, ...] = ()
+    column_notes: tuple[str, ...] = ()
+    """Training-only description of each tabular feature column, for the search."""
     baseline_spec: CandidateSpec | None = None
     baseline: EvaluationResult | None = None
     baseline_feedback: str | None = None
@@ -296,6 +298,8 @@ class MissionContext:
             metric_id=_metric(competition).value,
         )
         state.training_hints = profile.recommendations
+        if tabular:
+            state.column_notes = describe_columns(profile, manifest.feature_columns)
         deps = ScientistDeps(self.http_client, self.adapter, competition, profile)
         try:
             state.research = await self._run_agent(
@@ -395,6 +399,7 @@ class MissionContext:
             model_specs=state.criteria.evolution_models or (self.settings.model,),
             guidance=_evolution_guidance(state),
             baseline_feedback=state.baseline_feedback,
+            columns=state.column_notes,
             parallel_evaluations=self.settings.evaluation_parallelism,
             evaluation_timeout_seconds=self.settings.evaluation_timeout_seconds,
             request_timeout_seconds=self.settings.agent_request_timeout_seconds,

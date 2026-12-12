@@ -19,6 +19,7 @@ __all__ = (
     "ColumnProfile",
     "DatasetProfile",
     "TargetProfile",
+    "describe_columns",
     "profile_training_data",
     "summarize_profile",
 )
@@ -29,6 +30,18 @@ _SKEWNESS_LIMIT: Final[float] = 1.0
 _CUTOFF_METRICS: Final[frozenset[str]] = frozenset({"accuracy", "balancedaccuracy", "f1", "mcc"})
 """Label metrics, in lowercase, for which a binary decision cutoff can be tuned."""
 
+_SPARSE_TEXT_FRACTION: Final[float] = 0.05
+_SPARSE_TEXT_VALUES: Final[int] = 10
+"""Text is profiled by word when it has at least this many distinct values and
+they exceed this share of its observed rows, fewer than twenty rows per value."""
+
+_TOKEN_SAMPLE_ROWS: Final[int] = 20_000
+_TOKEN_ROW_FRACTION: Final[float] = 0.02
+_TOKEN_COUNT: Final[int] = 8
+_TOKEN_CHARACTERS: Final[int] = 24
+_NAME_CHARACTERS: Final[int] = 60
+_COLUMN_NOTE_CHARACTERS: Final[int] = 200
+
 
 class ColumnProfile(BaseModel):
     """Observable characteristics of one training column."""
@@ -38,6 +51,10 @@ class ColumnProfile(BaseModel):
     dtype: str
     missing_fraction: float = Field(ge=0, le=1)
     unique_count: int = Field(ge=0)
+    median_length: float | None = Field(default=None, ge=0)
+    """Median character count of a text column's observed values."""
+    frequent_tokens: tuple[str, ...] = ()
+    """Words shared by many rows of a mostly distinct text feature, most common first."""
 
 
 class TargetProfile(BaseModel):
@@ -54,7 +71,7 @@ class TargetProfile(BaseModel):
 
 
 class DatasetProfile(BaseModel):
-    """A compact profile containing no row values or hidden labels."""
+    """A compact profile containing no individual row values or hidden labels."""
 
     model_config = ConfigDict(frozen=True)
     rows: int = Field(ge=1)
@@ -92,12 +109,7 @@ def profile_training_data(
     if missing:
         raise ValueError(f"Training table lacks target columns: {missing}")
     columns = tuple(
-        ColumnProfile(
-            name=str(name),
-            dtype=str(frame[name].dtype),
-            missing_fraction=float(frame[name].isna().mean()),
-            unique_count=int(frame[name].nunique()),
-        )
+        _profile_column(frame[name], str(name), feature=name not in target_columns)
         for name in frame.columns
     )
     hints: list[str] = []
@@ -141,11 +153,92 @@ def summarize_profile(profile: DatasetProfile, *, max_columns: int = 60) -> dict
             column.missing_fraction > 0 for column in profile.columns
         ),
         "constant_columns": sum(column.unique_count <= 1 for column in profile.columns),
-        "columns": [column.model_dump() for column in ranked[:max_columns]],
+        "columns": [column.model_dump(exclude_defaults=True) for column in ranked[:max_columns]],
         "columns_omitted": max(0, len(profile.columns) - max_columns),
         "targets": [target.model_dump(exclude_none=True) for target in profile.targets],
         "recommendations": list(profile.recommendations),
     }
+
+
+def describe_columns(
+    profile: DatasetProfile,
+    feature_columns: Sequence[str],
+    *,
+    max_columns: int = 40,
+) -> tuple[str, ...]:
+    """Describe the feature columns a candidate's feature engineering receives.
+
+    Args:
+        profile: Training-only profile of the candidate-visible table.
+        feature_columns: Columns passed to feature engineering, in table order.
+        max_columns: Largest number of columns to describe.
+
+    Returns:
+        One bounded line per column: its type, missing share, distinct count, and
+        for mostly distinct text its length and the words many rows share. Such
+        text leads, then columns with missing values, because a tree model gets
+        the least from those as supplied.
+    """
+    wanted = set(feature_columns)
+    ranked = sorted(
+        (column for column in profile.columns if column.name in wanted),
+        key=lambda column: (
+            not column.frequent_tokens and column.median_length is None,
+            -column.missing_fraction,
+        ),
+    )
+    notes: list[str] = []
+    for column in ranked[:max_columns]:
+        parts = [column.dtype]
+        if column.missing_fraction > 0:
+            parts.append(f"{column.missing_fraction:.1%} missing")
+        parts.append(f"{column.unique_count} distinct of {profile.rows} rows")
+        if column.median_length is not None:
+            parts.append(f"median {column.median_length:.0f} characters")
+        if column.frequent_tokens:
+            parts.append("common words " + " ".join(column.frequent_tokens))
+        name = " ".join(column.name.split())[:_NAME_CHARACTERS]
+        notes.append(f"{name}: {', '.join(parts)}"[:_COLUMN_NOTE_CHARACTERS])
+    return tuple(notes)
+
+
+def _profile_column(series: pd.Series, name: str, *, feature: bool) -> ColumnProfile:
+    """Profile one column; only mostly distinct text features are read by token."""
+    import pandas as pd
+
+    unique_count = int(series.nunique())
+    median_length: float | None = None
+    tokens: tuple[str, ...] = ()
+    textual = pd.api.types.is_object_dtype(series) or pd.api.types.is_string_dtype(series)
+    observed = series.dropna()
+    sparse = unique_count >= max(_SPARSE_TEXT_VALUES, _SPARSE_TEXT_FRACTION * len(observed))
+    if feature and textual and sparse:
+        sample = observed.iloc[:: max(1, len(observed) // _TOKEN_SAMPLE_ROWS)].astype(str)
+        median_length = float(sample.str.len().median())
+        tokens = _frequent_tokens(sample)
+    return ColumnProfile(
+        name=name,
+        dtype=str(series.dtype),
+        missing_fraction=float(series.isna().mean()),
+        unique_count=unique_count,
+        median_length=median_length,
+        frequent_tokens=tokens,
+    )
+
+
+def _frequent_tokens(text: pd.Series) -> tuple[str, ...]:
+    """Return the words that appear in the largest share of rows, when any is common.
+
+    Only alphabetic words are counted, each once per row, so a result describes
+    vocabulary shared across rows and never reproduces one row's value.
+    """
+    words = text.str.lower().str.findall(r"[^\W\d_]{2,}")
+    counts = Counter(word for row in words for word in set(row))
+    required = max(2, int(_TOKEN_ROW_FRACTION * len(text)))
+    ranked = sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+    return tuple(
+        word[:_TOKEN_CHARACTERS] for word, count in ranked[:_TOKEN_COUNT] if count >= required
+    )
 
 
 def _profile_target(series: pd.Series, name: str, *, classification: bool) -> TargetProfile:

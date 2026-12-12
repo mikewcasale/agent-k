@@ -250,6 +250,10 @@ def test_rootless_resource_info_accepts_documented_engine_capabilities() -> None
         ({"CpuCfsQuota": False}, "cpu"),
         ({"MemoryLimit": False}, "memory"),
         ({"PidsLimit": False}, "pids"),
+        ({"PidsLimit": None}, "pids"),
+        ({"SecurityOptions": None}, "rootless Docker daemon"),
+        ({"MemoryLimit": "true"}, "invalid capability metadata"),
+        ({"CgroupVersion": 2}, "invalid capability metadata"),
     ),
 )
 def test_rootless_resource_info_rejects_unenforceable_limits(
@@ -258,6 +262,14 @@ def test_rootless_resource_info_rejects_unenforceable_limits(
 ) -> None:
     with pytest.raises(SandboxError, match=message):
         _validate_rootless_docker_info(_docker_info(**overrides))
+
+
+@pytest.mark.parametrize("output", ("", "not json", "[]", '"rootless"'))
+def test_rootless_resource_info_rejects_output_that_is_not_capability_metadata(
+    output: str,
+) -> None:
+    with pytest.raises(SandboxError, match="invalid capability metadata"):
+        _validate_rootless_docker_info(output)
 
 
 def test_sandbox_contract_rejects_mutable_images_and_secrets(tmp_path: Path) -> None:

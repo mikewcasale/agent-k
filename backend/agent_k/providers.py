@@ -7,9 +7,9 @@ Licensed under the MIT License.
 from __future__ import annotations as _annotations
 
 import os
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Any, Final
 
-from pydantic_ai.models.fallback import FallbackModel
+from pydantic_ai.capabilities import AbstractCapability, ModelFallback, RetryOnModelErrors
 from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.providers.openrouter import OpenRouterProvider
@@ -20,11 +20,13 @@ if TYPE_CHECKING:
 __all__ = (
     "DEVSTRAL_BASE_URL",
     "DEVSTRAL_MODEL_ID",
+    "MODEL_ATTEMPTS",
     "ModelType",
     "create_devstral_model",
     "create_openrouter_model",
     "get_model",
     "is_devstral_model",
+    "model_resilience",
     "resolve_model",
 )
 
@@ -32,6 +34,9 @@ DEVSTRAL_MODEL_ID: Final[str] = "mistralai/devstral-small-2-2512"
 DEVSTRAL_BASE_URL: Final[str] = "http://192.168.105.1:1234/v1"
 _DEVSTRAL_PREFIX: Final[str] = "devstral:"
 _OPENROUTER_PREFIX: Final[str] = "openrouter:"
+
+MODEL_ATTEMPTS: Final[int] = 3
+"""Requests one model is given, the first included, when it fails for a transient reason."""
 
 type ModelType = str
 
@@ -84,29 +89,45 @@ def get_model(model_spec: str) -> Model | str:
     return model_spec
 
 
-def resolve_model(primary: str, *fallbacks: str) -> Model | str:
-    """Resolve an ordered model chain that fails over on provider API errors.
+def resolve_model(primary: str) -> Model | str:
+    """Resolve the model an agent run asks first.
 
     Args:
         primary: Preferred model specification.
-        *fallbacks: Specifications tried in order when the preceding model's
-            provider rejects or cannot serve a request.
 
     Returns:
-        The single resolved model, or a ``FallbackModel`` over the distinct chain.
+        A constructed model for AGENT-K provider prefixes, or the unchanged string
+        for Pydantic AI's own provider resolution.
 
     Raises:
-        ValueError: The primary specification is empty.
-
-    Failover covers provider API failures only. Output validation and tool retries
-    stay with the model that produced the response.
+        ValueError: The specification is empty.
     """
     if not primary:
         raise ValueError("A primary model specification is required")
-    chain = tuple(dict.fromkeys((primary, *(spec for spec in fallbacks if spec))))
-    if len(chain) == 1:
-        return get_model(primary)
-    return FallbackModel(*(get_model(spec) for spec in chain))
+    return get_model(primary)
+
+
+def model_resilience(primary: str, *fallbacks: str) -> list[AbstractCapability[Any]]:
+    """Build the capabilities that keep an agent run alive through provider failures.
+
+    Args:
+        primary: Model specification the run asks first.
+        *fallbacks: Specifications tried in order once the preceding model's
+            attempts are used up. Empty and repeated entries are dropped.
+
+    Returns:
+        A capability that repeats a request its model failed for a transient
+        reason, followed by a failover across the distinct fallbacks when any remain.
+
+    Each model gets ``MODEL_ATTEMPTS`` attempts of its own before the next one is
+    asked. Both act on provider API failures only: output validation and tool
+    retries stay with the model that produced the response.
+    """
+    capabilities: list[AbstractCapability[Any]] = [RetryOnModelErrors(max_attempts=MODEL_ATTEMPTS)]
+    chain = tuple(dict.fromkeys(spec for spec in fallbacks if spec and spec != primary))
+    if chain:
+        capabilities.append(ModelFallback(*(get_model(spec) for spec in chain)))
+    return capabilities
 
 
 def is_devstral_model(model_spec: str) -> bool:

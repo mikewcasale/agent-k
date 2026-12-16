@@ -24,9 +24,10 @@ from typing import TYPE_CHECKING, Any, Final, Literal, TypeVar
 
 import httpx
 import logfire
-from pydantic import BaseModel, ConfigDict, Field, JsonValue
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError
 from pydantic.alias_generators import to_camel
-from pydantic_ai import Agent, ModelSettings, ToolCallPart, ToolReturnPart, UsageLimits
+from pydantic_ai import Agent, ModelRetry, ModelSettings, ToolCallPart, UsageLimits
+from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import AgentRunError, FallbackExceptionGroup
 from pydantic_graph import BaseNode, End, GraphRunContext
 
@@ -62,7 +63,7 @@ from .kaggle import KaggleAdapter, KaggleSettings
 from .lobbyist import LobbyistDeps, lobbyist_agent, search_candidates
 from .metrics import MetricDirection, MetricId
 from .models import Competition, MissionCriteria, Submission
-from .providers import resolve_model
+from .providers import model_resilience, resolve_model
 from .sandbox import SandboxLimits, SandboxRequest, run_candidate_sandbox
 from .scientist import ResearchReport, ScientistDeps, profile_report, scientist_agent
 from .stores import (
@@ -76,7 +77,15 @@ from .stores import (
 from .tracking import MissionTracker
 
 if TYPE_CHECKING:
+    from pydantic_ai import RunContext
+    from pydantic_ai.capabilities import (
+        RawToolArgs,
+        ValidatedToolArgs,
+        WrapToolExecuteHandler,
+        WrapToolValidateHandler,
+    )
     from pydantic_ai.models import Model
+    from pydantic_ai.tools import ToolDefinition
 
     from .runner import WorkerApiClient
 
@@ -96,6 +105,7 @@ __all__ = (
     "PrototypeNode",
     "ResearchNode",
     "SubmissionNode",
+    "ToolEvents",
     "challenger_affordable",
     "run_agent",
     "run_mission",
@@ -554,7 +564,8 @@ class MissionContext:
             prompt,
             deps=deps,
             emitter=self.emitter,
-            model=self._agent_model(),
+            model=resolve_model(self.settings.model),
+            capabilities=model_resilience(self.settings.model, *self.settings.fallback_models),
             model_settings=ModelSettings(timeout=self.settings.agent_request_timeout_seconds),
             usage_limits=UsageLimits(
                 request_limit=self.settings.agent_request_limit,
@@ -562,9 +573,6 @@ class MissionContext:
             ),
             timeout_seconds=self.settings.agent_run_timeout_seconds,
         )
-
-    def _agent_model(self) -> Model | str:
-        return resolve_model(self.settings.model, *self.settings.fallback_models)
 
     def _evaluation_context(
         self, state: MissionState, spec: CandidateSpec, *, acceptance: bool = False
@@ -1028,6 +1036,70 @@ class SubmissionNode(BaseNode[MissionState, MissionContext, MissionRunResult]):
         )
 
 
+@dataclass
+class ToolEvents(AbstractCapability[Any]):
+    """Report an agent's tool calls as durable mission events.
+
+    A call is reported when the model makes it, before its arguments are
+    validated, and again when it returns or fails. Only tools named in
+    ``AGENT_TOOL_TASKS`` are reported. Events carry bounded arguments and a
+    result summary, never prompts or full tool content.
+    """
+
+    emitter: EventEmitter
+    """Durable sink for ``tool-start``, ``tool-result``, and ``tool-error``."""
+
+    async def wrap_tool_validate(
+        self,
+        ctx: RunContext[Any],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: RawToolArgs,
+        handler: WrapToolValidateHandler,
+    ) -> ValidatedToolArgs:
+        """Report the call, then report arguments the tool's schema rejects."""
+        if call.tool_name not in AGENT_TOOL_TASKS:
+            return await handler(args)
+        task_id, tool_type = AGENT_TOOL_TASKS[call.tool_name]
+        await self.emitter.emit_tool_start(
+            task_id, call.tool_call_id, tool_type, call.tool_name, _tool_arguments(call)
+        )
+        try:
+            return await handler(args)
+        except (ValidationError, ModelRetry) as exc:
+            await self.emitter.emit_tool_error(task_id, call.tool_call_id, _bounded(str(exc)))
+            raise
+
+    async def wrap_tool_execute(
+        self,
+        ctx: RunContext[Any],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+        handler: WrapToolExecuteHandler,
+    ) -> Any:
+        """Time the tool and report what it returned, or why it has to be called again."""
+        if call.tool_name not in AGENT_TOOL_TASKS:
+            return await handler(args)
+        task_id, _ = AGENT_TOOL_TASKS[call.tool_name]
+        started = time.monotonic()
+        try:
+            result = await handler(args)
+        except Exception as exc:
+            reason = str(exc) or type(exc).__name__
+            await self.emitter.emit_tool_error(task_id, call.tool_call_id, _bounded(reason))
+            raise
+        await self.emitter.emit_tool_result(
+            task_id,
+            call.tool_call_id,
+            summarize_tool_result(result),
+            int((time.monotonic() - started) * 1000),
+        )
+        return result
+
+
 async def run_agent(
     agent: Agent[DepsT, OutputT],
     prompt: str,
@@ -1035,18 +1107,20 @@ async def run_agent(
     deps: DepsT,
     emitter: EventEmitter,
     model: Model | str,
+    capabilities: Sequence[AbstractCapability[Any]] = (),
     model_settings: ModelSettings | None = None,
     usage_limits: UsageLimits | None = None,
     timeout_seconds: float | None = None,
 ) -> OutputT:
-    """Run an agent node by node, reporting its tool calls as mission events.
+    """Run an agent to its validated output, reporting its tool calls as mission events.
 
     Args:
         agent: Agent singleton whose model is resolved only for this run.
         prompt: User prompt for the run.
         deps: Run-scoped dependencies injected into tools and instructions.
         emitter: Durable sink for ``tool-start``, ``tool-result``, and ``tool-error``.
-        model: Resolved model or fallback chain.
+        model: Resolved model the run asks first.
+        capabilities: Run-scoped capabilities, such as provider retry and failover.
         model_settings: Per-request settings such as the provider timeout.
         usage_limits: Request and tool-call budget for the whole run.
         timeout_seconds: Wall-clock deadline for the whole run; unbounded when unset.
@@ -1058,93 +1132,29 @@ async def run_agent(
         AgentRunError: The run exceeds its budget or deadline, or the model misbehaves.
         FallbackExceptionGroup: Every model in a fallback chain fails.
 
-    Only tools named in ``AGENT_TOOL_TASKS`` are reported. Events carry bounded
-    arguments and a result summary, never prompts or full tool content. The
-    request limit and per-request timeout bound a run only by their product, so
-    the deadline keeps one slow advisory run from consuming its whole phase.
+    The request limit and per-request timeout bound a run only by their product, so
+    the deadline keeps one slow advisory run from consuming its whole phase. A run
+    that passes it raises ``RunTimedOut``, which is an ``AgentRunError``.
     """
-    try:
-        async with asyncio.timeout(timeout_seconds) as deadline:
-            return await _iterate_agent(
-                agent,
-                prompt,
-                deps=deps,
-                emitter=emitter,
-                model=model,
-                model_settings=model_settings,
-                usage_limits=usage_limits,
-            )
-    except TimeoutError as exc:
-        if not deadline.expired():
-            raise
-        raise AgentRunError(
-            f"Agent {agent.name} exceeded its {timeout_seconds:g}-second run deadline"
-        ) from exc
-
-
-async def _iterate_agent(
-    agent: Agent[DepsT, OutputT],
-    prompt: str,
-    *,
-    deps: DepsT,
-    emitter: EventEmitter,
-    model: Model | str,
-    model_settings: ModelSettings | None,
-    usage_limits: UsageLimits | None,
-) -> OutputT:
-    started: dict[str, float] = {}
-    async with agent.iter(
+    result = await agent.run(
         prompt,
         deps=deps,
         model=model,
         model_settings=model_settings,
         usage_limits=usage_limits,
-    ) as run:
-        async for node in run:
-            if Agent.is_call_tools_node(node):
-                for part in node.model_response.parts:
-                    if isinstance(part, ToolCallPart) and part.tool_name in AGENT_TOOL_TASKS:
-                        task_id, tool_type = AGENT_TOOL_TASKS[part.tool_name]
-                        started[part.tool_call_id] = time.monotonic()
-                        await emitter.emit_tool_start(
-                            task_id,
-                            part.tool_call_id,
-                            tool_type,
-                            part.tool_name,
-                            _tool_arguments(part),
-                        )
-            elif Agent.is_model_request_node(node):
-                for returned in node.request.parts:
-                    if not isinstance(returned, ToolReturnPart):
-                        continue
-                    began = started.pop(returned.tool_call_id, None)
-                    if began is None or returned.tool_name not in AGENT_TOOL_TASKS:
-                        continue
-                    task_id, _ = AGENT_TOOL_TASKS[returned.tool_name]
-                    if returned.outcome != "success":
-                        # A retried, failed, or denied call returns its feedback as content.
-                        await emitter.emit_tool_error(
-                            task_id, returned.tool_call_id, _bounded(returned.model_response_str())
-                        )
-                        continue
-                    await emitter.emit_tool_result(
-                        task_id,
-                        returned.tool_call_id,
-                        summarize_tool_result(returned.content),
-                        int((time.monotonic() - began) * 1000),
-                    )
-        usage = run.usage
-        logfire.info(
-            "agent_run_complete",
-            agent=agent.name,
-            requests=usage.requests,
-            tool_calls=usage.tool_calls,
-            input_tokens=usage.input_tokens,
-            output_tokens=usage.output_tokens,
-        )
-        if run.result is None:
-            raise AgentRunError(f"Agent {agent.name} ended without a result")
-        return run.result.output
+        timeout=timeout_seconds,
+        capabilities=[ToolEvents(emitter), *capabilities],
+    )
+    usage = result.usage
+    logfire.info(
+        "agent_run_complete",
+        agent=agent.name,
+        requests=usage.requests,
+        tool_calls=usage.tool_calls,
+        input_tokens=usage.input_tokens,
+        output_tokens=usage.output_tokens,
+    )
+    return result.output
 
 
 def challenger_affordable(

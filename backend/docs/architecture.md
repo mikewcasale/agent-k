@@ -35,10 +35,13 @@ Pydantic Graph defined in `agent_k.lycurgus`:
 The worker reports the `mission-complete` event before committing a terminal job. The store rejects
 a completion whose terminal event, sequence, mission identifier, or artifacts do not match.
 
-Discovery and research resolve `AGENT_K_MODEL` followed by `AGENT_K_FALLBACK_MODELS` into one
-ordered chain. A later model is used only after a provider API failure, and every run is bounded by
-a request limit, a tool-call limit, and a per-request timeout. Runs are iterated node by node so
-each tool call is reported as a mission event. When the discovery agent fails, the mission selects
+Discovery and research ask `AGENT_K_MODEL` first and then each of `AGENT_K_FALLBACK_MODELS` in
+order. A request that fails for a transient reason, such as a rate limit or an unavailable
+provider, is attempted up to three times on the same model before the next model is asked; any
+other provider API failure moves to the next model at once. Every run is bounded by a request
+limit, a tool-call limit, a per-request timeout, and a wall-clock deadline. A run-scoped Pydantic
+AI capability wraps tool validation and execution, so each tool call is reported as a mission
+event. When the discovery agent fails, the mission selects
 among the candidates that already satisfy its hard constraints by time remaining, then prize pool,
 and reports the fallback as a task error.
 

@@ -24,8 +24,15 @@ from pydantic_ai import (
     ToolReturnPart,
     capture_run_messages,
 )
-from pydantic_ai.exceptions import AgentRunError, UnexpectedModelBehavior
-from pydantic_ai.models.fallback import FallbackModel
+from pydantic_ai.capabilities import ModelFallback, RetryOnModelErrors
+from pydantic_ai.exceptions import (
+    AgentRunError,
+    ModelAuthenticationError,
+    ModelHTTPError,
+    ModelUnavailableError,
+    RunTimedOut,
+    UnexpectedModelBehavior,
+)
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.openai import OpenAIChatModel
 from sklearn.datasets import load_breast_cancer, load_diabetes
@@ -72,7 +79,7 @@ from agent_k.mission import (
     summarize_tool_result,
 )
 from agent_k.models import Competition, CompetitionType, EvaluationMetric, LeaderboardEntry
-from agent_k.providers import resolve_model
+from agent_k.providers import MODEL_ATTEMPTS, model_resilience, resolve_model
 from agent_k.sandbox import SandboxLimits
 from agent_k.scientist import (
     ScientistDeps,
@@ -86,25 +93,26 @@ from agent_k.scientist import (
 __all__ = ()
 
 
-def test_single_model_resolves_without_a_fallback_wrapper() -> None:
+def test_primary_model_resolves_to_one_model_without_a_wrapper() -> None:
     model = resolve_model("devstral:http://127.0.0.1:1/v1")
 
     assert isinstance(model, OpenAIChatModel)
-    assert resolve_model("openai:gpt-5.2", "", "openai:gpt-5.2") == "openai:gpt-5.2"
+    assert resolve_model("openai:gpt-5.2") == "openai:gpt-5.2"
 
 
-def test_distinct_models_resolve_to_an_ordered_fallback_chain() -> None:
-    model = resolve_model(
-        "devstral:http://127.0.0.1:1/v1",
-        "devstral:http://127.0.0.1:2/v1",
-        "devstral:http://127.0.0.1:1/v1",
-    )
+def test_resilience_retries_one_model_and_fails_over_distinct_fallbacks() -> None:
+    primary = "devstral:http://127.0.0.1:1/v1"
 
-    assert isinstance(model, FallbackModel)
-    assert [str(item.base_url) for item in model.models] == [
-        "http://127.0.0.1:1/v1/",
-        "http://127.0.0.1:2/v1/",
-    ]
+    alone = model_resilience(primary, "", primary)
+    chained = model_resilience(primary, "devstral:http://127.0.0.1:2/v1", primary, "openai:gpt-5.2")
+
+    assert [type(capability) for capability in alone] == [RetryOnModelErrors]
+    retry, fallback = chained
+    assert isinstance(retry, RetryOnModelErrors) and retry.max_attempts == MODEL_ATTEMPTS
+    assert isinstance(fallback, ModelFallback)
+    first, second = fallback.models
+    assert isinstance(first, OpenAIChatModel) and str(first.base_url) == "http://127.0.0.1:2/v1/"
+    assert second == "openai:gpt-5.2"
 
 
 def test_primary_model_is_required() -> None:
@@ -663,7 +671,7 @@ async def test_agent_run_deadline_is_reported_as_a_run_failure() -> None:
     agent = Agent(model=None, name="advisor")
     emitter = EventEmitter("mission", _ClosedSink())
 
-    with pytest.raises(AgentRunError, match="advisor exceeded its 0.05-second run deadline"):
+    with pytest.raises(RunTimedOut) as timed_out:
         await run_agent(
             agent,
             "Advise.",
@@ -672,6 +680,7 @@ async def test_agent_run_deadline_is_reported_as_a_run_failure() -> None:
             model=FunctionModel(stalled),
             timeout_seconds=0.05,
         )
+    assert isinstance(timed_out.value, AgentRunError)
     with pytest.raises(TimeoutError, match="provider socket"):
         await run_agent(
             agent,
@@ -725,3 +734,123 @@ def test_checkpoint_scores_read_only_fully_evaluated_programs(tmp_path: Path) ->
 
     assert checkpoint_scores(tmp_path) == [0.8, 0.65]
     assert checkpoint_scores(tmp_path / "absent") == []
+
+
+class _RecordingSink:
+    """Event sink that keeps each appended event in order."""
+
+    def __init__(self) -> None:
+        self.events: list[tuple[EventType, EventData]] = []
+
+    async def append_event(
+        self, mission_id: str, event_type: EventType, data: EventData, *, timestamp: datetime
+    ) -> AgentKEvent:
+        self.events.append((event_type, data))
+        return AgentKEvent(
+            event_id=uuid.uuid4().hex,
+            sequence=len(self.events),
+            mission_id=mission_id,
+            type=event_type,
+            timestamp=timestamp,
+            data=data,
+        )
+
+
+async def test_agent_tool_calls_are_reported_as_they_start_fail_and_return() -> None:
+    profile = profile_training_data(load_breast_cancer(as_frame=True).frame)
+    calls: list[tuple[str, dict[str, str]]] = [
+        ("search_papers", {"query": "ab"}),
+        ("leaderboard", {}),
+    ]
+
+    def scripted(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        step = sum(isinstance(message, ModelResponse) for message in messages)
+        if step < len(calls):
+            name, arguments = calls[step]
+            return ModelResponse(parts=[ToolCallPart(name, arguments, tool_call_id=f"call-{step}")])
+        report = {"summary": "No external evidence.", "recommendations": ["Tune folds."]}
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, report)])
+
+    sink = _RecordingSink()
+    async with httpx.AsyncClient() as client:
+        # Nothing listens on this port, so the leaderboard read fails and the tool says so.
+        settings = KaggleSettings(  # type: ignore[call-arg]
+            _env_file=None,
+            api_token=SecretStr("KGAT_example"),
+            base_url="http://127.0.0.1:9/api/v1",
+            max_retries=0,
+        )
+        deps = ScientistDeps(
+            client, KaggleAdapter(settings, client), _competition("example", days=30), profile
+        )
+        report = await run_agent(
+            scientist_agent,
+            "Research.",
+            deps=deps,
+            emitter=EventEmitter("mission", sink),
+            model=FunctionModel(scripted),
+        )
+
+    assert report.recommendations == ("Tune folds.",)
+    assert [event_type for event_type, _ in sink.events] == [
+        "tool-start",
+        "tool-error",
+        "tool-start",
+        "tool-result",
+    ]
+    started, failed, restarted, returned = (data for _, data in sink.events)
+    assert isinstance(started, dict) and isinstance(failed, dict)
+    assert isinstance(restarted, dict) and isinstance(returned, dict)
+    assert started["taskId"] == "research-techniques" and started["params"] == {"query": "ab"}
+    assert failed["toolCallId"] == "call-0" and "at least 3 characters" in str(failed["error"])
+    assert restarted["operation"] == "leaderboard" and restarted["toolType"] == "kaggle_mcp"
+    assert returned["toolCallId"] == "call-1"
+    assert "unavailable" in str(returned["result"])
+    assert isinstance(returned["durationMs"], int)
+
+
+async def test_agent_run_repeats_a_request_its_provider_failed_transiently() -> None:
+    attempts = 0
+
+    def flaky(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise ModelHTTPError.for_category(
+                ModelUnavailableError, status_code=503, model_name="flaky", retry_after=0.01
+            )
+        return ModelResponse(parts=[TextPart("done")])
+
+    def rejected(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal attempts
+        attempts += 1
+        raise ModelHTTPError.for_category(
+            ModelAuthenticationError, status_code=401, model_name="rejected"
+        )
+
+    agent = Agent(model=None, name="advisor")
+    emitter = EventEmitter("mission", _ClosedSink())
+    capabilities = model_resilience("devstral:http://127.0.0.1:1/v1")
+
+    output = await run_agent(
+        agent,
+        "Advise.",
+        deps=None,
+        emitter=emitter,
+        model=FunctionModel(flaky),
+        capabilities=capabilities,
+    )
+
+    assert output == "done" and attempts == 2
+    attempts = 0
+    with pytest.raises(ModelHTTPError):
+        await run_agent(
+            agent,
+            "Advise.",
+            deps=None,
+            emitter=emitter,
+            model=FunctionModel(rejected),
+            capabilities=capabilities,
+        )
+    # Rejected credentials are not transient, so the request is made once.
+    assert attempts == 1

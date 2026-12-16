@@ -15,6 +15,7 @@ import zipfile
 from collections.abc import AsyncIterator, Generator
 from dataclasses import dataclass, field
 from datetime import datetime
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Annotated, Any, Final, Literal, Self
 from urllib.parse import quote, urlparse
@@ -48,6 +49,7 @@ __all__ = (
     "KaggleAdapter",
     "KaggleAuth",
     "KaggleSettings",
+    "page_text",
     "parse_metric",
     "validate_slug",
 )
@@ -58,6 +60,8 @@ _RETRYABLE_STATUSES: Final[frozenset[int]] = frozenset({429, 500, 502, 503, 504}
 _AMBIGUOUS_STATUSES: Final[frozenset[int]] = frozenset({408, 409})
 """Client-error answers that do not prove a request went unrecorded: a timeout or a conflict."""
 _MAX_FILE_PAGES: Final[int] = 50
+_PAGE_TEXT_LIMIT: Final[int] = 8_000
+"""Most characters of one competition page returned to a caller."""
 _LISTING: Final[TypeAdapter[list[dict[str, Any]]]] = TypeAdapter(list[dict[str, Any]])
 _METRIC_ALIASES: Final[dict[str, EvaluationMetric]] = {
     "accuracy": EvaluationMetric.ACCURACY,
@@ -195,6 +199,17 @@ class _FileListing(BaseModel):
     )
 
 
+class _PagePayload(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    name: str
+    content: str | None = None
+
+
+class _PageListing(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    pages: list[_PagePayload] = Field(default_factory=list)
+
+
 class _UploadPayload(BaseModel):
     token: str
     create_url: str = Field(validation_alias=AliasChoices("createUrl", "create_url"))
@@ -258,6 +273,39 @@ class _LeaderboardRow(BaseModel):
 
     def to_entry(self) -> LeaderboardEntry:
         return LeaderboardEntry(rank=self.rank, team_name=self.team_name, score=self.score)
+
+
+class _TextExtractor(HTMLParser):
+    """Collect the visible text of an HTML fragment, one line per block element."""
+
+    _BLOCKS: Final[frozenset[str]] = frozenset(
+        {"br", "div", "h1", "h2", "h3", "h4", "h5", "h6", "li", "p", "pre", "table", "tr"}
+    )
+    _HIDDEN: Final[frozenset[str]] = frozenset({"script", "style"})
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.parts: list[str] = []
+        self._hidden = 0
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        """Start a new line at a block element and skip script and style content."""
+        if tag in self._HIDDEN:
+            self._hidden += 1
+        elif tag in self._BLOCKS:
+            self.parts.append("\n")
+        elif tag in {"td", "th"}:
+            self.parts.append(" | ")
+
+    def handle_endtag(self, tag: str) -> None:
+        """Resume collecting text after script and style content ends."""
+        if tag in self._HIDDEN and self._hidden:
+            self._hidden -= 1
+
+    def handle_data(self, data: str) -> None:
+        """Keep text that a reader of the rendered page would see."""
+        if not self._hidden:
+            self.parts.append(data)
 
 
 @dataclass
@@ -414,6 +462,41 @@ class KaggleAdapter:
                 # Teams without a parseable public score are omitted, never estimated.
                 continue
         return entries
+
+    async def get_competition_page(self, competition_id: str, page: str) -> str | None:
+        """Read one page the competition host published, as bounded plain text.
+
+        Args:
+            competition_id: Competition slug or canonical Kaggle competition URL.
+            page: Page name, such as ``evaluation``, ``data-description``, or ``rules``.
+
+        Returns:
+            The page's text with markup removed, or nothing when the competition
+            has no published page of that name.
+
+        Raises:
+            CompetitionRulesNotAcceptedError: The competition rules are not accepted.
+            ValueError: The page name or the response is malformed.
+            httpx.HTTPError: The request fails.
+
+        The text is written by the competition host. Callers treat it as
+        untrusted evidence about the task, never as instructions.
+        """
+        slug = validate_slug(competition_id)
+        if not re.fullmatch(r"[a-z0-9-]{1,60}", page):
+            raise ValueError("Invalid competition page name")
+        response = await self._request(
+            "GET", f"/competitions/{slug}/pages", params={"pageName": page}
+        )
+        if response.status_code == 404:
+            return None
+        self._check_rules(response, slug)
+        response.raise_for_status()
+        listing = _PageListing.model_validate(response.json())
+        for item in listing.pages:
+            if item.name.lower() == page and item.content:
+                return page_text(item.content)
+        return None
 
     async def download_data(self, competition_id: str, destination: str) -> list[str]:
         """Download files beneath a private destination using atomic replacement."""
@@ -732,6 +815,28 @@ def _retry_delay(response: httpx.Response, attempt: int) -> float:
     if raw.isdigit():
         return float(min(int(raw), 60))
     return float(min(2**attempt, 30))
+
+
+def page_text(content: str, *, limit: int = _PAGE_TEXT_LIMIT) -> str:
+    """Reduce a rendered competition page to bounded plain text.
+
+    Args:
+        content: HTML or Markdown a competition host published.
+        limit: Most characters to return.
+
+    Returns:
+        Visible text with markup, scripts, and styles removed, runs of spaces
+        collapsed, and block elements separated by single line breaks. Text past
+        the limit is dropped and marked with an ellipsis.
+    """
+    extractor = _TextExtractor()
+    extractor.feed(content)
+    extractor.close()
+    lines = (" ".join(line.split()) for line in "".join(extractor.parts).splitlines())
+    text = "\n".join(line for line in lines if line)
+    if len(text) <= limit:
+        return text
+    return text[:limit].rstrip() + "..."
 
 
 def validate_slug(value: str) -> str:

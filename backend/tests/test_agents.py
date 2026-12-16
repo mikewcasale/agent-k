@@ -761,6 +761,7 @@ async def test_agent_tool_calls_are_reported_as_they_start_fail_and_return() -> 
     calls: list[tuple[str, dict[str, str]]] = [
         ("search_papers", {"query": "ab"}),
         ("leaderboard", {}),
+        ("competition_page", {"page": "evaluation"}),
     ]
 
     def scripted(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -797,8 +798,13 @@ async def test_agent_tool_calls_are_reported_as_they_start_fail_and_return() -> 
         "tool-error",
         "tool-start",
         "tool-result",
+        "tool-start",
+        "tool-result",
     ]
-    started, failed, restarted, returned = (data for _, data in sink.events)
+    started, failed, restarted, returned, _, page = (data for _, data in sink.events)
+    assert isinstance(page, dict) and page["taskId"] == "research-techniques"
+    assert "evaluation page is unavailable" in str(page["result"])
+    assert deps.pages == {}
     assert isinstance(started, dict) and isinstance(failed, dict)
     assert isinstance(restarted, dict) and isinstance(returned, dict)
     assert started["taskId"] == "research-techniques" and started["params"] == {"query": "ab"}

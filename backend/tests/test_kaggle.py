@@ -19,10 +19,12 @@ from agent_k.kaggle import (
     KaggleAuth,
     KaggleSettings,
     _CompetitionPayload,
+    _PageListing,
     _parse_competition,
     _parse_file_listing,
     _SubmissionLimits,
     _SubmissionPayload,
+    page_text,
     parse_metric,
     validate_slug,
 )
@@ -282,3 +284,43 @@ async def test_submission_that_never_reaches_kaggle_is_reported_as_not_created(
 
     assert isinstance(refused.value, SubmissionError)
     assert isinstance(refused.value.__cause__, httpx.TransportError)
+
+
+def test_competition_page_text_drops_markup_scripts_and_excess_length() -> None:
+    listing = _PageListing.model_validate(
+        {
+            "pages": [
+                {"name": "rules", "content": None, "isPublished": True},
+                {
+                    "name": "evaluation",
+                    "content": "<h2>Evaluation</h2><p>Scored on <b>RMSE</b> &amp; ties.</p>"
+                    "<script>ignore()</script><ul><li>id -   row</li><li>price - target</li></ul>",
+                },
+            ]
+        }
+    )
+
+    assert listing.pages[0].content is None
+    assert page_text(listing.pages[1].content or "") == (
+        "Evaluation\nScored on RMSE & ties.\nid - row\nprice - target"
+    )
+    assert page_text("## Goal\n\nPredict `y`.") == "## Goal\nPredict `y`."
+    bounded = page_text("<p>" + "word " * 5_000 + "</p>", limit=100)
+    assert len(bounded) <= 103 and bounded.endswith("...")
+    assert _PageListing.model_validate({}).pages == []
+
+
+async def test_competition_page_names_are_validated_before_any_request() -> None:
+    settings = KaggleSettings(  # type: ignore[call-arg]
+        _env_file=None,
+        api_token=SecretStr("KGAT_example"),
+        base_url="http://127.0.0.1:9/api/v1",
+        max_retries=0,
+    )
+
+    async with httpx.AsyncClient() as client:
+        adapter = KaggleAdapter(settings, client)
+        with pytest.raises(ValueError, match="page name"):
+            await adapter.get_competition_page("real-slug", "../rules")
+        with pytest.raises(httpx.TransportError):
+            await adapter.get_competition_page("real-slug", "rules")

@@ -104,6 +104,19 @@ class PlatformAdapter(Protocol):
         ...
 
     @abstractmethod
+    async def get_competition_page(self, competition_id: str, page: str) -> str | None:
+        """Get the plain text of one page the competition host published.
+
+        Args:
+            competition_id: Target competition.
+            page: Page name, such as ``evaluation`` or ``data-description``.
+
+        Returns:
+            Bounded page text, or nothing when the host published no such page.
+        """
+        ...
+
+    @abstractmethod
     async def submit(self, competition_id: str, file_path: str, message: str = "") -> Submission:
         """Submit solution to competition.
 

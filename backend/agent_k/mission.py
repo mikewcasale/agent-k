@@ -114,6 +114,7 @@ __all__ = (
 
 AGENT_TOOL_TASKS: Final[dict[str, tuple[str, str]]] = {
     "discover": ("discovery-search", "kaggle_mcp"),
+    "competition_page": ("research-techniques", "kaggle_mcp"),
     "leaderboard": ("research-leaderboard", "kaggle_mcp"),
     "search_papers": ("research-techniques", "web_search"),
 }

@@ -12,7 +12,7 @@ import shutil
 import time
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, Self
+from typing import Any, Final, Self
 
 import numpy as np
 import pandas as pd
@@ -51,6 +51,9 @@ __all__ = (
     "write_submission",
     "write_candidate_predictions",
 )
+
+_SPLITTABLE_CLASS_ROWS: Final[int] = 3
+"""Fewest rows of one class that can be in the fit partition and both holdouts."""
 
 
 class CandidateEngine(StrEnum):
@@ -375,6 +378,10 @@ def materialize_trusted_splits(
     The validation candidate trains on the fit partition. The acceptance
     candidate trains on all non-acceptance rows, including validation rows,
     but neither candidate input contains its own holdout labels.
+
+    A class needs three rows to be in the fit partition and both holdouts. Rows of
+    a smaller class all go to the fit partition, so every candidate still trains
+    on every class and the holdouts are stratified over the remaining classes.
     """
     if not 0.0 < validation_fraction < 1.0:
         raise ValueError("validation_fraction must be between zero and one")
@@ -386,12 +393,17 @@ def materialize_trusted_splits(
     source = read_table(_safe_artifact_path(dataset_root, manifest.train.path))
     row_indices = np.arange(len(source))
     stratify = _stratification_values(source, manifest)
+    pinned = np.zeros(len(source), dtype=bool)
+    if stratify is not None:
+        counts = pd.Series(stratify).value_counts()
+        pinned = np.isin(stratify, counts.index[counts < _SPLITTABLE_CLASS_ROWS])
+    splittable = row_indices[~pinned]
     development, acceptance = train_test_split(
-        row_indices,
+        splittable,
         test_size=acceptance_fraction,
         random_state=seed,
         shuffle=True,
-        stratify=stratify,
+        stratify=stratify[splittable] if stratify is not None else None,
     )
     validation_share = validation_fraction / (1.0 - acceptance_fraction)
     development_stratify = stratify[development] if stratify is not None else None
@@ -402,6 +414,8 @@ def materialize_trusted_splits(
         shuffle=True,
         stratify=development_stratify,
     )
+    fit = np.concatenate((fit, row_indices[pinned]))
+    development = np.concatenate((development, row_indices[pinned]))
     candidate_root.mkdir(parents=True, exist_ok=True)
     trusted_root.mkdir(parents=True, exist_ok=True)
     validation_split = _materialize_split(
@@ -809,11 +823,7 @@ def _stratification_values(
         return None
     if len(manifest.target_columns) != 1:
         raise ValueError("stratified splitting requires exactly one classification target")
-    values = source[manifest.target_columns[0]].to_numpy()
-    counts = pd.Series(values).value_counts()
-    if (counts < 3).any():
-        raise ValueError("every class needs at least three rows for trusted three-way splitting")
-    return values
+    return source[manifest.target_columns[0]].to_numpy()
 
 
 def _validate_separate_roots(candidate_root: Path, trusted_root: Path) -> None:

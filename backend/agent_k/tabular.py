@@ -174,6 +174,9 @@ class _FitRecord:
     gain: dict[str, float] = field(default_factory=dict)
     """Split gain accumulated per model feature across every predicting model."""
 
+    pinned_rows: int = 0
+    """Training rows kept in every fit because their class is too small to hold out."""
+
     def observe_stopping(self, model: lgb.LGBMModel) -> int:
         """Record where one model stopped and return its best round."""
         best = int(model.best_iteration_ or model.n_estimators_)
@@ -205,6 +208,7 @@ class _FitRecord:
                 name: round(gain / total, 4) for name, gain in ranked[:_REPORTED_FEATURES]
             },
             "unused_feature_count": sum(gain <= 0.0 for gain in self.gain.values()),
+            "rows_never_held_out": self.pinned_rows,
         }
 
 
@@ -852,7 +856,8 @@ def _fit_lightgbm_classifier(
     if held_out is None:
         hard = np.argmax(probabilities, axis=1)
     else:
-        threshold = _tune_threshold(spec.metric_id, encoded == 1, held_out[:, 1])
+        scored = ~np.isnan(held_out[:, 1])
+        threshold = _tune_threshold(spec.metric_id, (encoded == 1)[scored], held_out[scored, 1])
         hard = (probabilities[:, 1] >= threshold).astype(np.int64)
     return {columns[0]: np.asarray([labels[index] for index in hard], dtype=object)}, threshold
 
@@ -911,29 +916,48 @@ def _partitions(
     seed: int,
     *,
     strata: np.ndarray[Any, Any] | None,
-) -> list[_Partition]:
-    """Split training rows only; validation and acceptance rows never reach a candidate."""
+) -> tuple[list[_Partition], int]:
+    """Split training rows only; validation and acceptance rows never reach a candidate.
+
+    Returns:
+        Each partition's fit rows and held-out rows, and the number of rows that
+        are in every fit and never held out.
+
+    A class with fewer rows than there are folds, or a single row under one
+    holdout, cannot appear on both sides of every split. Its rows stay in every
+    fit, so each model still trains on every class, and the split is stratified
+    over the remaining rows.
+    """
     indices = np.arange(rows)
     if plan.folds == 1 and plan.early_stopping_rounds == 0:
-        return [(indices, None)]
+        return [(indices, None)], 0
+    pinned = np.zeros(rows, dtype=bool)
+    if strata is not None:
+        pinned = (np.bincount(strata) < max(2, plan.folds))[strata]
+    free, kept = indices[~pinned], indices[pinned]
+    labels = None if strata is None else strata[free]
+    if len(free) < max(2, plan.folds * 2):
+        raise ValueError(
+            f"{plan.folds} folds require at least {max(2, plan.folds * 2)} training rows "
+            "in classes large enough to hold out"
+        )
     if plan.folds == 1:
         fit, holdout = train_test_split(
-            indices,
+            free,
             test_size=_HOLDOUT_FRACTION,
             random_state=seed,
             shuffle=True,
-            stratify=strata,
+            stratify=labels,
         )
-        return [(np.sort(fit), np.sort(holdout))]
-    if rows < plan.folds * 2:
-        raise ValueError(f"{plan.folds} folds require at least {plan.folds * 2} training rows")
-    if strata is None:
-        splitter = KFold(n_splits=plan.folds, shuffle=True, random_state=seed)
-        return [(fit, holdout) for fit, holdout in splitter.split(indices)]
-    if np.bincount(strata).min() < plan.folds:
-        raise ValueError("folds exceeds the number of training rows in the smallest class")
-    stratified = StratifiedKFold(n_splits=plan.folds, shuffle=True, random_state=seed)
-    return [(fit, holdout) for fit, holdout in stratified.split(indices, strata)]
+        return [(np.sort(np.concatenate((fit, kept))), np.sort(holdout))], len(kept)
+    if labels is None:
+        positions = KFold(n_splits=plan.folds, shuffle=True, random_state=seed).split(free)
+    else:
+        stratified = StratifiedKFold(n_splits=plan.folds, shuffle=True, random_state=seed)
+        positions = stratified.split(free, labels)
+    return [
+        (np.sort(np.concatenate((free[fit], kept))), free[holdout]) for fit, holdout in positions
+    ], len(kept)
 
 
 def _fit_lightgbm_ensemble(
@@ -962,9 +986,11 @@ def _fit_lightgbm_ensemble(
     With ``hold_out`` and at least two folds, the second value holds each training
     row's output from the fold models that did not fit it, averaged over seeds.
     Early stopping also reads those rows, so the outputs are slightly optimistic.
+    A row that was never held out, because its class is too small, is not a number.
     """
     predictions: list[np.ndarray[Any, Any]] = []
     held_out: np.ndarray[Any, Any] | None = None
+    covered = np.zeros(len(train), dtype=bool)
 
     def fit(
         model: lgb.LGBMModel,
@@ -991,7 +1017,8 @@ def _fit_lightgbm_ensemble(
     for member in range(plan.seeds):
         member_seed = seed + member
         randomness = {"random_state": member_seed}
-        for fit_rows, holdout_rows in _partitions(len(train), plan, member_seed, strata=strata):
+        partitions, record.pinned_rows = _partitions(len(train), plan, member_seed, strata=strata)
+        for fit_rows, holdout_rows in partitions:
             model = build(randomness)
             stopping = holdout_rows is not None and plan.early_stopping_rounds > 0
             offset = fit(model, fit_rows, holdout_rows if stopping else None)
@@ -1007,6 +1034,9 @@ def _fit_lightgbm_ensemble(
                 if held_out is None:
                     held_out = np.zeros((len(train), *output.shape[1:]), dtype=np.float64)
                 held_out[holdout_rows] += output / plan.seeds
+                covered[holdout_rows] = True
+    if held_out is not None:
+        held_out[~covered] = np.nan
     return np.mean(predictions, axis=0), held_out
 
 

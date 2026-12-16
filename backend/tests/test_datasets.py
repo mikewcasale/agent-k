@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pandas as pd
 import pytest
-from sklearn.datasets import load_breast_cancer, load_diabetes
+from sklearn.datasets import load_breast_cancer, load_diabetes, load_wine
 
 from agent_k.datasets import ProblemType, discover_dataset
 from agent_k.evaluator import materialize_trusted_splits
@@ -116,3 +116,25 @@ def test_archive_entry_conflicting_with_an_existing_file_is_rejected(tmp_path: P
     with pytest.raises(ValueError, match="conflicts with existing file train.csv"):
         _extract_archives(root)
     assert len(pd.read_csv(root / "train.csv")) == len(frame)
+
+
+def test_a_class_too_small_to_split_stays_in_the_fit_partition(tmp_path: Path) -> None:
+    wine = load_wine(as_frame=True).frame
+    common = wine[wine["target"] != 2].sample(frac=1.0, random_state=3)
+    rare = wine[wine["target"] == 2].head(2)
+    dataset_root = tmp_path / "competition"
+    # The first four fifths become the training table, so both rare rows are in it.
+    _write_competition(dataset_root, pd.concat((rare, common)), "target")
+    manifest = discover_dataset(dataset_root, metric_id="logLoss")
+
+    splits = materialize_trusted_splits(
+        manifest, dataset_root, tmp_path / "candidate-inputs", tmp_path / "trusted-labels"
+    )
+
+    assert manifest.class_labels == ("0", "1", "2")
+    for split in (splits.validation, splits.acceptance):
+        fit = pd.read_csv(Path(split.candidate_input_root) / "train.csv")
+        held_out = pd.read_csv(split.trusted_labels_path)
+        assert (fit["target"] == 2).sum() == 2
+        assert set(held_out["target"]) == {0, 1}
+        assert not set(fit["row_id"]) & set(held_out["row_id"])

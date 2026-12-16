@@ -499,17 +499,40 @@ def test_log_target_transform_rejects_unsupported_targets(tmp_path: Path) -> Non
         )
 
 
-def test_fold_count_cannot_exceed_smallest_class(tmp_path: Path) -> None:
+def test_folds_keep_a_class_too_small_to_hold_out_in_every_fit(tmp_path: Path) -> None:
+    wine = load_wine(as_frame=True).frame
+    common = wine[wine["target"] != 2].sample(frac=1.0, random_state=3)
+    # The first four fifths become the training table, so all three rare rows are in it.
+    frame = pd.concat((wine[wine["target"] == 2].head(3), common))
+
+    score, diagnostics, predictions = _score(
+        tmp_path,
+        "rare",
+        frame,
+        MetricId.LOG_LOSS,
+        {"folds": 5, "early_stopping_rounds": 20, "n_estimators": 300},
+    )
+    single, single_diagnostics, _ = _score(
+        tmp_path,
+        "rare-holdout",
+        pd.concat((wine[wine["target"] == 2].head(1), common)),
+        MetricId.LOG_LOSS,
+        {"early_stopping_rounds": 20, "n_estimators": 300},
+    )
+
+    assert diagnostics["rows_never_held_out"] == 3
+    assert len(cast("list[int]", diagnostics["best_iterations"])) == 5
+    assert predictions.filter(like="__probability__").shape[1] == 3
+    assert 0.0 < score < 0.5
+    assert single_diagnostics["rows_never_held_out"] == 1
+    assert 0.0 < single < 0.5
+
+
+def test_folds_require_enough_rows_in_classes_that_can_be_held_out(tmp_path: Path) -> None:
     frame = load_breast_cancer(as_frame=True).frame
-    rare = pd.concat((frame[frame["target"] == 0].head(3), frame[frame["target"] == 1].head(60)))
-    with pytest.raises(ValueError, match="smallest class"):
-        _score(
-            tmp_path,
-            "rare",
-            rare.sample(frac=1.0, random_state=1),
-            MetricId.AUC,
-            {"folds": 5},
-        )
+    tiny = pd.concat((frame[frame["target"] == 0].head(6), frame[frame["target"] == 1].head(6)))
+    with pytest.raises(ValueError, match="large enough to hold out"):
+        _score(tmp_path, "tiny", tiny, MetricId.AUC, {"folds": 5})
 
 
 def test_seed_feature_engineering_leaves_the_real_diabetes_baseline_unchanged(

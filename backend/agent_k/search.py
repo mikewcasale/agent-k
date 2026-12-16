@@ -8,8 +8,7 @@ from __future__ import annotations as _annotations
 
 from typing import Any, Literal, cast
 
-from pydantic_ai import RunContext
-from pydantic_ai.builtin_tools import WebFetchTool, WebSearchTool, WebSearchUserLocation
+from pydantic_ai import RunContext, WebFetchTool, WebSearchTool, WebSearchUserLocation
 from pydantic_ai.models.openai import OpenAIChatModel
 
 __all__ = (

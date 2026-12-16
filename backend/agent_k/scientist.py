@@ -38,7 +38,9 @@ _LEADERBOARD_LIMIT: Final[int] = 50
 _PAPER_LIMIT: Final[int] = 5
 _SUMMARY_LIMIT: Final[int] = 1200
 _TOOL_RETRIES: Final[int] = 2
-"""Retries per tool; a toolset built outside its agent does not inherit the agent's."""
+"""Retries per tool call; the agent's toolsets inherit it."""
+_OUTPUT_RETRIES: Final[int] = 4
+"""Retries for a final output that fails validation."""
 
 SCIENTIST_SYSTEM_PROMPT = """Research the supplied competition and training-only profile.
 Use leaderboard and paper tools for evidence. Cite only observed URLs. Recommend
@@ -107,9 +109,7 @@ class _Paper(BaseModel):
     summary: str
 
 
-scientist_toolset: FunctionToolset[ScientistDeps] = FunctionToolset(
-    id="scientist", max_retries=_TOOL_RETRIES
-)
+scientist_toolset: FunctionToolset[ScientistDeps] = FunctionToolset(id="scientist")
 
 
 @scientist_toolset.tool
@@ -178,8 +178,7 @@ scientist_agent: Agent[ScientistDeps, ResearchReport] = Agent(
     instructions=SCIENTIST_SYSTEM_PROMPT,
     toolsets=[scientist_toolset],
     name="scientist",
-    retries=_TOOL_RETRIES,
-    output_retries=4,
+    retries={"tools": _TOOL_RETRIES, "output": _OUTPUT_RETRIES},
 )
 
 

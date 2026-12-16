@@ -30,7 +30,9 @@ __all__ = (
 MAX_CANDIDATES: Final[int] = 50
 _DESCRIPTION_LIMIT: Final[int] = 400
 _TOOL_RETRIES: Final[int] = 2
-"""Retries per tool; a toolset built outside its agent does not inherit the agent's."""
+"""Retries per tool call; the agent's toolsets inherit it."""
+_OUTPUT_RETRIES: Final[int] = 4
+"""Retries for a final output that fails validation."""
 
 LOBBYIST_SYSTEM_PROMPT = """Discover real, active competitions using the search tool.
 Respect the supplied mission criteria. Select only competition IDs returned by the
@@ -72,9 +74,7 @@ class CompetitionSummary(BaseModel):
     description: str | None
 
 
-lobbyist_toolset: FunctionToolset[LobbyistDeps] = FunctionToolset(
-    id="lobbyist", max_retries=_TOOL_RETRIES
-)
+lobbyist_toolset: FunctionToolset[LobbyistDeps] = FunctionToolset(id="lobbyist")
 
 
 async def search_candidates(deps: LobbyistDeps) -> list[Competition]:
@@ -121,8 +121,7 @@ lobbyist_agent: Agent[LobbyistDeps, DiscoveryResult] = Agent(
     instructions=LOBBYIST_SYSTEM_PROMPT,
     toolsets=[lobbyist_toolset],
     name="lobbyist",
-    retries=_TOOL_RETRIES,
-    output_retries=4,
+    retries={"tools": _TOOL_RETRIES, "output": _OUTPUT_RETRIES},
 )
 
 

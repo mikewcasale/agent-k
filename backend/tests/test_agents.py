@@ -11,18 +11,20 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import httpx
 import pandas as pd
 import pytest
+from pydantic import SecretStr
 from pydantic_ai import (
     Agent,
     ModelMessage,
     ModelResponse,
-    RetryPromptPart,
     TextPart,
     ToolCallPart,
     ToolReturnPart,
+    capture_run_messages,
 )
-from pydantic_ai.exceptions import AgentRunError
+from pydantic_ai.exceptions import AgentRunError, UnexpectedModelBehavior
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.openai import OpenAIChatModel
@@ -55,6 +57,7 @@ from agent_k.evolution import (
     verification_order,
 )
 from agent_k.hints import profile_training_data, summarize_profile
+from agent_k.kaggle import KaggleAdapter, KaggleSettings
 from agent_k.lobbyist import CompetitionSummary, _summarize, lobbyist_agent, lobbyist_toolset
 from agent_k.memory import MemoryDeps, memory_toolset
 from agent_k.metrics import MetricDirection, MetricId
@@ -72,6 +75,7 @@ from agent_k.models import Competition, CompetitionType, EvaluationMetric, Leade
 from agent_k.providers import resolve_model
 from agent_k.sandbox import SandboxLimits
 from agent_k.scientist import (
+    ScientistDeps,
     _normalize_url,
     profile_report,
     rank_scores,
@@ -193,11 +197,33 @@ def test_candidates_rank_by_time_remaining_then_prize_then_identifier() -> None:
     assert [item.id for item in ranked] == ["long-rich", "long-a", "long-b", "short"]
 
 
-def test_toolsets_carry_the_retry_budget_their_agents_declare() -> None:
-    # A toolset built outside its agent keeps its own budget, one retry by default.
-    for toolset in (lobbyist_toolset, scientist_toolset, memory_toolset):
-        assert toolset.max_retries == 2
-        assert all(tool.max_retries == 2 for tool in toolset.tools.values())
+async def test_agent_tools_inherit_the_retry_budget_their_agent_declares() -> None:
+    frame = load_breast_cancer(as_frame=True).frame
+    profile = profile_training_data(frame)
+
+    def insist(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        # Two characters is below the paper query's minimum, so validation rejects every call.
+        return ModelResponse(parts=[ToolCallPart("search_papers", {"query": "ab"})])
+
+    async with httpx.AsyncClient() as client:
+        adapter = KaggleAdapter(
+            KaggleSettings(_env_file=None, api_token=SecretStr("KGAT_example")),  # type: ignore[call-arg]
+            client,
+        )
+        deps = ScientistDeps(client, adapter, _competition("example", days=30), profile)
+        with capture_run_messages() as messages, pytest.raises(UnexpectedModelBehavior):
+            await scientist_agent.run("Research.", model=FunctionModel(insist), deps=deps)
+
+    outcomes = [
+        part.outcome
+        for message in messages
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    ]
+    assert scientist_toolset.max_retries is None
+    assert outcomes == ["retried", "retried"]
+    # The memory toolset belongs to no agent singleton, so it declares its own budget.
+    assert memory_toolset.max_retries == 2
 
 
 def test_agents_defer_model_resolution_to_execution() -> None:
@@ -604,12 +630,12 @@ def test_memory_tools_return_correctable_mistakes_to_the_model(tmp_path: Path) -
         part
         for message in result.all_messages()
         for part in message.parts
-        if isinstance(part, ToolReturnPart | RetryPromptPart)
+        if isinstance(part, ToolReturnPart)
     ]
-    assert [type(part) for part in returned] == [RetryPromptPart] * 3 + [ToolReturnPart] * 2
-    assert "No memory note named 'plan'" in returned[0].model_response()
-    assert "pattern" in returned[1].model_response()
-    assert "65536 bytes" in returned[2].model_response()
+    assert [part.outcome for part in returned] == ["retried"] * 3 + ["success"] * 2
+    assert "No memory note named 'plan'" in returned[0].model_response_str()
+    assert "pattern" in returned[1].model_response_str()
+    assert "65536 bytes" in returned[2].model_response_str()
     assert returned[4].content == "Stratify folds."
     assert [path.name for path in tmp_path.iterdir()] == ["plan.md"]
 

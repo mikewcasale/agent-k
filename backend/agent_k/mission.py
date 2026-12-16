@@ -26,14 +26,7 @@ import httpx
 import logfire
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 from pydantic.alias_generators import to_camel
-from pydantic_ai import (
-    Agent,
-    ModelSettings,
-    RetryPromptPart,
-    ToolCallPart,
-    ToolReturnPart,
-    UsageLimits,
-)
+from pydantic_ai import Agent, ModelSettings, ToolCallPart, ToolReturnPart, UsageLimits
 from pydantic_ai.exceptions import AgentRunError, FallbackExceptionGroup
 from pydantic_graph import BaseNode, End, GraphRunContext
 
@@ -950,10 +943,18 @@ class MissionContext:
 
 @dataclass
 class DiscoveryNode(BaseNode[MissionState, MissionContext, MissionRunResult]):
-    """Select a competition and transition to research."""
+    """Select a competition and transition to research.
 
-    async def run(self, ctx: GraphRunContext[MissionState, MissionContext]) -> ResearchNode:
+    Every mission enters here. A restored mission that already holds a submission
+    receipt has nothing left to do but reconcile it, so it moves to submission.
+    """
+
+    async def run(
+        self, ctx: GraphRunContext[MissionState, MissionContext]
+    ) -> ResearchNode | SubmissionNode:
         """Complete discovery through the shared phase lifecycle."""
+        if ctx.state.submission is not None:
+            return SubmissionNode()
         await ctx.deps.phase("discovery", ctx.state, ctx.deps.discovery)
         return ResearchNode()
 
@@ -1114,15 +1115,16 @@ async def _iterate_agent(
                         )
             elif Agent.is_model_request_node(node):
                 for returned in node.request.parts:
-                    if not isinstance(returned, ToolReturnPart | RetryPromptPart):
+                    if not isinstance(returned, ToolReturnPart):
                         continue
                     began = started.pop(returned.tool_call_id, None)
                     if began is None or returned.tool_name not in AGENT_TOOL_TASKS:
                         continue
                     task_id, _ = AGENT_TOOL_TASKS[returned.tool_name]
-                    if isinstance(returned, RetryPromptPart):
+                    if returned.outcome != "success":
+                        # A retried, failed, or denied call returns its feedback as content.
                         await emitter.emit_tool_error(
-                            task_id, returned.tool_call_id, _bounded(returned.model_response())
+                            task_id, returned.tool_call_id, _bounded(returned.model_response_str())
                         )
                         continue
                     await emitter.emit_tool_result(
@@ -1131,7 +1133,7 @@ async def _iterate_agent(
                         summarize_tool_result(returned.content),
                         int((time.monotonic() - began) * 1000),
                     )
-        usage = run.usage()
+        usage = run.usage
         logfire.info(
             "agent_run_complete",
             agent=agent.name,
@@ -1264,11 +1266,7 @@ async def run_mission(job: JobLease, client: WorkerApiClient, workdir: Path) -> 
             )
         if "evolution" not in state.phases_completed:
             validate_model_specs(state.criteria.evolution_models or (settings.model,))
-        first: DiscoveryNode | SubmissionNode = (
-            SubmissionNode() if state.submission else DiscoveryNode()
-        )
-        result = await mission_graph.run(first, state=state, deps=context)
-        return result.output
+        return await mission_graph.run(state=state, deps=context, inputs=DiscoveryNode())
 
 
 async def _restore(context: MissionContext, snapshot_id: uuid.UUID) -> MissionState:
@@ -1365,8 +1363,8 @@ async def _restore_legacy(context: MissionContext, migration: dict[str, Any]) ->
 
 def _tool_arguments(part: ToolCallPart) -> dict[str, JsonValue]:
     try:
-        arguments = part.args_as_dict()
-    except ValueError:
+        arguments = part.args_as_dict(raise_if_invalid=True)
+    except (ValueError, AssertionError):
         # Malformed arguments are reported to the model by the run itself.
         return {}
     return {

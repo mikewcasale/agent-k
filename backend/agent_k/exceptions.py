@@ -25,6 +25,7 @@ __all__ = (
     "CompetitionNotFoundError",
     "CompetitionRulesNotAcceptedError",
     "SubmissionError",
+    "SubmissionNotCreatedError",
     "DeadlinePassedError",
     "EvolutionError",
     "ConvergenceError",
@@ -183,6 +184,14 @@ class SubmissionError(CompetitionError):
             f"Submission to {competition_id} failed: {message}",
             context={"competition_id": competition_id, "submission_id": submission_id},
         )
+
+
+class SubmissionNotCreatedError(SubmissionError):
+    """Raised when a submission attempt ends before the platform could record it.
+
+    The platform refused the attempt, or it failed before the request that
+    creates a submission was sent, so the same artifact can be submitted again.
+    """
 
 
 class DeadlinePassedError(CompetitionError):

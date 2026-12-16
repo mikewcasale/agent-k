@@ -30,7 +30,10 @@ Pydantic Graph defined in `agent_k.lycurgus`:
    and baseline, the hyperparameters the configured engine accepts, and research recommendations
    labeled as unverified.
 5. Submission independently evaluates the selected program, prepares an immutable artifact, and
-   submits only when service and mission authorization both allow it.
+   submits only when service and mission authorization both allow it. Kaggle's remaining
+   submission allowance is read first. An attempt Kaggle refuses, or that fails before the request
+   that creates a submission, leaves the prepared artifact ready to submit on resume; only a
+   creating request with no definite answer needs its receipt reconciled.
 
 The worker reports the `mission-complete` event before committing a terminal job. The store rejects
 a completion whose terminal event, sequence, mission identifier, or artifacts do not match.

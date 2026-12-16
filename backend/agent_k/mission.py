@@ -58,6 +58,7 @@ from .evolution import (
     validate_model_specs,
     write_seed_program,
 )
+from .exceptions import SubmissionError, SubmissionNotCreatedError
 from .hints import profile_training_data, summarize_profile
 from .kaggle import KaggleAdapter, KaggleSettings
 from .lobbyist import LobbyistDeps, lobbyist_agent, search_candidates
@@ -128,6 +129,7 @@ _RESAMPLED_LIGHTGBM: Final[dict[str, JsonValue]] = {
 }
 """Training-only resampling for the LightGBM challenger: one early-stopped model per fold."""
 
+_SUBMISSION_POLL_SECONDS: Final[float] = 10.0
 _RESAMPLING_COST: Final[float] = 10.0
 """Least a resampled fit costs relative to the plain baseline: five folds on four
 fifths of the rows, each allowed ten times the trees and usually stopped early."""
@@ -462,11 +464,17 @@ class MissionContext:
             raise ValueError("Minimum validated improvement requirement was not met")
         state.submission_state = "uncertain"
         await self.checkpoint(state)
-        state.submission = await self.adapter.submit(
-            _competition(state).id,
-            str(artifact),
-            message=f"AGENT-K mission {state.mission_id}",
-        )
+        try:
+            state.submission = await self.adapter.submit(
+                _competition(state).id,
+                str(artifact),
+                message=f"AGENT-K mission {state.mission_id}",
+            )
+        except SubmissionNotCreatedError:
+            # Nothing reached the competition, so a resumed mission may submit again.
+            state.submission_state = "prepared"
+            await self.checkpoint(state)
+            raise
         state.submission_state = "pending"
         await self.checkpoint(state)
         await self._await_submission(state)
@@ -840,22 +848,41 @@ class MissionContext:
                 )
 
     async def _await_submission(self, state: MissionState) -> None:
+        """Poll the existing receipt until Kaggle scores it or the wait runs out.
+
+        Raises:
+            SubmissionError: Kaggle never listed the receipt during the wait.
+            TimeoutError: The submission is listed but still pending.
+            ValueError: Kaggle reports that the submission failed.
+
+        A submission Kaggle has just created can be absent from its listing for a
+        short time, so a missing receipt is polled again instead of failing at once.
+        """
         if state.submission is None:
             raise ValueError("Cannot await a submission without a receipt")
         deadline = time.monotonic() + min(300, self.settings.phase_timeout_seconds - 1)
+        missing: SubmissionError | None = None
         while time.monotonic() < deadline:
             await self.check_control(state)
-            state.submission = await self.adapter.get_submission_status(
-                _competition(state).id,
-                state.submission.id,
-            )
+            try:
+                state.submission = await self.adapter.get_submission_status(
+                    _competition(state).id,
+                    state.submission.id,
+                )
+            except SubmissionError as exc:
+                missing = exc
+                await asyncio.sleep(_SUBMISSION_POLL_SECONDS)
+                continue
+            missing = None
             if state.submission.status == "complete":
                 state.submission_state = "complete"
                 return
             if state.submission.status == "error":
                 raise ValueError(state.submission.error_message or "Kaggle rejected the submission")
-            await asyncio.sleep(10)
+            await asyncio.sleep(_SUBMISSION_POLL_SECONDS)
         await self.checkpoint(state)
+        if missing is not None:
+            raise missing
         raise TimeoutError("Kaggle evaluation is pending; resume will poll the existing receipt")
 
     async def _legacy_challenger(self, state: MissionState) -> None:

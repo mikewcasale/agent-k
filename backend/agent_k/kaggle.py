@@ -40,6 +40,7 @@ from .exceptions import (
     CompetitionRulesNotAcceptedError,
     RateLimitError,
     SubmissionError,
+    SubmissionNotCreatedError,
 )
 from .models import Competition, CompetitionType, EvaluationMetric, LeaderboardEntry, Submission
 
@@ -54,6 +55,8 @@ __all__ = (
 _TITLE_LIMIT: Final[int] = 500
 _DESCRIPTION_LIMIT: Final[int] = 10_000
 _RETRYABLE_STATUSES: Final[frozenset[int]] = frozenset({429, 500, 502, 503, 504})
+_AMBIGUOUS_STATUSES: Final[frozenset[int]] = frozenset({408, 409})
+"""Client-error answers that do not prove a request went unrecorded: a timeout or a conflict."""
 _MAX_FILE_PAGES: Final[int] = 50
 _LISTING: Final[TypeAdapter[list[dict[str, Any]]]] = TypeAdapter(list[dict[str, Any]])
 _METRIC_ALIASES: Final[dict[str, EvaluationMetric]] = {
@@ -199,6 +202,16 @@ class _UploadPayload(BaseModel):
 
 class _SubmissionReceipt(BaseModel):
     ref: str | int
+
+
+class _SubmissionLimits(BaseModel):
+    """The calling team's remaining submission allowance for one competition."""
+
+    model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True, extra="ignore")
+    num_allowed_now: int
+    """Further submissions Kaggle accepts before the end of the current UTC day."""
+    limited_by_total: bool = False
+    """Whether the allowance is capped by the competition's total, not its daily, limit."""
 
 
 def _blank_to_none(value: object) -> object:
@@ -426,40 +439,72 @@ class KaggleAdapter:
         file_path: str,
         message: str = "",
     ) -> Submission:
-        """Upload one explicitly authorized submission, without automatic retries."""
+        """Upload one explicitly authorized submission, without automatic retries.
+
+        Args:
+            competition_id: Competition slug or canonical Kaggle competition URL.
+            file_path: Prediction file to upload.
+            message: Description recorded with the submission.
+
+        Returns:
+            The receipt for the created submission.
+
+        Raises:
+            SubmissionNotCreatedError: Kaggle reports no remaining allowance, refuses
+                a request, or the attempt fails before the request that creates the
+                submission is sent. Nothing was submitted, so it can be repeated.
+            httpx.HTTPError: The creating request gets no answer, a server error, or
+                a timeout or conflict status. The outcome is then unknown.
+
+        A submission is created only by the final request. Reading the allowance,
+        reserving the upload, and storing the file are safe to repeat.
+        """
         slug = validate_slug(competition_id)
         path = Path(file_path)
-        response = await self._request(
-            "POST",
-            "/competitions/submission-url",
-            fields={
-                "competitionName": slug,
-                "contentLength": str(path.stat().st_size),
-                "lastModifiedEpochSeconds": str(int(path.stat().st_mtime)),
-                "fileName": path.name,
-            },
-        )
-        response.raise_for_status()
-        upload = _UploadPayload.model_validate(response.json())
-        parsed = urlparse(upload.create_url)
-        if parsed.scheme != "https" or parsed.hostname != "storage.googleapis.com":
-            raise SubmissionError(slug, "Untrusted submission upload endpoint")
-        uploaded = await self.client.put(
-            upload.create_url,
-            content=path.read_bytes(),
-            auth=httpx.Auth(),
-            timeout=self.config.timeout,
-        )
-        uploaded.raise_for_status()
-        receipt = await self._request(
-            "POST",
-            f"/competitions/submissions/submit/{slug}",
-            fields={
-                "competitionName": slug,
-                "blobFileTokens": upload.token,
-                "submissionDescription": message,
-            },
-        )
+        await self._require_submission_allowance(slug)
+        try:
+            response = await self._request(
+                "POST",
+                "/competitions/submission-url",
+                fields={
+                    "competitionName": slug,
+                    "contentLength": str(path.stat().st_size),
+                    "lastModifiedEpochSeconds": str(int(path.stat().st_mtime)),
+                    "fileName": path.name,
+                },
+            )
+            response.raise_for_status()
+            upload = _UploadPayload.model_validate(response.json())
+            parsed = urlparse(upload.create_url)
+            if parsed.scheme != "https" or parsed.hostname != "storage.googleapis.com":
+                raise SubmissionNotCreatedError(slug, "Untrusted submission upload endpoint")
+            uploaded = await self.client.put(
+                upload.create_url,
+                content=path.read_bytes(),
+                auth=httpx.Auth(),
+                timeout=self.config.timeout,
+            )
+            uploaded.raise_for_status()
+        except (httpx.HTTPError, RateLimitError, OSError, ValueError) as exc:
+            raise SubmissionNotCreatedError(
+                slug, f"the file could not be uploaded ({type(exc).__name__})"
+            ) from exc
+        try:
+            receipt = await self._request(
+                "POST",
+                f"/competitions/submissions/submit/{slug}",
+                fields={
+                    "competitionName": slug,
+                    "blobFileTokens": upload.token,
+                    "submissionDescription": message,
+                },
+            )
+        except RateLimitError as exc:
+            raise SubmissionNotCreatedError(slug, "Kaggle rate-limited the submission") from exc
+        if 400 <= receipt.status_code < 500 and receipt.status_code not in _AMBIGUOUS_STATUSES:
+            raise SubmissionNotCreatedError(
+                slug, f"Kaggle refused the submission with status {receipt.status_code}"
+            )
         receipt.raise_for_status()
         reference = _SubmissionReceipt.model_validate(receipt.json())
         return Submission(id=str(reference.ref), competition_id=slug, file_name=path.name)
@@ -512,6 +557,28 @@ class KaggleAdapter:
             if not token:
                 break
         raise SubmissionError(slug, "Submission receipt not found", submission_id=submission_id)
+
+    async def _require_submission_allowance(self, slug: str) -> None:
+        """Stop a submission Kaggle would refuse because the team's allowance is spent.
+
+        Args:
+            slug: Validated competition slug.
+
+        Raises:
+            SubmissionNotCreatedError: Kaggle reports that no submission is allowed now.
+
+        The check is advisory. When the allowance cannot be read or validated, the
+        submission proceeds and Kaggle's own answer decides.
+        """
+        try:
+            response = await self._request("GET", f"/competitions/{slug}/submissions/limits")
+            response.raise_for_status()
+            limits = _SubmissionLimits.model_validate(response.json())
+        except (httpx.HTTPError, RateLimitError, ValueError):
+            return
+        if limits.num_allowed_now <= 0:
+            scope = "in total" if limits.limited_by_total else "today"
+            raise SubmissionNotCreatedError(slug, f"no submissions remain {scope}")
 
     async def _list_data_files(self, slug: str) -> list[str]:
         """List every competition data file, following Kaggle's page tokens.

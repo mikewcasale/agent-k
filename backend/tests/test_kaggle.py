@@ -7,17 +7,21 @@ Licensed under the MIT License.
 from __future__ import annotations as _annotations
 
 import base64
+from pathlib import Path
 
 import httpx
 import pytest
 from pydantic import SecretStr, ValidationError
 
+from agent_k.exceptions import SubmissionError, SubmissionNotCreatedError
 from agent_k.kaggle import (
+    KaggleAdapter,
     KaggleAuth,
     KaggleSettings,
     _CompetitionPayload,
     _parse_competition,
     _parse_file_listing,
+    _SubmissionLimits,
     _SubmissionPayload,
     parse_metric,
     validate_slug,
@@ -244,3 +248,37 @@ def test_only_competitions_that_take_a_prediction_file_are_discoverable(
     )
 
     assert payload.accepts_file_submissions is accepted
+
+
+def test_submission_allowance_reads_the_remaining_count_in_either_case() -> None:
+    camel = _SubmissionLimits.model_validate(
+        {"numToday": 5, "numTotal": 40, "numAllowedNow": 0, "limitedByTotal": True}
+    )
+    snake = _SubmissionLimits.model_validate({"num_allowed_now": 3})
+
+    assert camel.num_allowed_now == 0 and camel.limited_by_total
+    assert snake.num_allowed_now == 3 and not snake.limited_by_total
+    with pytest.raises(ValidationError):
+        _SubmissionLimits.model_validate({"numToday": 5})
+
+
+async def test_submission_that_never_reaches_kaggle_is_reported_as_not_created(
+    tmp_path: Path,
+) -> None:
+    artifact = tmp_path / "submission.csv"
+    artifact.write_text("id,target\n1,0.5\n", encoding="utf-8")
+    # Nothing listens on this port: the allowance cannot be read, so the attempt
+    # proceeds, and reserving the upload then fails before any submission exists.
+    settings = KaggleSettings(  # type: ignore[call-arg]
+        _env_file=None,
+        api_token=SecretStr("KGAT_example"),
+        base_url="http://127.0.0.1:9/api/v1",
+        max_retries=0,
+    )
+
+    async with httpx.AsyncClient() as client:
+        with pytest.raises(SubmissionNotCreatedError, match="could not be uploaded") as refused:
+            await KaggleAdapter(settings, client).submit("real-slug", str(artifact))
+
+    assert isinstance(refused.value, SubmissionError)
+    assert isinstance(refused.value.__cause__, httpx.TransportError)

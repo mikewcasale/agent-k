@@ -230,9 +230,13 @@ def _score_labels(
     if metric_id is MetricId.BALANCED_ACCURACY:
         return float(balanced_accuracy_score(actual, predicted))
     if metric_id is MetricId.F1:
-        average = "binary" if len(np.unique(truth)) == 2 else "macro"
+        # The declared classes decide the average: two labels observed in a
+        # holdout of a three-class problem are still a multiclass target.
+        class_count = len(class_labels) if class_labels else len(np.unique(truth))
+        if class_count != 2:
+            return float(f1_score(actual, predicted, average="macro"))
         positive = class_labels[-1] if class_labels else sorted(set(actual))[-1]
-        return float(f1_score(actual, predicted, average=average, pos_label=positive))
+        return float(f1_score(actual, predicted, average="binary", pos_label=positive))
     raise AssertionError(f"unhandled label metric: {metric_id}")
 
 
@@ -333,15 +337,14 @@ def _score_auc(
     truth_strings = _label_strings(truth)
     if len(labels) == 2:
         return float(roc_auc_score(truth_strings == labels[-1], predictions.reshape(-1)))
-    return float(
-        roc_auc_score(
-            truth_strings,
-            predictions,
-            labels=list(labels),
-            multi_class="ovr",
-            average="macro",
-        )
-    )
+    membership = label_binarize(truth_strings, classes=list(labels))
+    scores = [
+        roc_auc_score(membership[:, index], predictions[:, index])
+        for index in _scorable_classes(membership, need_negatives=True)
+    ]
+    if not scores:
+        raise ValueError("auc is undefined when the labels hold a single class")
+    return float(np.mean(scores))
 
 
 def _score_log_loss(
@@ -366,5 +369,21 @@ def _score_average_precision(
     truth_strings = _label_strings(truth)
     if len(labels) == 2:
         return float(average_precision_score(truth_strings == labels[-1], predictions.reshape(-1)))
-    binary = label_binarize(truth_strings, classes=list(labels))
-    return float(average_precision_score(binary, predictions, average="macro"))
+    membership = label_binarize(truth_strings, classes=list(labels))
+    scores = [
+        average_precision_score(membership[:, index], predictions[:, index])
+        for index in _scorable_classes(membership, need_negatives=False)
+    ]
+    return float(np.mean(scores))
+
+
+def _scorable_classes(membership: npt.NDArray[np.generic], *, need_negatives: bool) -> list[int]:
+    """Return the classes a one-vs-rest average can include for these labels.
+
+    A class with no labeled row has no positives to rank, so it has no score of
+    its own. Averaging over the classes that do keeps the macro average equal to
+    scikit-learn's when every class is present, and defined when one is absent.
+    """
+    positives = np.asarray(membership).sum(axis=0)
+    upper = len(membership) if need_negatives else len(membership) + 1
+    return [index for index, count in enumerate(positives) if 0 < count < upper]

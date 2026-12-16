@@ -8,6 +8,8 @@ from __future__ import annotations as _annotations
 
 import numpy as np
 import pytest
+from sklearn.metrics import average_precision_score, roc_auc_score
+from sklearn.preprocessing import label_binarize
 
 from agent_k.datasets import TaskKind, _metric_task
 from agent_k.metrics import MetricId, metric_spec, prediction_columns, score_predictions
@@ -140,3 +142,60 @@ def test_quadratic_kappa_requires_integer_ratings() -> None:
         score_predictions(MetricId.QWK, np.array(["low", "high"]), np.array(["low", "high"]))
     with pytest.raises(ValueError, match="integer ratings"):
         score_predictions(MetricId.QWK, np.array(["1.5", "2"]), np.array(["2", "2"]))
+
+
+def test_multiclass_ranking_metrics_average_over_the_classes_a_holdout_contains() -> None:
+    classes = ("a", "b", "c")
+    labels = np.array(["a", "b", "c", "a", "b", "c", "a", "b"])
+    probabilities = np.array(
+        [
+            [0.6, 0.3, 0.1],
+            [0.2, 0.5, 0.3],
+            [0.3, 0.3, 0.4],
+            [0.4, 0.5, 0.1],
+            [0.1, 0.7, 0.2],
+            [0.5, 0.1, 0.4],
+            [0.7, 0.2, 0.1],
+            [0.3, 0.4, 0.3],
+        ]
+    )
+    membership = label_binarize(labels, classes=list(classes))
+
+    assert score_predictions(
+        MetricId.AUC, labels, probabilities, class_labels=classes
+    ) == pytest.approx(
+        roc_auc_score(labels, probabilities, labels=list(classes), multi_class="ovr")
+    )
+    assert score_predictions(
+        MetricId.MAP, labels, probabilities, class_labels=classes
+    ) == pytest.approx(average_precision_score(membership, probabilities, average="macro"))
+
+    # No row of class "c": its one-vs-rest score has no positives to rank.
+    present = labels != "c"
+    partial = score_predictions(
+        MetricId.AUC, labels[present], probabilities[present], class_labels=classes
+    )
+    expected = [
+        roc_auc_score(labels[present] == name, probabilities[present][:, index])
+        for index, name in enumerate(classes[:2])
+    ]
+    assert partial == pytest.approx(np.mean(expected))
+    assert np.isfinite(
+        score_predictions(
+            MetricId.MAP, labels[present], probabilities[present], class_labels=classes
+        )
+    )
+    with pytest.raises(ValueError, match="single class"):
+        score_predictions(
+            MetricId.AUC, labels[labels == "a"], probabilities[labels == "a"], class_labels=classes
+        )
+
+
+def test_macro_f1_follows_the_declared_classes_when_a_holdout_lacks_one() -> None:
+    labels = np.array(["a", "b", "a", "b"])
+    predictions = np.array(["a", "b", "c", "b"], dtype=object)
+
+    score = score_predictions(MetricId.F1, labels, predictions, class_labels=("a", "b", "c"))
+
+    # Classes a, b, and the wrongly predicted c score 2/3, 1, and 0.
+    assert score == pytest.approx((2 / 3 + 1.0 + 0.0) / 3)

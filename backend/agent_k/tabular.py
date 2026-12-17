@@ -876,7 +876,8 @@ def _fit_lightgbm_classifier(
     if held_out is None:
         hard = np.argmax(probabilities, axis=1)
     else:
-        threshold = _tune_threshold(spec.metric_id, encoded == 1, held_out[:, 1])
+        scored = np.isfinite(held_out[:, 1])
+        threshold = _tune_threshold(spec.metric_id, (encoded == 1)[scored], held_out[scored, 1])
         hard = (probabilities[:, 1] >= threshold).astype(np.int64)
     return {columns[0]: np.asarray([labels[index] for index in hard], dtype=object)}, threshold
 
@@ -936,10 +937,18 @@ def _partitions(
     *,
     strata: np.ndarray[Any, Any] | None,
 ) -> list[_Partition]:
-    """Split training rows only; validation and acceptance rows never reach a candidate."""
+    """Split training rows only; validation and acceptance rows never reach a candidate.
+
+    A class with too few rows to appear on both sides of every split is never
+    held out: its rows join each fitted partition, so every model sees every class.
+    """
     indices = np.arange(rows)
     if plan.folds == 1 and plan.early_stopping_rounds == 0:
         return [(indices, None)]
+    retained = np.empty(0, dtype=indices.dtype)
+    if strata is not None:
+        small = np.bincount(strata)[strata] < max(2, plan.folds)
+        retained, indices, strata = indices[small], indices[~small], strata[~small]
     if plan.folds == 1:
         fit, holdout = train_test_split(
             indices,
@@ -948,16 +957,21 @@ def _partitions(
             shuffle=True,
             stratify=strata,
         )
-        return [(np.sort(fit), np.sort(holdout))]
-    if rows < plan.folds * 2:
-        raise ValueError(f"{plan.folds} folds require at least {plan.folds * 2} training rows")
-    if strata is None:
-        splitter = KFold(n_splits=plan.folds, shuffle=True, random_state=seed)
-        return [(fit, holdout) for fit, holdout in splitter.split(indices)]
-    if np.bincount(strata).min() < plan.folds:
-        raise ValueError("folds exceeds the number of training rows in the smallest class")
-    stratified = StratifiedKFold(n_splits=plan.folds, shuffle=True, random_state=seed)
-    return [(fit, holdout) for fit, holdout in stratified.split(indices, strata)]
+        return [(np.sort(np.concatenate((fit, retained))), np.sort(holdout))]
+    if len(indices) < plan.folds * 2:
+        raise ValueError(
+            f"{plan.folds} folds require at least {plan.folds * 2} training rows in classes "
+            "large enough to hold out"
+        )
+    splitter = (
+        KFold(n_splits=plan.folds, shuffle=True, random_state=seed)
+        if strata is None
+        else StratifiedKFold(n_splits=plan.folds, shuffle=True, random_state=seed)
+    )
+    return [
+        (np.sort(np.concatenate((indices[fit], retained))), indices[holdout])
+        for fit, holdout in splitter.split(indices, strata)
+    ]
 
 
 def _fit_lightgbm_ensemble(
@@ -986,9 +1000,11 @@ def _fit_lightgbm_ensemble(
     With ``hold_out`` and at least two folds, the second value holds each training
     row's output from the fold models that did not fit it, averaged over seeds.
     Early stopping also reads those rows, so the outputs are slightly optimistic.
+    A row no fold holds out, because its class is too small, is left as NaN.
     """
     predictions: list[np.ndarray[Any, Any]] = []
     held_out: np.ndarray[Any, Any] | None = None
+    covered = np.zeros(len(train), dtype=bool)
 
     def fit(
         model: lgb.LGBMModel,
@@ -1031,6 +1047,9 @@ def _fit_lightgbm_ensemble(
                 if held_out is None:
                     held_out = np.zeros((len(train), *output.shape[1:]), dtype=np.float64)
                 held_out[holdout_rows] += output / plan.seeds
+                covered[holdout_rows] = True
+    if held_out is not None:
+        held_out[~covered] = np.nan
     return np.mean(predictions, axis=0), held_out
 
 

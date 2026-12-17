@@ -124,6 +124,22 @@ def test_label_metrics_score_imbalanced_predictions() -> None:
     )
 
 
+def test_f1_averaging_follows_declared_classes_when_scored_rows_lack_one() -> None:
+    truth = np.array(["0", "1", "1", "0", "1"])
+    predicted = np.array(["0", "1", "0", "0", "1"])
+    labels = ("0", "1", "2")
+
+    multiclass = score_predictions(MetricId.F1, truth, predicted, class_labels=labels)
+    binary = score_predictions(MetricId.F1, truth, predicted, class_labels=("0", "1"))
+
+    # Per-class F1 is 0.8 for both observed classes; the positive class alone also scores 0.8.
+    assert multiclass == pytest.approx(0.8)
+    assert binary == pytest.approx(0.8)
+    assert score_predictions(
+        MetricId.F1, truth, np.array(["0", "1", "2", "0", "1"]), class_labels=labels
+    ) == pytest.approx((1.0 + 0.8 + 0.0) / 3)
+
+
 def test_quadratic_kappa_weights_by_rating_distance() -> None:
     truth = np.array(["0", "0", "1", "1", "4", "4"])
     predictions = np.array(["0", "1", "1", "1", "4", "1"])

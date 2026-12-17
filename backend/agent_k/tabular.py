@@ -42,6 +42,7 @@ __all__ = (
     "KumoFile",
     "describe_hyperparameters",
     "main",
+    "parse_timestamps",
     "provision_kumo_assets",
     "run_candidate",
     "run_kumo_candidate",
@@ -586,7 +587,7 @@ def _prepare_lightgbm_features(
             or isinstance(combined.dtype, pd.CategoricalDtype)
             or pd.api.types.is_bool_dtype(combined)
         ):
-            moments = _parse_timestamps(combined)
+            moments = parse_timestamps(combined)
             if moments is not None:
                 parts = _calendar_parts(moments, name)
             else:
@@ -608,8 +609,16 @@ def _prepare_lightgbm_features(
     return pd.DataFrame(training), pd.DataFrame(prediction), categorical
 
 
-def _parse_timestamps(series: pd.Series) -> pd.Series | None:
-    """Parse text that consistently holds dates or times; otherwise return nothing."""
+def parse_timestamps(series: pd.Series) -> pd.Series | None:
+    """Parse text that consistently holds dates or times; otherwise return nothing.
+
+    Args:
+        series: Text values, which may include missing entries.
+
+    Returns:
+        Timestamps in UTC when a sample matches a numeric date layout and at
+        least 95% of the values parse, and nothing for any other text.
+    """
     observed = series.dropna().astype(str)
     if observed.empty:
         return None

@@ -292,6 +292,7 @@ class MissionContext:
             profile_training_data,
             training,
             target_columns=manifest.target_columns if tabular else (),
+            feature_columns=manifest.feature_columns if tabular else (),
             classification=manifest.problem_type.task is TaskKind.CLASSIFICATION,
             metric_id=_metric(competition).value,
         )

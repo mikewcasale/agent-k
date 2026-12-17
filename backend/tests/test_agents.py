@@ -311,6 +311,143 @@ def test_profile_matches_regression_guidance_to_metric_and_target_shape() -> Non
         profile_training_data(diabetes, target_columns=("absent",))
 
 
+def test_profile_names_text_too_distinct_to_split_as_a_category() -> None:
+    # Real observations: the first Titanic passengers and NYC taxi trips (TLC trip records).
+    passengers = pd.DataFrame(
+        {
+            "Name": [
+                "Braund, Mr. Owen Harris",
+                "Cumings, Mrs. John Bradley (Florence Briggs Thayer)",
+                "Heikkinen, Miss. Laina",
+                "Futrelle, Mrs. Jacques Heath (Lily May Peel)",
+                "Allen, Mr. William Henry",
+                "Moran, Mr. James",
+                "McCarthy, Mr. Timothy J",
+                "Palsson, Master. Gosta Leonard",
+                "Johnson, Mrs. Oscar W (Elisabeth Vilhelmina Berg)",
+                "Nasser, Mrs. Nicholas (Adele Achem)",
+                "Sandstrom, Miss. Marguerite Rut",
+                "Bonnell, Miss. Elizabeth",
+                "Saundercock, Mr. William Henry",
+                "Andersson, Mr. Anders Johan",
+                "Vestrom, Miss. Hulda Amanda Adolfina",
+                "Hewlett, Mrs. (Mary D Kingcome) ",
+                "Rice, Master. Eugene",
+                "Williams, Mr. Charles Eugene",
+                "Vander Planke, Mrs. Julius (Emelia Maria Vandemoortele)",
+                "Masselmani, Mrs. Fatima",
+                "Fynney, Mr. Joseph J",
+                "Beesley, Mr. Lawrence",
+                'McGowan, Miss. Anna "Annie"',
+                "Sloper, Mr. William Thompson",
+            ],
+            "Sex": [
+                "male",
+                "female",
+                "female",
+                "female",
+                "male",
+                "male",
+                "male",
+                "male",
+                "female",
+                "female",
+                "female",
+                "female",
+                "male",
+                "male",
+                "female",
+                "female",
+                "male",
+                "male",
+                "female",
+                "female",
+                "male",
+                "male",
+                "female",
+                "male",
+            ],
+            "Survived": [0, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 1, 0, 1, 0, 1, 1, 1],
+        }
+    )
+    trips = pd.DataFrame(
+        {
+            "pickup": [
+                "2019-03-23 20:21:09",
+                "2019-03-04 16:11:55",
+                "2019-03-27 17:53:01",
+                "2019-03-10 01:23:59",
+                "2019-03-30 13:27:42",
+                "2019-03-11 10:37:23",
+                "2019-03-26 21:07:31",
+                "2019-03-22 12:47:13",
+                "2019-03-23 11:48:50",
+                "2019-03-08 16:18:37",
+                "2019-03-16 10:02:25",
+                "2019-03-20 19:39:42",
+                "2019-03-18 21:27:14",
+                "2019-03-19 07:55:25",
+                "2019-03-27 12:13:34",
+                "2019-03-16 17:53:34",
+                "2019-03-15 12:36:05",
+                "2019-03-23 20:50:49",
+                "2019-03-27 06:28:36",
+                "2019-03-25 22:04:25",
+                "2019-03-21 03:37:34",
+                "2019-03-25 23:05:54",
+                "2019-03-28 17:20:54",
+                "2019-03-04 12:15:39",
+            ],
+            "fare": [
+                7.0,
+                5.0,
+                7.5,
+                27.0,
+                9.0,
+                7.5,
+                13.0,
+                8.5,
+                15.0,
+                8.0,
+                17.0,
+                6.5,
+                6.5,
+                10.5,
+                11.5,
+                13.5,
+                13.0,
+                10.5,
+                9.5,
+                6.5,
+                6.5,
+                5.5,
+                31.5,
+                8.5,
+            ],
+        }
+    )
+
+    named = profile_training_data(
+        passengers,
+        target_columns=("Survived",),
+        feature_columns=("Name", "Sex"),
+        classification=True,
+    )
+    dated = profile_training_data(
+        trips, target_columns=("fare",), feature_columns=("pickup",), metric_id="rmse"
+    )
+    unchecked = profile_training_data(passengers, target_columns=("Survived",), classification=True)
+
+    (hint,) = [item for item in named.recommendations if "mostly distinct" in item]
+    assert "'Name' (24 distinct in 24 rows)" in hint and "'Sex'" not in hint
+    assert "engineer_features" in hint and len(hint) < 600
+    assert not any("mostly distinct" in item for item in dated.recommendations)
+    assert not any("mostly distinct" in item for item in unchecked.recommendations)
+    # LightGBM guidance belongs to tabular profiles, which are the ones given targets.
+    assert any("LightGBM custom gradient" in item for item in unchecked.recommendations)
+    assert not any("LightGBM" in item for item in profile_training_data(passengers).recommendations)
+
+
 def test_profile_report_claims_no_external_evidence() -> None:
     profile = profile_training_data(load_diabetes(as_frame=True).frame)
 

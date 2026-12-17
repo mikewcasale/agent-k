@@ -26,6 +26,12 @@ __all__ = (
 _SMALL_TABLE_ROWS: Final[int] = 5_000
 _IMBALANCE_FRACTION: Final[float] = 0.2
 _SKEWNESS_LIMIT: Final[float] = 1.0
+_DISTINCT_TEXT_FRACTION: Final[float] = 0.5
+"""Share of distinct values above which a text column is too sparse to be a category."""
+
+_DISTINCT_TEXT_ROWS: Final[int] = 20
+_NAMED_COLUMNS: Final[int] = 3
+_NAME_CHARACTERS: Final[int] = 30
 _CUTOFF_METRICS: Final[frozenset[str]] = frozenset({"accuracy", "balancedaccuracy", "f1", "mcc"})
 """Label metrics, in lowercase, for which a binary decision cutoff can be tuned."""
 
@@ -71,6 +77,7 @@ def profile_training_data(
     frame: pd.DataFrame,
     *,
     target_columns: Sequence[str] = (),
+    feature_columns: Sequence[str] = (),
     classification: bool = False,
     metric_id: str | None = None,
 ) -> DatasetProfile:
@@ -80,6 +87,8 @@ def profile_training_data(
         frame: Candidate-visible training rows, including their target columns.
         target_columns: Targets to profile for tabular LightGBM guidance; none
             leaves the profile limited to column characteristics.
+        feature_columns: Tabular features to check for text LightGBM cannot use as
+            a category; none skips the check.
         classification: Whether the targets are class labels rather than values.
         metric_id: Trusted competition metric, used to match guidance to the objective.
 
@@ -110,13 +119,23 @@ def profile_training_data(
     if any(column.unique_count == 1 for column in columns):
         hints.append("Remove constant columns using a training-only variance check.")
     hints.append("Fit categorical vocabularies on training rows and handle unknown categories.")
-    hints.append("Evaluate a LightGBM custom gradient and Hessian against the fixed baseline.")
     targets = tuple(
         _profile_target(frame[name], str(name), classification=classification)
         for name in target_columns
     )
     if targets:
+        hints.append("Evaluate a LightGBM custom gradient and Hessian against the fixed baseline.")
         hints.extend(_target_hints(len(frame), targets, metric_id))
+    distinct = _distinct_text([column for column in feature_columns if column in frame], frame)
+    if distinct:
+        hints.append(
+            "Text columns hold mostly distinct values: "
+            + ", ".join(distinct[:_NAMED_COLUMNS])
+            + (f", and {len(distinct) - _NAMED_COLUMNS} more" if distinct[_NAMED_COLUMNS:] else "")
+            + ". A near-unique category rarely gives LightGBM a usable split, so rewrite "
+            "engineer_features to derive columns from them, such as flags for frequent "
+            "tokens, lengths, and counts of repeated values, and keep what improves validation."
+        )
     return DatasetProfile(
         rows=len(frame), columns=columns, recommendations=tuple(hints), targets=targets
     )
@@ -150,6 +169,32 @@ def summarize_profile(profile: DatasetProfile, *, max_columns: int = 60) -> dict
         "targets": [target.model_dump(exclude_none=True) for target in profile.targets],
         "recommendations": list(profile.recommendations),
     }
+
+
+def _distinct_text(columns: Sequence[str], frame: pd.DataFrame) -> list[str]:
+    """Describe text features whose values are mostly distinct across training rows.
+
+    Text the tabular engine expands into calendar parts is omitted, because it
+    never becomes a category.
+    """
+    import pandas as pd
+
+    from .tabular import parse_timestamps
+
+    described: list[str] = []
+    for name in columns:
+        series = frame[name]
+        if not (pd.api.types.is_object_dtype(series) or pd.api.types.is_string_dtype(series)):
+            continue
+        observed = series.dropna().astype(str)
+        unique = int(observed.nunique())
+        if len(observed) < _DISTINCT_TEXT_ROWS or unique <= _DISTINCT_TEXT_FRACTION * len(observed):
+            continue
+        if parse_timestamps(series) is not None:
+            continue
+        label = str(name)[:_NAME_CHARACTERS]
+        described.append(f"{label!r} ({unique} distinct in {len(observed)} rows)")
+    return described
 
 
 def _profile_target(series: pd.Series, name: str, *, classification: bool) -> TargetProfile:

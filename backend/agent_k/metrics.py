@@ -230,9 +230,11 @@ def _score_labels(
     if metric_id is MetricId.BALANCED_ACCURACY:
         return float(balanced_accuracy_score(actual, predicted))
     if metric_id is MetricId.F1:
-        average = "binary" if len(np.unique(truth)) == 2 else "macro"
+        # The declared classes decide the averaging; scored rows can lack a rare class.
+        if (len(class_labels) or len(np.unique(truth))) != 2:
+            return float(f1_score(actual, predicted, average="macro"))
         positive = class_labels[-1] if class_labels else sorted(set(actual))[-1]
-        return float(f1_score(actual, predicted, average=average, pos_label=positive))
+        return float(f1_score(actual, predicted, average="binary", pos_label=positive))
     raise AssertionError(f"unhandled label metric: {metric_id}")
 
 

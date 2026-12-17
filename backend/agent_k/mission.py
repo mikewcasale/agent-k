@@ -59,6 +59,7 @@ from .evolution import (
     checkpoint_scores,
     evaluate_program,
     evaluate_with_feedback,
+    hyperparameter_contract,
     run_evolution,
     search_budget,
     validate_model_specs,
@@ -118,6 +119,13 @@ AGENT_TOOL_TASKS: Final[dict[str, tuple[str, str]]] = {
 _EVENT_TEXT_LIMIT: Final[int] = 300
 _EXTRACTION_LIMIT_BYTES: Final[int] = 50_000_000_000
 _AGENT_FAILURES: Final = (AgentRunError, FallbackExceptionGroup, httpx.HTTPError)
+_BASELINE_ENGINES: Final[dict[DataModality, CandidateEngine]] = {
+    DataModality.TABULAR: CandidateEngine.LIGHTGBM,
+    DataModality.VISION: CandidateEngine.RESNET18,
+    DataModality.TEXT: CandidateEngine.TFIDF_LINEAR,
+}
+"""Engine the baseline, and so the evolved candidate, uses for each modality."""
+
 _RESAMPLED_LIGHTGBM: Final[dict[str, JsonValue]] = {
     "n_estimators": 1000,
     "folds": 5,
@@ -297,7 +305,14 @@ class MissionContext:
             metric_id=_metric(competition).value,
         )
         state.training_hints = profile.recommendations
-        deps = ScientistDeps(self.http_client, self.adapter, competition, profile)
+        modality = manifest.problem_type.modality
+        deps = ScientistDeps(
+            self.http_client,
+            self.adapter,
+            competition,
+            profile,
+            candidate_contract=hyperparameter_contract(_BASELINE_ENGINES[modality], modality),
+        )
         try:
             state.research = await self._run_agent(
                 scientist_agent,
@@ -327,11 +342,7 @@ class MissionContext:
     async def prototype(self, state: MissionState) -> None:
         """Evaluate a real baseline and, when configured, a fixed Kumo challenger."""
         manifest, splits = _dataset(state)
-        engine = {
-            DataModality.TABULAR: CandidateEngine.LIGHTGBM,
-            DataModality.VISION: CandidateEngine.RESNET18,
-            DataModality.TEXT: CandidateEngine.TFIDF_LINEAR,
-        }[manifest.problem_type.modality]
+        engine = _BASELINE_ENGINES[manifest.problem_type.modality]
         parameters: dict[str, Any] = {}
         if engine is CandidateEngine.LIGHTGBM:
             loss = "squared_error"

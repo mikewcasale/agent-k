@@ -11,9 +11,11 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import httpx
 import numpy as np
 import pandas as pd
 import pytest
+from pydantic import SecretStr
 from pydantic_ai import (
     Agent,
     ModelMessage,
@@ -30,7 +32,7 @@ from pydantic_ai.models.openai import OpenAIChatModel
 from sklearn.datasets import load_breast_cancer, load_diabetes
 
 from agent_k.config import Settings
-from agent_k.datasets import discover_dataset
+from agent_k.datasets import DataModality, discover_dataset
 from agent_k.evaluator import (
     CandidateEngine,
     CandidateResult,
@@ -48,6 +50,7 @@ from agent_k.evolution import (
     build_system_message,
     checkpoint_scores,
     evaluate_program,
+    hyperparameter_contract,
     search_budget,
     search_fitness,
     search_shape,
@@ -56,6 +59,7 @@ from agent_k.evolution import (
     verification_order,
 )
 from agent_k.hints import profile_training_data, summarize_profile
+from agent_k.kaggle import KaggleAdapter, KaggleSettings
 from agent_k.lobbyist import CompetitionSummary, _summarize, lobbyist_agent, lobbyist_toolset
 from agent_k.memory import MemoryDeps, memory_toolset
 from agent_k.metrics import MetricDirection, MetricId
@@ -73,6 +77,7 @@ from agent_k.models import Competition, CompetitionType, EvaluationMetric, Leade
 from agent_k.providers import resolve_model
 from agent_k.sandbox import SandboxLimits
 from agent_k.scientist import (
+    ScientistDeps,
     _normalize_url,
     profile_report,
     rank_scores,
@@ -848,3 +853,40 @@ def test_checkpoint_scores_read_only_fully_evaluated_programs(tmp_path: Path) ->
 
     assert checkpoint_scores(tmp_path) == [0.8, 0.65]
     assert checkpoint_scores(tmp_path / "absent") == []
+
+
+async def test_research_instructions_carry_the_candidate_contract() -> None:
+    frame = load_diabetes(as_frame=True).frame
+    profile = profile_training_data(frame, target_columns=("target",), metric_id="rmse")
+    competition = Competition(
+        id="measured-regression",
+        title="Measured regression",
+        competition_type=CompetitionType.PLAYGROUND,
+        metric=EvaluationMetric.RMSE,
+        metric_direction="minimize",
+        deadline=datetime.now(UTC) + timedelta(days=30),
+    )
+    contract = hyperparameter_contract(CandidateEngine.LIGHTGBM, DataModality.TABULAR)
+    seen: list[str] = []
+
+    def report(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(info.instructions or "")
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    info.output_tools[0].name,
+                    {"summary": "Measured profile only.", "recommendations": ["Test folds=5."]},
+                )
+            ]
+        )
+
+    async with httpx.AsyncClient() as client:
+        for scoped in (contract, None):
+            adapter = KaggleAdapter(KaggleSettings(api_token=SecretStr("unused")), client)
+            deps = ScientistDeps(client, adapter, competition, profile, scoped)
+            await scientist_agent.run("Research.", model=FunctionModel(report), deps=deps)
+
+    assert "can change only what this contract accepts" in seen[0]
+    assert "early_stopping_rounds" in seen[0] and "engineer_features" in seen[0]
+    assert "metric is rmse; minimize it" in seen[0]
+    assert "contract" not in seen[1] and "metric is rmse; minimize it" in seen[1]

@@ -7,7 +7,7 @@ Licensed under the MIT License.
 from __future__ import annotations as _annotations
 
 import os
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, TypeAliasType
 
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.openai import OpenAIChatModel
@@ -33,7 +33,8 @@ DEVSTRAL_BASE_URL: Final[str] = "http://192.168.105.1:1234/v1"
 _DEVSTRAL_PREFIX: Final[str] = "devstral:"
 _OPENROUTER_PREFIX: Final[str] = "openrouter:"
 
-type ModelType = str
+ModelType = TypeAliasType("ModelType", str)
+"""Model specification accepted by ``get_model``."""
 
 
 def create_devstral_model(

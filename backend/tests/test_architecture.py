@@ -36,6 +36,8 @@ def test_package_is_flat_and_documents_public_boundaries() -> None:
             )
             for node in tree.body
         ), path
+        # Aliases are declared with TypeAliasType; the docs toolchain cannot read `type`.
+        assert not any(isinstance(node, ast.TypeAlias) for node in ast.walk(tree)), path
 
 
 def test_all_modules_import_without_provider_or_storage_credentials() -> None:

@@ -54,11 +54,11 @@ class LossSpec(BaseModel):
     loss_id: LossId
     underprediction_weight: float = Field(default=1.0, gt=0.0, le=100.0)
     overprediction_weight: float = Field(default=1.0, gt=0.0, le=100.0)
-    delta: float = Field(default=1.0, gt=1e-9, le=1e6)
+    delta: float = Field(default=1.0, gt=1e-9, le=1e9)
     squared_weight: float = Field(default=0.5, ge=0.0, le=1.0)
-    epsilon: float = Field(default=1e-3, gt=1e-12, le=1.0)
+    epsilon: float = Field(default=1e-3, gt=1e-12, le=1e9)
     quantile: float = Field(default=0.5, gt=0.0, lt=1.0)
-    smoothing: float = Field(default=0.05, gt=1e-9, le=100.0)
+    smoothing: float = Field(default=0.05, gt=1e-9, le=1e9)
     min_hessian: float = Field(default=1e-6, gt=0.0, le=1.0)
 
     @model_validator(mode="after")

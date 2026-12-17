@@ -738,3 +738,27 @@ def test_linear_leaves_train_under_a_custom_objective_on_real_diabetes(tmp_path:
     # Linear leaves are an option to test, not a default: the gain here is within noise.
     assert not np.allclose(constant_predictions["target"], linear_predictions["target"])
     assert linear == pytest.approx(constant, rel=0.05)
+
+
+def test_robust_objectives_scaled_to_the_target_spread_fit_real_diabetes(tmp_path: Path) -> None:
+    frame = load_diabetes(as_frame=True).frame
+    lower, upper = np.percentile(frame["target"].iloc[: int(len(frame) * 0.8)], [25.0, 75.0])
+    spread = float(upper - lower)
+
+    def score(name: str, loss: dict[str, object]) -> float:
+        return _score(tmp_path, name, frame, MetricId.MAE, {"loss": loss})[0]
+
+    squared = score("squared", {"loss_id": "squared_error"})
+    scaled = {
+        "huber": score("huber", {"loss_id": "pseudo_huber", "delta": spread}),
+        "absolute": score(
+            "absolute", {"loss_id": "smooth_l1", "squared_weight": 0.0, "epsilon": spread}
+        ),
+        "quantile": score("quantile", {"loss_id": "smooth_quantile", "smoothing": spread}),
+    }
+    unscaled = score("unscaled", {"loss_id": "pseudo_huber"})
+
+    # The scale parameters are in target units, and this target's middle half spans 124.
+    assert spread == pytest.approx(124.0, abs=10.0)
+    assert all(value < squared * 1.05 for value in scaled.values()), (squared, scaled)
+    assert unscaled > squared * 1.5

@@ -11,6 +11,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import pytest
 from pydantic_ai import (
@@ -295,6 +296,17 @@ def test_profile_matches_regression_guidance_to_metric_and_target_shape() -> Non
     )
     assert untargeted.targets == ()
     assert not any(hint.startswith("Only ") for hint in untargeted.recommendations)
+    lower, upper = np.percentile(diabetes["target"], [25.0, 75.0])
+    (target,) = symmetric.targets
+    assert target.interquartile_range == pytest.approx(upper - lower)
+    assert target.log_interquartile_range is not None
+    scale = "The middle half of target 'target' spans 124. The delta, epsilon, and smoothing"
+    assert any(hint.startswith(scale) for hint in symmetric.recommendations)
+    assert any(
+        hint.startswith(scale) and "the units are logarithmic, where that range is 0.882" in hint
+        for hint in logarithmic.recommendations
+    )
+    assert not any("spans" in hint for hint in untargeted.recommendations)
     with pytest.raises(ValueError, match="lacks target columns"):
         profile_training_data(diabetes, target_columns=("absent",))
 

@@ -51,6 +51,10 @@ class TargetProfile(BaseModel):
     """Share of training rows in the smallest class."""
     skewness: float | None = Field(default=None, allow_inf_nan=False)
     minimum: float | None = Field(default=None, allow_inf_nan=False)
+    interquartile_range: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    """Distance between the first and third quartile of a regression target."""
+    log_interquartile_range: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    """The same distance after ``log1p``, for targets that transform accepts."""
 
 
 class DatasetProfile(BaseModel):
@@ -157,6 +161,7 @@ def _profile_target(series: pd.Series, name: str, *, classification: bool) -> Ta
             class_count=len(shares),
             minority_fraction=float(shares.min()),
         )
+    import numpy as np
     import pandas as pd
 
     numeric = pd.to_numeric(series, errors="coerce").dropna()
@@ -166,11 +171,19 @@ def _profile_target(series: pd.Series, name: str, *, classification: bool) -> Ta
     centered = values - values.mean()
     spread = float(centered.std())
     skewness = float((centered**3).mean()) / spread**3 if spread > 0 else 0.0
+    minimum = float(values.min())
+    lower, upper = np.percentile(values, [25.0, 75.0])
+    log_range: float | None = None
+    if minimum > -1.0:
+        log_lower, log_upper = np.percentile(np.log1p(values), [25.0, 75.0])
+        log_range = float(log_upper - log_lower)
     return TargetProfile(
         name=name,
         kind="regression",
         skewness=skewness,
-        minimum=float(values.min()),
+        minimum=minimum,
+        interquartile_range=float(upper - lower),
+        log_interquartile_range=log_range,
     )
 
 
@@ -204,15 +217,36 @@ def _target_hints(
                     )
             continue
         transformable = target.minimum is not None and target.minimum > -1.0
+        logarithmic = False
         if transformable and logarithmic_metric:
+            logarithmic = True
             hints.append(
                 f"The metric is RMSLE: test target_transform='log1p' for target {target.name!r}, "
                 "which fits the logarithmic error directly."
             )
         elif target.skewness is not None and target.skewness > _SKEWNESS_LIMIT:
+            logarithmic = transformable
             remedy = "target_transform='log1p' and " if transformable else ""
             hints.append(
                 f"Target {target.name!r} is right-skewed (skewness {target.skewness:.2f}): test "
                 f"{remedy}the pseudo_huber or smooth_l1 objective against squared error."
             )
+        if target.interquartile_range:
+            hints.append(_scale_hint(target, logarithmic=logarithmic))
     return hints
+
+
+def _scale_hint(target: TargetProfile, *, logarithmic: bool) -> str:
+    """State the target's spread, which a custom objective's scale must be matched to."""
+    transformed = ""
+    if logarithmic and target.log_interquartile_range:
+        transformed = (
+            " Under the logarithmic transform the units are logarithmic, where that range "
+            f"is {target.log_interquartile_range:.3g}."
+        )
+    return (
+        f"The middle half of target {target.name!r} spans {target.interquartile_range:.3g}. "
+        "The delta, epsilon, and smoothing of a custom objective are in target units: start "
+        "them near that range, because a value far below the typical residual leaves almost "
+        f"no curvature and the fit overshoots.{transformed}"
+    )

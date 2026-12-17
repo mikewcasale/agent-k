@@ -29,7 +29,9 @@ from agent_k.mission import _RESAMPLED_LIGHTGBM
 from agent_k.tabular import (
     FeatureTransform,
     _confusion_score,
+    _partitions,
     _prepare_lightgbm_features,
+    _TrainingPlan,
     _tune_threshold,
     describe_hyperparameters,
     run_candidate,
@@ -499,17 +501,39 @@ def test_log_target_transform_rejects_unsupported_targets(tmp_path: Path) -> Non
         )
 
 
-def test_fold_count_cannot_exceed_smallest_class(tmp_path: Path) -> None:
-    frame = load_breast_cancer(as_frame=True).frame
-    rare = pd.concat((frame[frame["target"] == 0].head(3), frame[frame["target"] == 1].head(60)))
-    with pytest.raises(ValueError, match="smallest class"):
-        _score(
-            tmp_path,
-            "rare",
-            rare.sample(frac=1.0, random_state=1),
-            MetricId.AUC,
-            {"folds": 5},
-        )
+def test_classes_too_small_to_hold_out_train_in_every_fold(tmp_path: Path) -> None:
+    frame = load_wine(as_frame=True).frame
+    rare = pd.concat((frame[frame["target"] != 2], frame[frame["target"] == 2].head(4)))
+    shuffled = rare.sample(frac=1.0, random_state=1)
+    training = shuffled.iloc[: int(len(shuffled) * 0.8)]
+    encoded = training["target"].to_numpy()
+    small = np.flatnonzero(encoded == 2)
+
+    partitions = _partitions(
+        len(training), _TrainingPlan(folds=5, early_stopping_rounds=10), 42, strata=encoded
+    )
+    lone = np.delete(encoded, small[1:])
+    ((stopped_fit, stopped_holdout),) = _partitions(
+        len(lone), _TrainingPlan(early_stopping_rounds=10), 42, strata=lone
+    )
+    score, diagnostics, predictions = _score(
+        tmp_path,
+        "rare",
+        shuffled,
+        MetricId.LOG_LOSS,
+        {"folds": 5, "early_stopping_rounds": 10, "n_estimators": 60},
+    )
+
+    assert 1 <= len(small) < 5
+    held = np.concatenate([holdout for _, holdout in partitions if holdout is not None])
+    assert sorted(held) == sorted(set(range(len(training))) - set(small))
+    assert all(set(small) <= set(fit) for fit, _ in partitions)
+    assert stopped_holdout is not None and len(stopped_holdout) > 0
+    assert int(np.flatnonzero(lone == 2)[0]) in set(stopped_fit)
+    assert len(diagnostics["best_iterations"]) == 5  # type: ignore[arg-type]
+    assert predictions.shape[1] == 4 and score < 0.5
+    with pytest.raises(ValueError, match="large enough to hold out"):
+        _partitions(9, _TrainingPlan(folds=5), 42, strata=np.array([0, 0, 0, 1, 1, 1, 2, 2, 2]))
 
 
 def test_seed_feature_engineering_leaves_the_real_diabetes_baseline_unchanged(

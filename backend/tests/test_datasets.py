@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pandas as pd
 import pytest
-from sklearn.datasets import load_breast_cancer, load_diabetes
+from sklearn.datasets import load_breast_cancer, load_diabetes, load_wine
 
 from agent_k.datasets import ProblemType, discover_dataset
 from agent_k.evaluator import materialize_trusted_splits
@@ -116,3 +116,37 @@ def test_archive_entry_conflicting_with_an_existing_file_is_rejected(tmp_path: P
     with pytest.raises(ValueError, match="conflicts with existing file train.csv"):
         _extract_archives(root)
     assert len(pd.read_csv(root / "train.csv")) == len(frame)
+
+
+def test_classes_too_small_to_stratify_stay_in_training_partitions(tmp_path: Path) -> None:
+    frame = load_wine(as_frame=True).frame
+    rare = pd.concat((frame[frame["target"] != 2], frame[frame["target"] == 2].head(3)))
+    dataset_root = tmp_path / "competition"
+    _write_competition(dataset_root, rare.sample(frac=1.0, random_state=3), "target")
+    manifest = discover_dataset(dataset_root, metric_id="logLoss")
+    training = pd.read_csv(dataset_root / "train.csv")
+    scarce = set(training.loc[training["target"] == 2, "row_id"])
+
+    splits = materialize_trusted_splits(
+        manifest, dataset_root, tmp_path / "candidate-inputs", tmp_path / "trusted-labels"
+    )
+
+    assert manifest.class_labels == ("0", "1", "2") and 1 <= len(scarce) < 3
+    for split in (splits.validation, splits.acceptance):
+        fitted = pd.read_csv(Path(split.candidate_input_root) / "train.csv")
+        labels = pd.read_csv(split.trusted_labels_path)
+        assert scarce <= set(fitted["row_id"])
+        assert scarce.isdisjoint(labels["row_id"])
+        assert set(labels["target"]) == {0, 1}
+        assert split.manifest.discovery_notes[-1] == (
+            f"{len(scarce)} rows of classes with fewer than three rows are kept in training"
+        )
+    binary = training[training["target"] != 0]
+    binary.to_csv(dataset_root / "train.csv", index=False)
+    with pytest.raises(ValueError, match="at least two classes need three rows"):
+        materialize_trusted_splits(
+            discover_dataset(dataset_root, metric_id="logLoss"),
+            dataset_root,
+            tmp_path / "second-inputs",
+            tmp_path / "second-labels",
+        )

@@ -12,7 +12,7 @@ import shutil
 import time
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, Self
+from typing import Any, Final, Self
 
 import numpy as np
 import pandas as pd
@@ -51,6 +51,9 @@ __all__ = (
     "write_submission",
     "write_candidate_predictions",
 )
+
+_HOLDOUT_CLASS_ROWS: Final[int] = 3
+"""Fewest rows a class needs to appear in training and in both trusted holdouts."""
 
 
 class CandidateEngine(StrEnum):
@@ -375,6 +378,10 @@ def materialize_trusted_splits(
     The validation candidate trains on the fit partition. The acceptance
     candidate trains on all non-acceptance rows, including validation rows,
     but neither candidate input contains its own holdout labels.
+
+    Rows of a class with fewer than three rows cannot be stratified across
+    training and two holdouts. They are kept in both training partitions, so
+    every candidate still sees every class, and neither holdout scores them.
     """
     if not 0.0 < validation_fraction < 1.0:
         raise ValueError("validation_fraction must be between zero and one")
@@ -386,12 +393,17 @@ def materialize_trusted_splits(
     source = read_table(_safe_artifact_path(dataset_root, manifest.train.path))
     row_indices = np.arange(len(source))
     stratify = _stratification_values(source, manifest)
+    retained = np.empty(0, dtype=row_indices.dtype)
+    if stratify is not None:
+        counts = pd.Series(stratify).value_counts()
+        rare = np.isin(stratify, counts.index[counts < _HOLDOUT_CLASS_ROWS].to_numpy())
+        retained, row_indices = row_indices[rare], row_indices[~rare]
     development, acceptance = train_test_split(
         row_indices,
         test_size=acceptance_fraction,
         random_state=seed,
         shuffle=True,
-        stratify=stratify,
+        stratify=stratify[row_indices] if stratify is not None else None,
     )
     validation_share = validation_fraction / (1.0 - acceptance_fraction)
     development_stratify = stratify[development] if stratify is not None else None
@@ -401,6 +413,13 @@ def materialize_trusted_splits(
         random_state=seed + 1,
         shuffle=True,
         stratify=development_stratify,
+    )
+    fit = np.concatenate((fit, retained))
+    development = np.concatenate((development, retained))
+    notes = (
+        (f"{len(retained)} rows of classes with fewer than three rows are kept in training",)
+        if len(retained)
+        else ()
     )
     candidate_root.mkdir(parents=True, exist_ok=True)
     trusted_root.mkdir(parents=True, exist_ok=True)
@@ -412,6 +431,7 @@ def materialize_trusted_splits(
         dataset_root,
         candidate_root,
         trusted_root,
+        notes,
     )
     acceptance_split = _materialize_split(
         SplitRole.ACCEPTANCE,
@@ -421,6 +441,7 @@ def materialize_trusted_splits(
         dataset_root,
         candidate_root,
         trusted_root,
+        notes,
     )
     return PreparedSplitSet(validation=validation_split, acceptance=acceptance_split)
 
@@ -649,6 +670,7 @@ def _materialize_split(
     dataset_root: Path,
     candidate_root: Path,
     trusted_root: Path,
+    notes: tuple[str, ...] = (),
 ) -> PreparedSplit:
     split_root = candidate_root / role.value
     split_root.mkdir(parents=True, exist_ok=False)
@@ -680,7 +702,7 @@ def _materialize_split(
         text_column=source_manifest.text_column,
         class_labels=source_manifest.class_labels,
         metric_id=source_manifest.metric_id,
-        discovery_notes=(f"trusted {role.value} split",),
+        discovery_notes=(f"trusted {role.value} split", *notes),
     )
     return PreparedSplit(
         role=role,
@@ -811,8 +833,10 @@ def _stratification_values(
         raise ValueError("stratified splitting requires exactly one classification target")
     values = source[manifest.target_columns[0]].to_numpy()
     counts = pd.Series(values).value_counts()
-    if (counts < 3).any():
-        raise ValueError("every class needs at least three rows for trusted three-way splitting")
+    if int((counts >= _HOLDOUT_CLASS_ROWS).sum()) < 2:
+        raise ValueError(
+            "at least two classes need three rows each for trusted three-way splitting"
+        )
     return values
 
 

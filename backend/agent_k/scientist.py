@@ -94,6 +94,8 @@ class ScientistDeps:
     platform_adapter: PlatformAdapter
     competition: Competition
     profile: DatasetProfile
+    candidate_contract: str | None = None
+    """Controls the evolved candidate accepts; advice outside them cannot be carried out."""
     observed_urls: set[str] = field(default_factory=set)
     leaderboard_scores: list[RankedScore] | None = None
     """Leaderboard read once per run; a failed read is retried on the next call."""
@@ -192,6 +194,19 @@ def _problem_context(ctx: RunContext[ScientistDeps]) -> str:
         f"The training split has {profile.rows} rows and {len(profile.columns)} columns. "
         f"{competition.days_remaining} days remain before the deadline. "
         "Order recommendations by expected validation impact, most valuable first."
+    )
+
+
+@scientist_agent.instructions
+def _candidate_scope(ctx: RunContext[ScientistDeps]) -> str:
+    contract = ctx.deps.candidate_contract
+    if contract is None:
+        return ""
+    return (
+        "A program that keeps its configured engine carries out your recommendations, and it "
+        "can change only what this contract accepts. Phrase each recommendation as a setting "
+        "of these controls or as feature engineering, and recommend no other library or "
+        f"model family. {contract}"
     )
 
 

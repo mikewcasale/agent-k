@@ -45,6 +45,7 @@ __all__ = (
     "evaluate_with_feedback",
     "evaluate_stage1",
     "evaluate_stage2",
+    "hyperparameter_contract",
     "run_evolution",
     "search_budget",
     "search_fitness",
@@ -227,7 +228,7 @@ def build_system_message(
         f"{spec.train_row_count} rows and {len(spec.feature_columns)} feature columns.",
         "Contract: set values in the `parameters` dictionary before the spec is rebuilt; "
         "names outside the accepted set fail validation and score as invalid. "
-        + _hyperparameter_contract(spec.engine, spec.problem_type.modality),
+        + hyperparameter_contract(spec.engine, spec.problem_type.modality),
     ]
     if spec.hyperparameters:
         sections.append(
@@ -687,6 +688,30 @@ def validate_model_specs(specs: Sequence[str]) -> None:
             ) from exc
 
 
+def hyperparameter_contract(engine: CandidateEngine, modality: DataModality) -> str:
+    """Describe what a candidate of one engine may set, for mutation and research prompts.
+
+    Args:
+        engine: Engine the candidate is configured with.
+        modality: Input modality, which selects the engine module that owns the contract.
+
+    Returns:
+        The accepted hyperparameters and hooks; names outside them fail the candidate.
+    """
+    # Engine modules load their ML frameworks, so only the configured one is imported.
+    if modality is DataModality.TABULAR:
+        from .tabular import describe_hyperparameters as describe_tabular
+
+        return describe_tabular(engine)
+    if modality is DataModality.TEXT:
+        from .text import describe_hyperparameters as describe_text
+
+        return describe_text(engine)
+    from .vision import describe_hyperparameters as describe_vision
+
+    return describe_vision()
+
+
 def _execute_program(
     program_path: Path, context: EvolutionContext
 ) -> tuple[CandidateResult, EvaluationResult]:
@@ -791,21 +816,6 @@ def _checkpoint_iteration(path: Path) -> int:
 
 def _quality(score: float, direction: MetricDirection) -> float:
     return score if direction is MetricDirection.MAXIMIZE else -score
-
-
-def _hyperparameter_contract(engine: CandidateEngine, modality: DataModality) -> str:
-    # Engine modules load their ML frameworks, so only the configured one is imported.
-    if modality is DataModality.TABULAR:
-        from .tabular import describe_hyperparameters as describe_tabular
-
-        return describe_tabular(engine)
-    if modality is DataModality.TEXT:
-        from .text import describe_hyperparameters as describe_text
-
-        return describe_text(engine)
-    from .vision import describe_hyperparameters as describe_vision
-
-    return describe_vision()
 
 
 def _model_config(spec: str, settings: EvolutionSettings | None = None) -> Any:

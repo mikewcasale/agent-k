@@ -129,13 +129,16 @@ async def leaderboard(ctx: RunContext[ScientistDeps]) -> list[RankedScore] | str
     return ctx.deps.leaderboard_scores
 
 
-@scientist_toolset.tool
+@scientist_toolset.tool(sequential=True)
 async def search_papers(ctx: RunContext[ScientistDeps], query: PaperQuery) -> list[_Paper] | str:
     """Search arXiv for a bounded set of relevant primary research sources.
 
     Args:
         ctx: Research dependencies for the current mission.
         query: Plain keywords describing the technique or problem to look up.
+
+    Searches requested in one model response run one at a time, because arXiv's
+    terms of use ask API clients to hold a single connection.
     """
     key = " ".join(query.lower().split())
     if key in ctx.deps.papers:

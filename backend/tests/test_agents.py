@@ -705,6 +705,11 @@ def test_paper_search_arguments_are_bounded_in_the_tool_schema() -> None:
     assert schema["properties"]["query"]["maxLength"] == 200
 
 
+def test_paper_searches_from_one_response_run_one_at_a_time() -> None:
+    assert scientist_toolset.tools["search_papers"].tool_def.sequential is True
+    assert scientist_toolset.tools["leaderboard"].tool_def.sequential is False
+
+
 def test_checkpoint_payload_keeps_its_wire_keys_and_rejects_malformed_pointers() -> None:
     pointer = ArtifactPointer(artifact_id=uuid.uuid4(), sha256="a" * 64, size_bytes=2048)
     payload = CheckpointPayload(

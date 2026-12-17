@@ -6,11 +6,20 @@ Licensed under the MIT License.
 
 from __future__ import annotations as _annotations
 
-from typing import Literal
+from typing import Literal, TypeAliasType
 
 __all__ = ("CompetitionId", "ErrorCategory", "MetricDirection", "RecoveryStrategy")
 
-type CompetitionId = str
-type MetricDirection = Literal["maximize", "minimize"]
-type ErrorCategory = Literal["transient", "recoverable", "fatal"]
-type RecoveryStrategy = Literal["retry", "fallback", "skip", "replan", "abort"]
+CompetitionId = TypeAliasType("CompetitionId", str)
+"""Kaggle competition slug."""
+
+MetricDirection = TypeAliasType("MetricDirection", Literal["maximize", "minimize"])
+"""Whether a larger or a smaller metric value is better."""
+
+ErrorCategory = TypeAliasType("ErrorCategory", Literal["transient", "recoverable", "fatal"])
+"""How far an error can be recovered from."""
+
+RecoveryStrategy = TypeAliasType(
+    "RecoveryStrategy", Literal["retry", "fallback", "skip", "replan", "abort"]
+)
+"""Action taken in response to a classified error."""

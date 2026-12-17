@@ -8,7 +8,7 @@ from __future__ import annotations as _annotations
 
 from collections.abc import Callable
 from enum import StrEnum
-from typing import Self
+from typing import Self, TypeAliasType
 
 import numpy as np
 import numpy.typing as npt
@@ -28,10 +28,14 @@ __all__ = (
     "squared_error_objective",
 )
 
-LightGBMObjective = Callable[
-    [npt.ArrayLike, npt.ArrayLike],
-    tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]],
-]
+LightGBMObjective = TypeAliasType(
+    "LightGBMObjective",
+    Callable[
+        [npt.ArrayLike, npt.ArrayLike],
+        tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]],
+    ],
+)
+"""Gradient and Hessian of a loss, given labels and raw model output."""
 
 
 class LossId(StrEnum):

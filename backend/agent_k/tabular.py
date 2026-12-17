@@ -15,7 +15,7 @@ import warnings
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Final, Literal, cast
+from typing import Any, Final, Literal, TypeAliasType, cast
 
 import lightgbm as lgb
 import numpy as np
@@ -142,21 +142,34 @@ class _TrainingPlan(BaseModel):
     target_transform: Literal["none", "log1p"] = "none"
 
 
-type FeatureTransform = Callable[
-    [pd.DataFrame, pd.DataFrame, pd.DataFrame], tuple[pd.DataFrame, pd.DataFrame]
-]
+FeatureTransform = TypeAliasType(
+    "FeatureTransform",
+    Callable[[pd.DataFrame, pd.DataFrame, pd.DataFrame], tuple[pd.DataFrame, pd.DataFrame]],
+)
 """Candidate feature engineering: training features, prediction features, and
 training targets in; replacement training and prediction features out."""
 
-type _Partition = tuple[np.ndarray[Any, Any], np.ndarray[Any, Any] | None]
-type _Offset = float | np.ndarray[Any, Any]
-type _Center = Callable[[np.ndarray[Any, Any], np.ndarray[Any, Any] | None], _Offset]
-"""Starting score for a custom objective, from training targets and row weights."""
-type _Predict = Callable[[lgb.LGBMModel, _Offset, pd.DataFrame], np.ndarray[Any, Any]]
-"""Model output for the rows of one frame, given the model's starting score."""
-type _EvalMetric = (
-    str | Callable[[np.ndarray[Any, Any], np.ndarray[Any, Any]], tuple[str, float, bool]]
+_Partition = TypeAliasType("_Partition", tuple[np.ndarray[Any, Any], np.ndarray[Any, Any] | None])
+"""Rows a model is fitted on and, when any are held out, the rows it stops on."""
+
+_Offset = TypeAliasType("_Offset", float | np.ndarray[Any, Any])
+"""Starting score of a custom objective: one value, or one per class."""
+
+_Center = TypeAliasType(
+    "_Center", Callable[[np.ndarray[Any, Any], np.ndarray[Any, Any] | None], _Offset]
 )
+"""Starting score for a custom objective, from training targets and row weights."""
+
+_Predict = TypeAliasType(
+    "_Predict", Callable[[lgb.LGBMModel, _Offset, pd.DataFrame], np.ndarray[Any, Any]]
+)
+"""Model output for the rows of one frame, given the model's starting score."""
+
+_EvalMetric = TypeAliasType(
+    "_EvalMetric",
+    str | Callable[[np.ndarray[Any, Any], np.ndarray[Any, Any]], tuple[str, float, bool]],
+)
+"""Held-out metric early stopping reads: a LightGBM name or a scoring function."""
 
 
 @dataclass

@@ -35,6 +35,9 @@ _NAME_CHARACTERS: Final[int] = 30
 _CUTOFF_METRICS: Final[frozenset[str]] = frozenset({"accuracy", "balancedaccuracy", "f1", "mcc"})
 """Label metrics, in lowercase, for which a binary decision cutoff can be tuned."""
 
+_RELATIVE_METRICS: Final[dict[str, str]] = {"mape": "MAPE", "smape": "SMAPE"}
+"""Metrics of percentage error, in lowercase, with the name guidance gives them."""
+
 
 class ColumnProfile(BaseModel):
     """Observable characteristics of one training column."""
@@ -277,6 +280,13 @@ def _target_hints(
             hints.append(
                 f"The metric is RMSLE: test target_transform='log1p' for target {target.name!r}, "
                 "which fits the logarithmic error directly."
+            )
+        elif metric in _RELATIVE_METRICS and target.minimum is not None and target.minimum >= 0:
+            logarithmic = True
+            hints.append(
+                f"The metric is {_RELATIVE_METRICS[metric]}, which scores error relative to "
+                f"the value: test target_transform='log1p' for target {target.name!r}, which "
+                "fits ratios instead of differences."
             )
         elif target.skewness is not None and target.skewness > _SKEWNESS_LIMIT:
             logarithmic = transformable

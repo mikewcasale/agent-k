@@ -36,6 +36,7 @@ from agent_k.evaluator import (
 from agent_k.kaggle import KaggleSettings
 from agent_k.metrics import MetricId
 from agent_k.migration import inspect_legacy_root
+from agent_k.runner import MissionProcessOutcome
 from agent_k.sandbox import (
     _DOCKER_RESOURCE_INFO_FORMAT,
     SandboxError,
@@ -50,7 +51,8 @@ from agent_k.sandbox import (
     run_candidate_sandbox,
     validate_sandbox_runtime,
 )
-from agent_k.worker import _MISSION_ENVIRONMENT, _acquire_worker_lock
+from agent_k.stores import MissionRunResult
+from agent_k.worker import _MISSION_ENVIRONMENT, _acquire_worker_lock, read_process_outcome
 
 __all__ = ()
 
@@ -401,6 +403,34 @@ def test_worker_forwards_kaggle_settings_and_proxies_to_the_mission_process() ->
     assert {name.upper() for name in kaggle} <= _MISSION_ENVIRONMENT
     assert "KAGGLE_API_KEY" in _MISSION_ENVIRONMENT
     assert proxies | {name.lower() for name in proxies} <= _MISSION_ENVIRONMENT
+
+
+def test_worker_accepts_only_a_complete_mission_outcome(tmp_path: Path) -> None:
+    result = MissionRunResult(mission_id=uuid.uuid4(), final_event_sequence=7)
+    path = tmp_path / "result.json"
+
+    completed = MissionProcessOutcome(status="completed", result=result)
+    path.write_text(completed.model_dump_json(by_alias=True), encoding="utf-8")
+    assert read_process_outcome(path) == completed
+
+    paused = MissionProcessOutcome(status="interrupted", action="pause", final_event_sequence=3)
+    path.write_text(paused.model_dump_json(by_alias=True), encoding="utf-8")
+    assert read_process_outcome(path) == paused
+
+    with pytest.raises(ValidationError, match="must carry its result"):
+        MissionProcessOutcome(status="completed")
+    with pytest.raises(ValidationError, match="action and event sequence"):
+        MissionProcessOutcome(status="interrupted", action="cancel")
+    for text in (
+        '{"status": "completed"}',
+        '{"status": "interrupted", "action": "stop", "final_event_sequence": 3}',
+        '{"status": "interrupted", "action": "pause", "final_event_sequence": "soon"}',
+        "[]",
+        "{",
+    ):
+        path.write_text(text, encoding="utf-8")
+        assert read_process_outcome(path) is None
+    assert read_process_outcome(tmp_path / "absent.json") is None
 
 
 def test_worker_work_root_lock_is_exclusive(tmp_path: Path) -> None:

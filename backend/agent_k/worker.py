@@ -23,21 +23,14 @@ from pathlib import Path
 from typing import Literal, Self
 
 import logfire
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from .observability import configure_observability
-from .runner import WorkerApiClient, WorkerApiError
+from .runner import MissionProcessOutcome, WorkerApiClient, WorkerApiError
 from .sandbox import remove_owned_sandbox_containers, validate_sandbox_runtime
-from .stores import (
-    ControlAction,
-    JobFailure,
-    JobFailureRequest,
-    JobLease,
-    MissionRunResult,
-    WorkerEvent,
-)
+from .stores import ControlAction, JobFailure, JobFailureRequest, JobLease, WorkerEvent
 
-__all__ = ("WorkerSettings", "main", "run_worker")
+__all__ = ("WorkerSettings", "main", "read_process_outcome", "run_worker")
 
 _MISSION_ENVIRONMENT = frozenset(
     {
@@ -202,6 +195,25 @@ async def run_worker(settings: WorkerSettings) -> None:
         os.close(lock_descriptor)
 
 
+def read_process_outcome(path: Path) -> MissionProcessOutcome | None:
+    """Read the envelope a mission process left for its worker.
+
+    Args:
+        path: Private result file inside the mission's work directory.
+
+    Returns:
+        The validated envelope, or nothing when the file is absent, too large,
+        unreadable, or not a complete envelope. A mission that exits without one
+        is then reported as a failed process.
+    """
+    try:
+        if not path.is_file() or path.stat().st_size > _MAX_RESULT_BYTES:
+            return None
+        return MissionProcessOutcome.model_validate_json(path.read_bytes())
+    except (OSError, ValidationError):
+        return None
+
+
 async def _run_locked_worker(settings: WorkerSettings) -> None:
     """Run one exclusive worker owner after reconciling its abandoned containers."""
     _validate_offline_resources()
@@ -356,34 +368,23 @@ async def _commit_process_outcome(
     result_path: Path,
     monitor: _LeaseMonitor,
 ) -> None:
-    outcome: dict[str, object] | None = None
-    if result_path.is_file() and result_path.stat().st_size <= _MAX_RESULT_BYTES:
-        with contextlib.suppress(json.JSONDecodeError, OSError):
-            parsed = json.loads(result_path.read_text(encoding="utf-8"))
-            if isinstance(parsed, dict):
-                outcome = parsed
-    if exit_code == 0 and outcome is not None and outcome.get("status") == "completed":
-        try:
-            result = MissionRunResult.model_validate(outcome.get("result"))
-        except ValueError:
-            pass
-        else:
-            await client.complete_job(
-                lease,
-                result,
-                idempotency_key=_idempotency_key(lease, "complete"),
-            )
-            return
-    interrupted_sequence = outcome.get("final_event_sequence") if outcome is not None else None
+    outcome = read_process_outcome(result_path)
+    completed = outcome is not None and outcome.status == "completed"
+    if exit_code == 0 and outcome is not None and completed and outcome.result is not None:
+        await client.complete_job(
+            lease,
+            outcome.result,
+            idempotency_key=_idempotency_key(lease, "complete"),
+        )
+        return
     if (
         outcome is not None
-        and outcome.get("status") == "interrupted"
-        and isinstance(interrupted_sequence, int)
+        and not completed
+        and outcome.action is not None
+        and outcome.final_event_sequence is not None
     ):
-        sequence = interrupted_sequence
-        action: Literal["pause", "cancel"] = (
-            "cancel" if outcome.get("action") == "cancel" else "pause"
-        )
+        sequence = outcome.final_event_sequence
+        action = outcome.action
         failure = JobFailure(
             code=f"mission_{action}",
             message=f"Mission acknowledged {action} after durable checkpoint",

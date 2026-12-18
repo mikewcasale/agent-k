@@ -69,6 +69,7 @@ from agent_k.mission import (
     CheckpointPayload,
     _tool_arguments,
     challenger_affordable,
+    challenger_parameters,
     rank_candidates,
     run_agent,
     summarize_tool_result,
@@ -834,6 +835,32 @@ def test_resampled_challenger_runs_only_when_evaluation_and_phase_can_absorb_it(
     assert challenger_affordable(120.0, remaining_seconds=3480.0, **limits)
     assert not challenger_affordable(121.0, remaining_seconds=3479.0, **limits)
     assert not challenger_affordable(20.0, remaining_seconds=2399.0, **limits)
+
+
+def test_challenger_takes_the_training_settings_that_match_the_metric() -> None:
+    diabetes = load_diabetes(as_frame=True).frame
+    positive = profile_training_data(diabetes, target_columns=("target",)).targets
+    centered = profile_training_data(diabetes, target_columns=("bmi",)).targets
+    resampled = {"n_estimators": 1000, "folds": 5, "early_stopping_rounds": 50}
+
+    assert challenger_parameters(MetricId.RMSE, (), positive) == resampled
+    assert challenger_parameters(MetricId.MAPE, (), positive) == {
+        **resampled,
+        "target_transform": "log1p",
+    }
+    assert challenger_parameters(MetricId.RMSLE, (), positive)["target_transform"] == "log1p"
+    # The standardized body-mass column has negative values, and an unprofiled
+    # target has no measured minimum, so neither is fitted in log space.
+    assert challenger_parameters(MetricId.MAPE, (), centered) == resampled
+    assert challenger_parameters(MetricId.MAPE, (), ()) == resampled
+    assert challenger_parameters(MetricId.QWK, ("3", "4", "5"), ()) == {
+        **resampled,
+        "decision_threshold": "tuned",
+    }
+    assert challenger_parameters(MetricId.F1, ("0", "1"), ())["decision_threshold"] == "tuned"
+    assert challenger_parameters(MetricId.QWK, ("high", "low"), ()) == resampled
+    assert challenger_parameters(MetricId.AUC, ("0", "1"), ()) == resampled
+    assert challenger_parameters(MetricId.ACCURACY, ("0", "1", "2"), ()) == resampled
 
 
 def test_profile_matches_decision_and_transform_guidance_to_the_metric() -> None:

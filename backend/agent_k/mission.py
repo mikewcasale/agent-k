@@ -65,7 +65,7 @@ from .evolution import (
     validate_model_specs,
     write_seed_program,
 )
-from .hints import profile_training_data, summarize_profile
+from .hints import TargetProfile, profile_training_data, summarize_profile
 from .kaggle import KaggleAdapter, KaggleSettings
 from .lobbyist import LobbyistDeps, lobbyist_agent, search_candidates
 from .metrics import MetricDirection, MetricId
@@ -105,6 +105,7 @@ __all__ = (
     "ResearchNode",
     "SubmissionNode",
     "challenger_affordable",
+    "challenger_parameters",
     "run_agent",
     "run_mission",
 )
@@ -132,6 +133,9 @@ _RESAMPLED_LIGHTGBM: Final[dict[str, JsonValue]] = {
     "early_stopping_rounds": 50,
 }
 """Training-only resampling for the LightGBM challenger: one early-stopped model per fold."""
+
+_LOGARITHMIC_METRICS: Final[frozenset[MetricId]] = frozenset({MetricId.RMSLE, MetricId.MAPE})
+"""Metrics of relative error, which a challenger fits in log space when targets allow."""
 
 _RESAMPLING_COST: Final[float] = 10.0
 """Least a resampled fit costs relative to the plain baseline: five folds on four
@@ -173,6 +177,8 @@ class MissionState(BaseModel):
     splits: PreparedSplitSet | None = None
     research: ResearchReport | None = None
     training_hints: tuple[str, ...] = ()
+    target_profiles: tuple[TargetProfile, ...] = ()
+    """Aggregate shape of each tabular training target, measured during research."""
     baseline_spec: CandidateSpec | None = None
     baseline: EvaluationResult | None = None
     baseline_feedback: str | None = None
@@ -304,7 +310,7 @@ class MissionContext:
             classification=manifest.problem_type.task is TaskKind.CLASSIFICATION,
             metric_id=_metric(competition).value,
         )
-        state.training_hints = profile.recommendations
+        state.training_hints, state.target_profiles = profile.recommendations, profile.targets
         modality = manifest.problem_type.modality
         deps = ScientistDeps(
             self.http_client,
@@ -625,12 +631,13 @@ class MissionContext:
         """Measure a fold-averaged, early-stopped LightGBM against the plain baseline.
 
         The plain baseline fits one model with a fixed tree count. The challenger
+        also takes the training settings that match the competition metric. It
         becomes the starting point for evolution only when it scores better on the
         same trusted validation rows; the plain baseline stays the acceptance
         reference either way. It is skipped when the baseline's measured duration
         shows it cannot finish inside the evaluation limit and the phase.
         """
-        _, splits = _dataset(state)
+        manifest, splits = _dataset(state)
         if state.baseline is None:
             raise ValueError("A plain baseline is required before its challenger")
         if not challenger_affordable(
@@ -653,7 +660,12 @@ class MissionContext:
             candidate_id="baseline-resampled",
             engine=CandidateEngine.LIGHTGBM,
             metric_id=_metric(_competition(state)),
-            hyperparameters={**parameters, **_RESAMPLED_LIGHTGBM},
+            hyperparameters={
+                **parameters,
+                **challenger_parameters(
+                    _metric(_competition(state)), manifest.class_labels, state.target_profiles
+                ),
+            },
         )
         try:
             result, feedback = await asyncio.to_thread(
@@ -1180,6 +1192,45 @@ def challenger_affordable(
     """
     projected = baseline_seconds * _RESAMPLING_COST
     return projected <= evaluation_seconds and remaining_seconds >= 2 * evaluation_seconds
+
+
+def challenger_parameters(
+    metric: MetricId,
+    class_labels: tuple[str, ...],
+    targets: Sequence[TargetProfile],
+) -> dict[str, JsonValue]:
+    """Choose the resampled LightGBM challenger's training settings for one competition.
+
+    Args:
+        metric: Trusted competition metric.
+        class_labels: Classes of a classification target; empty for regression.
+        targets: Training-only target profiles measured during research.
+
+    Returns:
+        Five early-stopped folds, with a logarithmic target transform when the
+        metric scores relative error and every profiled target is non-negative,
+        and a tuned decision when the metric and classes support one.
+
+    The additions are settings the candidate contract already accepts. The
+    challenger replaces the plain baseline only when it scores better on trusted
+    validation rows, so a setting that hurts leaves the plain baseline in place.
+    """
+    parameters = dict(_RESAMPLED_LIGHTGBM)
+    if class_labels:
+        from .tabular import tuned_decision_supported
+
+        if tuned_decision_supported(metric, class_labels):
+            parameters["decision_threshold"] = "tuned"
+    elif (
+        metric in _LOGARITHMIC_METRICS
+        and targets
+        and all(
+            target.kind == "regression" and target.minimum is not None and target.minimum >= 0.0
+            for target in targets
+        )
+    ):
+        parameters["target_transform"] = "log1p"
+    return parameters
 
 
 def rank_candidates(candidates: Sequence[Competition]) -> list[Competition]:

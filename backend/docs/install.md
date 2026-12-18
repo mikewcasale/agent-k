@@ -109,7 +109,9 @@ Mission subprocesses also use:
 | `AGENT_K_EVOLUTION_ITERATIONS` | OpenEvolve iteration limit |
 | `AGENT_K_ALLOW_SUBMISSIONS` | Release gate; defaults to `false` |
 | `KAGGLE_API_TOKEN` | Kaggle access token, sent as a bearer credential; preferred |
-| `KAGGLE_USERNAME`, `KAGGLE_KEY` | Legacy Kaggle API credentials, used when no access token is set |
+| `KAGGLE_USERNAME`, `KAGGLE_KEY` | Legacy Kaggle API credentials, used when no access token is set; `KAGGLE_API_KEY` is accepted in place of `KAGGLE_KEY` |
+| `KAGGLE_TIMEOUT`, `KAGGLE_MAX_RETRIES`, `KAGGLE_MAX_DOWNLOAD_BYTES`, `KAGGLE_MAX_LISTING_PAGES` | Optional Kaggle request timeout in seconds, retry count, download byte limit, and listing page limit |
+| `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY` | Optional egress proxy for the worker and its mission processes, in either letter case |
 | Provider-specific API variables | Credentials for the model selected by `AGENT_K_MODEL` |
 
 Only configure cache variables for assets that exist on the worker. Worker startup rejects a

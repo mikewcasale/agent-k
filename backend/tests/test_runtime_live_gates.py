@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pandas as pd
 import pytest
-from pydantic import JsonValue, ValidationError
+from pydantic import AliasChoices, JsonValue, ValidationError
 from sklearn.datasets import load_breast_cancer
 
 from agent_k.config import Settings
@@ -33,6 +33,7 @@ from agent_k.evaluator import (
     evaluate_candidate,
     materialize_trusted_splits,
 )
+from agent_k.kaggle import KaggleSettings
 from agent_k.metrics import MetricId
 from agent_k.migration import inspect_legacy_root
 from agent_k.sandbox import (
@@ -388,6 +389,18 @@ def test_worker_forwards_every_mission_setting_to_the_mission_process() -> None:
     mission = {f"AGENT_K_{name.upper()}" for name in Settings.model_fields if name not in api_only}
 
     assert mission <= _MISSION_ENVIRONMENT
+
+
+def test_worker_forwards_kaggle_settings_and_proxies_to_the_mission_process() -> None:
+    kaggle: set[str] = set()
+    for name, field in KaggleSettings.model_fields.items():
+        alias = field.validation_alias
+        kaggle |= set(alias.choices) if isinstance(alias, AliasChoices) else {f"KAGGLE_{name}"}
+    proxies = {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"}
+
+    assert {name.upper() for name in kaggle} <= _MISSION_ENVIRONMENT
+    assert "KAGGLE_API_KEY" in _MISSION_ENVIRONMENT
+    assert proxies | {name.lower() for name in proxies} <= _MISSION_ENVIRONMENT
 
 
 def test_worker_work_root_lock_is_exclusive(tmp_path: Path) -> None:

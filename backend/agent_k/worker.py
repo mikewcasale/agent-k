@@ -62,18 +62,28 @@ _MISSION_ENVIRONMENT = frozenset(
         "AGENT_K_SANDBOX_MEMORY_BYTES",
         "AGENT_K_TRANSFORMER_CACHE",
         "AGENT_K_VISION_WEIGHTS",
+        "ALL_PROXY",
         "ANTHROPIC_API_KEY",
         "DEVSTRAL_BASE_URL",
         "DEVSTRAL_API_KEY",
         "DOCKER_CONTEXT",
         "DOCKER_HOST",
         "HF_HOME",
+        "HTTPS_PROXY",
+        "HTTP_PROXY",
+        "KAGGLE_API_KEY",
         "KAGGLE_API_TOKEN",
+        "KAGGLE_BASE_URL",
         "KAGGLE_KEY",
+        "KAGGLE_MAX_DOWNLOAD_BYTES",
+        "KAGGLE_MAX_LISTING_PAGES",
+        "KAGGLE_MAX_RETRIES",
+        "KAGGLE_TIMEOUT",
         "KAGGLE_USERNAME",
         "LANG",
         "LC_ALL",
         "LOGFIRE_TOKEN",
+        "NO_PROXY",
         "OPENAI_API_KEY",
         "OPENROUTER_API_KEY",
         "PATH",
@@ -81,8 +91,19 @@ _MISSION_ENVIRONMENT = frozenset(
         "SSL_CERT_FILE",
         "TRANSFORMERS_CACHE",
         "XDG_RUNTIME_DIR",
+        "all_proxy",
+        "http_proxy",
+        "https_proxy",
+        "no_proxy",
     }
 )
+"""Variables a mission process inherits; candidate containers receive none of them.
+
+Proxy variables are read by the mission's HTTP clients in either case, so both
+spellings are forwarded. Without them a worker that reaches its API through an
+egress proxy starts missions that cannot reach Kaggle or a model provider.
+"""
+
 _MAX_RESULT_BYTES = 10 * 1024 * 1024
 _MAX_PROCESS_LOG_BYTES = 256 * 1024
 

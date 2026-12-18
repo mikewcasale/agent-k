@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import shutil
+import time
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
@@ -46,6 +47,7 @@ __all__ = (
     "evaluate_stage1",
     "evaluate_stage2",
     "hyperparameter_contract",
+    "revalidation_affordable",
     "run_evolution",
     "search_budget",
     "search_fitness",
@@ -89,6 +91,8 @@ class EvolutionSettings(BaseModel):
     """Wall-clock budget for the native search; unbounded when unset."""
     baseline_feedback: str | None = None
     """Training evidence the baseline candidate reported; advisory and unverified."""
+    phase_seconds: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    """Hard deadline of the phase running the search, which revalidation must also fit."""
 
 
 class EvolutionContext(BaseModel):
@@ -413,11 +417,15 @@ async def run_evolution(
     A search that reaches ``settings.search_seconds`` is asked to shut down, waits
     for evaluations already running, and is scored on the candidates it measured.
     The best few candidates are revalidated in order, so one that fails to
-    reproduce yields to the next instead of discarding the whole search.
+    reproduce yields to the next instead of discarding the whole search. The
+    first is always revalidated; a later one only while a whole evaluation still
+    fits before ``settings.phase_seconds``, because the phase deadline would
+    otherwise end the mission attempt with the search unselected.
     """
     from openevolve import OpenEvolve
     from openevolve.config import Config
 
+    started = time.monotonic()
     validate_model_specs(settings.model_specs)
     context = context.model_copy(update={"baseline_score": baseline.score})
     output = Path(context.workdir) / "native"
@@ -521,19 +529,11 @@ async def run_evolution(
         if quality > best_quality:
             improvements += 1
             best_quality = quality
-    selected = initial_program
-    selected_result = baseline
-    candidate = Path(context.workdir) / "selected.py"
     scored = [(str(program.code), float(program.metrics["metric_value"])) for program in full]
-    for code in verification_order(scored, baseline):
-        candidate.write_text(code, encoding="utf-8")
-        try:
-            verified = await asyncio.to_thread(evaluate_program, candidate, context)
-        except (ValueError, OSError):
-            continue
-        if _quality(verified.score, baseline.direction) > baseline_quality:
-            selected, selected_result = candidate, verified
-            break
+    selected, selected_result = initial_program, baseline
+    verified = await _revalidate(scored, baseline, context, settings, started)
+    if verified is not None:
+        selected, selected_result = verified
     checkpoints = sorted(observed, key=_checkpoint_iteration)
     return EvolutionOutcome(
         program_path=str(selected),
@@ -588,6 +588,29 @@ def search_budget(phase_seconds: float, evaluation_seconds: float) -> float:
         _PHASE_RESERVE_FRACTION * phase_seconds,
     )
     return phase_seconds - reserve
+
+
+def revalidation_affordable(
+    attempt: int,
+    *,
+    remaining_seconds: float | None,
+    evaluation_seconds: float,
+) -> bool:
+    """Decide whether one more candidate can be revalidated before the phase deadline.
+
+    Args:
+        attempt: Zero-based position of the candidate among those to revalidate.
+        remaining_seconds: Time left before the phase deadline; unbounded when unset.
+        evaluation_seconds: Longest a single candidate evaluation may run.
+
+    Returns:
+        True for the first candidate, which the search budget reserves time for,
+        and for a later one only when a whole evaluation and the final checkpoint
+        still fit.
+    """
+    if attempt == 0 or remaining_seconds is None:
+        return True
+    return remaining_seconds >= evaluation_seconds + _CHECKPOINT_RESERVE_SECONDS
 
 
 def verification_order(
@@ -790,6 +813,41 @@ def _run_and_score(
             class_labels=spec.class_labels,
         ),
     )
+
+
+async def _revalidate(
+    scored: Sequence[tuple[str, float]],
+    baseline: EvaluationResult,
+    context: EvolutionContext,
+    settings: EvolutionSettings,
+    started: float,
+) -> tuple[Path, EvaluationResult] | None:
+    """Rerun the best candidates in order and return the first that beats the baseline.
+
+    A candidate that fails or no longer beats the baseline yields to the next.
+    Revalidation stops, selecting nothing, once another evaluation would not fit
+    before the phase deadline.
+    """
+    candidate = Path(context.workdir) / "selected.py"
+    threshold = _quality(baseline.score, baseline.direction)
+    for attempt, code in enumerate(verification_order(scored, baseline)):
+        time_left = (
+            None
+            if settings.phase_seconds is None
+            else settings.phase_seconds - (time.monotonic() - started)
+        )
+        if not revalidation_affordable(
+            attempt, remaining_seconds=time_left, evaluation_seconds=context.limits.wall_seconds
+        ):
+            break
+        candidate.write_text(code, encoding="utf-8")
+        try:
+            verified = await asyncio.to_thread(evaluate_program, candidate, context)
+        except (ValueError, OSError):
+            continue
+        if _quality(verified.score, baseline.direction) > threshold:
+            return candidate, verified
+    return None
 
 
 async def _publish_new_checkpoints(

@@ -422,6 +422,7 @@ class MissionContext:
             search_seconds=search_budget(
                 self.settings.phase_timeout_seconds, self.settings.evaluation_timeout_seconds
             ),
+            phase_seconds=self.settings.phase_timeout_seconds,
         )
         state.evolution = await run_evolution(
             initial_program=Path(state.selected_program),

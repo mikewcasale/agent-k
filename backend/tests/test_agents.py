@@ -53,6 +53,7 @@ from agent_k.evolution import (
     checkpoint_scores,
     evaluate_program,
     hyperparameter_contract,
+    revalidation_affordable,
     search_budget,
     search_fitness,
     search_shape,
@@ -636,6 +637,17 @@ def test_verification_order_keeps_distinct_improvements_best_first() -> None:
     maximized = result(0.9, MetricDirection.MAXIMIZE)
     assert verification_order([("a", 0.91), ("b", 0.95), ("c", 0.80)], maximized) == ["b", "a"]
     assert verification_order([], minimized) == []
+
+
+def test_later_revalidations_run_only_while_an_evaluation_fits_the_phase() -> None:
+    limit = {"evaluation_seconds": 1200.0}
+
+    # The search budget reserves time for the first candidate, so it always runs.
+    assert revalidation_affordable(0, remaining_seconds=10.0, **limit)
+    assert revalidation_affordable(1, remaining_seconds=1320.0, **limit)
+    assert not revalidation_affordable(1, remaining_seconds=1319.0, **limit)
+    assert not revalidation_affordable(2, remaining_seconds=-5.0, **limit)
+    assert revalidation_affordable(2, remaining_seconds=None, **limit)
 
 
 def test_search_shape_scales_islands_to_the_iteration_budget() -> None:

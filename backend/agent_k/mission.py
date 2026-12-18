@@ -185,6 +185,8 @@ class MissionState(BaseModel):
     """Training evidence reported by the candidate evolution starts from."""
     reference_baseline: EvaluationResult | None = None
     reference_spec: CandidateSpec | None = None
+    reference_acceptance: EvaluationResult | None = None
+    """Acceptance score of the plain baseline, kept in case the selection must fall back."""
     baselines: list[EvaluationResult] = Field(default_factory=list)
     evolution: EvolutionOutcome | None = None
     acceptance: EvaluationResult | None = None
@@ -813,13 +815,14 @@ class MissionContext:
             baseline_program,
             self._evaluation_context(state, reference, acceptance=True),
         )
+        state.reference_acceptance = baseline
         winning_spec = reference_spec
         winning_validation = state.reference_baseline or state.baseline
         seed_program = Path(state.seed_program) if state.seed_program else baseline_program
         if seed_program != baseline_program or state.baseline_spec != reference_spec:
             try:
                 seed = await asyncio.to_thread(evaluate_program, seed_program, context)
-            except ValueError as exc:
+            except (ValueError, OSError) as exc:
                 await self.emitter.emit(
                     "task-error",
                     {
@@ -837,7 +840,7 @@ class MissionContext:
             selected = await asyncio.to_thread(
                 evaluate_program, Path(state.selected_program), context
             )
-        except ValueError as exc:
+        except (ValueError, OSError) as exc:
             await self.emitter.emit(
                 "task-error",
                 {
@@ -910,6 +913,31 @@ class MissionContext:
         state.legacy_program_code = None
 
     async def _prepare_submission(self, state: MissionState) -> Path:
+        """Write the submission file, falling back to the plain baseline when needed.
+
+        The selected program has only ever run on the trusted splits. On the full
+        training table and the competition's own prediction rows it can still
+        fail, for example on a category or a missing value those splits never
+        held. The plain baseline is then reported and submitted in its place,
+        so a mission that measured a working model still produces a file.
+        """
+        try:
+            return await self._infer_submission(state)
+        except (ValueError, OSError) as exc:
+            if not fall_back_to_reference(state, self.workdir / "baseline.py"):
+                raise
+            await self.emitter.emit(
+                "task-error",
+                {
+                    "taskId": "submission-selected",
+                    "error": _bounded(str(exc)),
+                    "message": "The selected candidate failed on the competition's prediction "
+                    "rows; preparing the submission from the plain baseline",
+                },
+            )
+        return await self._infer_submission(state)
+
+    async def _infer_submission(self, state: MissionState) -> Path:
         from .evaluator import write_submission
 
         manifest, _ = _dataset(state)
@@ -953,7 +981,12 @@ class MissionContext:
             or execution.oom_killed
             or execution.output_limit_exceeded
         ):
-            raise ValueError("Submission inference failed")
+            raise ValueError(
+                f"Submission inference failed: exit={execution.exit_code}, "
+                f"timeout={execution.timed_out}, oom={execution.oom_killed}, "
+                f"output_limit={execution.output_limit_exceeded}; "
+                f"stderr={execution.stderr[-4000:]}"
+            )
         result = CandidateResult.model_validate_json((output_root / "result.json").read_bytes())
         if (
             result.status is not CandidateStatus.SUCCEEDED
@@ -1231,6 +1264,40 @@ def challenger_parameters(
     ):
         parameters["target_transform"] = "log1p"
     return parameters
+
+
+def fall_back_to_reference(state: MissionState, baseline_program: Path) -> bool:
+    """Replace a selected candidate that cannot produce a submission with the plain baseline.
+
+    Args:
+        state: Mission state after acceptance has scored the selection.
+        baseline_program: Seed program the plain baseline was measured with.
+
+    Returns:
+        Whether the state changed. It does not when the plain baseline is already
+        selected or was never measured, so the caller's failure then stands.
+
+    The state afterwards reports the plain baseline's own validation and
+    acceptance scores and no improvement, never those of the candidate it replaces.
+    """
+    reference = state.reference_spec
+    if reference is None or state.reference_baseline is None:
+        return False
+    if state.selected_program == str(baseline_program) and state.baseline_spec == reference:
+        return False
+    state.selected_program = str(baseline_program)
+    state.baseline_spec, state.baseline = reference, state.reference_baseline
+    state.acceptance = state.reference_acceptance
+    if state.evolution is not None:
+        state.evolution = state.evolution.model_copy(
+            update={
+                "selected_baseline": True,
+                "program_path": str(baseline_program),
+                "improvements": 0,
+                "validation": state.baseline,
+            }
+        )
+    return True
 
 
 def rank_candidates(candidates: Sequence[Competition]) -> list[Competition]:

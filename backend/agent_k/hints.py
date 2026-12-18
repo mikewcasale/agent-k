@@ -241,9 +241,18 @@ def _target_hints(
             f"Only {rows} training rows: one fit is noisy, so test folds between 3 and 5 "
             "with early_stopping_rounds."
         )
-    logarithmic_metric = (metric_id or "").lower() == "rmsle"
+    metric = (metric_id or "").lower()
+    logarithmic_metric = metric == "rmsle"
     for target in targets:
         if target.kind == "classification":
+            if metric == "qwk":
+                hints.append(
+                    "The metric is quadratic weighted kappa, which penalizes a miss by its "
+                    f"squared distance: for integer ratings in target {target.name!r}, test "
+                    "decision_threshold='tuned' with folds >= 2, which replaces the most "
+                    "probable rating with cutoffs on the expected rating when out-of-fold "
+                    "training rows clearly favor them."
+                )
             share = target.minority_fraction
             if share is not None and share < _IMBALANCE_FRACTION:
                 hints.append(
@@ -253,7 +262,7 @@ def _target_hints(
                     "test class_weight='balanced' for ranking and label metrics; it distorts "
                     "probabilities, so expect it to hurt log loss."
                 )
-                if target.class_count == 2 and (metric_id or "").lower() in _CUTOFF_METRICS:
+                if target.class_count == 2 and metric in _CUTOFF_METRICS:
                     hints.append(
                         f"The metric scores hard labels and target {target.name!r} is "
                         "imbalanced: test decision_threshold='tuned' with folds >= 2, which "

@@ -47,6 +47,7 @@ __all__ = (
     "run_candidate",
     "run_kumo_candidate",
     "run_lightgbm_candidate",
+    "tuned_decision_supported",
 )
 
 _KUMO_REPOSITORY: Final[str] = "nvidia/Kumo-Tabular"
@@ -63,6 +64,10 @@ _THRESHOLD_METRICS: Final[frozenset[MetricId]] = frozenset(
     {MetricId.ACCURACY, MetricId.BALANCED_ACCURACY, MetricId.F1, MetricId.MCC}
 )
 """Label metrics a binary cutoff can be tuned for from confusion counts."""
+
+_RATING_GRID: Final[int] = 39
+_RATING_ROUNDS: Final[int] = 3
+"""Trial positions per rating cutoff and passes over the cutoffs when they are tuned."""
 
 _TIMESTAMP_SAMPLE: Final[int] = 500
 _TIMESTAMP_FRACTION: Final[float] = 0.95
@@ -296,7 +301,9 @@ def describe_hyperparameters(engine: CandidateEngine) -> str:
         "decision_threshold='tuned' replaces the 0.5 cutoff of a binary accuracy, "
         "balancedAccuracy, f1, or mcc candidate with the cutoff that scores clearly "
         "better on out-of-fold training rows, requires folds >= 2, and matters most "
-        "when one class is rare, "
+        "when one class is rare; for a qwk candidate with integer ratings it instead "
+        "replaces the most probable rating with cutoffs on the expected rating, tuned "
+        "the same way and kept only when they clearly beat it, "
         "and target_transform='log1p' fits regression targets "
         "greater than -1 in log space and inverts predictions, which optimizes RMSLE "
         "directly and steadies right-skewed targets. "
@@ -372,14 +379,14 @@ def _lightgbm_prediction_frame(
     parameters, loss, plan = _lightgbm_parameters(spec)
     record = _FitRecord()
     outputs: dict[str, np.ndarray[Any, Any]] = {}
-    threshold: float | None = None
+    decision: dict[str, JsonValue] = {"decision_threshold": None}
     if spec.problem_type.task is TaskKind.CLASSIFICATION:
         if len(spec.target_columns) != 1:
             raise ValueError("classification candidates require exactly one target")
         if plan.target_transform != "none":
             raise ValueError("target_transform applies to regression candidates only")
         target = bundle.train_targets.iloc[:, 0].astype(str)
-        outputs, threshold = _fit_lightgbm_classifier(
+        outputs, decision = _fit_lightgbm_classifier(
             spec,
             train_features,
             target,
@@ -412,7 +419,7 @@ def _lightgbm_prediction_frame(
         "folds": plan.folds,
         "seeds": plan.seeds,
         "class_weight": plan.class_weight,
-        "decision_threshold": threshold,
+        **decision,
         "early_stopping_rounds": plan.early_stopping_rounds,
         "target_transform": plan.target_transform,
         "supplied_feature_count": len(spec.feature_columns),
@@ -806,13 +813,15 @@ def _fit_lightgbm_classifier(
     loss: LossSpec | None,
     plan: _TrainingPlan,
     record: _FitRecord,
-) -> tuple[dict[str, np.ndarray[Any, Any]], float | None]:
+) -> tuple[dict[str, np.ndarray[Any, Any]], dict[str, JsonValue]]:
+    """Fit the classifier ensemble and return its outputs beside the decision it used."""
     labels = spec.class_labels
     tuned = plan.decision_threshold == "tuned"
-    if tuned and (len(labels) != 2 or spec.metric_id not in _THRESHOLD_METRICS or plan.folds < 2):
+    if tuned and (plan.folds < 2 or not tuned_decision_supported(spec.metric_id, labels)):
         raise ValueError(
-            "decision_threshold='tuned' requires binary classification, folds >= 2, and one of "
-            f"the metrics {sorted(metric.value for metric in _THRESHOLD_METRICS)}"
+            "decision_threshold='tuned' requires folds >= 2 and either binary classification "
+            f"scored on one of {sorted(metric.value for metric in _THRESHOLD_METRICS)} or "
+            f"integer ratings scored on {MetricId.QWK.value}"
         )
     observed = set(target)
     if observed != set(labels):
@@ -868,18 +877,126 @@ def _fit_lightgbm_classifier(
     )
     kind = metric_spec(spec.metric_id).prediction_kind
     columns = prediction_columns(spec.metric_id, spec.target_columns, labels)
+    decision: dict[str, JsonValue] = {"decision_threshold": None}
     if kind is PredictionKind.PROBABILITY:
         if len(labels) == 2:
-            return {columns[0]: probabilities[:, 1]}, None
-        return {column: probabilities[:, index] for index, column in enumerate(columns)}, None
-    threshold: float | None = None
-    if held_out is None:
-        hard = np.argmax(probabilities, axis=1)
-    else:
+            return {columns[0]: probabilities[:, 1]}, decision
+        return {column: probabilities[:, index] for index, column in enumerate(columns)}, decision
+    hard = np.argmax(probabilities, axis=1)
+    if held_out is not None and spec.metric_id is MetricId.QWK:
+        ratings = _ratings(labels)
+        assert ratings is not None
+        scored = np.isfinite(held_out).all(axis=1)
+        cutoffs = _tune_rating_cutoffs(encoded[scored], held_out[scored], ratings)
+        decision["rating_cutoffs"] = None
+        if cutoffs is not None:
+            decision["rating_cutoffs"] = [float(f"{cutoff:.6g}") for cutoff in cutoffs]
+            hard = _rate(probabilities, ratings, cutoffs)
+    elif held_out is not None:
         scored = np.isfinite(held_out[:, 1])
         threshold = _tune_threshold(spec.metric_id, (encoded == 1)[scored], held_out[scored, 1])
+        decision["decision_threshold"] = threshold
         hard = (probabilities[:, 1] >= threshold).astype(np.int64)
-    return {columns[0]: np.asarray([labels[index] for index in hard], dtype=object)}, threshold
+    return {columns[0]: np.asarray([labels[index] for index in hard], dtype=object)}, decision
+
+
+def tuned_decision_supported(metric_id: MetricId, class_labels: tuple[str, ...]) -> bool:
+    """Report whether ``decision_threshold='tuned'`` applies to a classification candidate.
+
+    Args:
+        metric_id: Metric the candidate is scored on.
+        class_labels: Classes the candidate contract declares.
+
+    Returns:
+        True for two classes scored on accuracy, balanced accuracy, F1, or MCC, and
+        for distinct integer ratings scored on quadratic weighted kappa.
+    """
+    if metric_id is MetricId.QWK:
+        return len(class_labels) >= 2 and _ratings(class_labels) is not None
+    return len(class_labels) == 2 and metric_id in _THRESHOLD_METRICS
+
+
+def _ratings(labels: tuple[str, ...]) -> np.ndarray[Any, Any] | None:
+    """Return each class label as a number when all are distinct integers, else nothing."""
+    try:
+        values = np.asarray([float(label) for label in labels], dtype=np.float64)
+    except ValueError:
+        return None
+    if not np.isfinite(values).all() or (values != np.round(values)).any():
+        return None
+    return values if len(np.unique(values)) == len(values) else None
+
+
+def _tune_rating_cutoffs(
+    encoded: np.ndarray[Any, Any],
+    probability: np.ndarray[Any, Any],
+    ratings: np.ndarray[Any, Any],
+) -> np.ndarray[Any, Any] | None:
+    """Choose cutoffs on the expected rating that maximize quadratic weighted kappa.
+
+    Args:
+        encoded: Class index of each held-out training row.
+        probability: Each row's class probabilities from models that did not fit it.
+        ratings: Numeric rating of each class, in class-index order.
+
+    Returns:
+        One ascending cutoff between each pair of neighboring ratings, or nothing
+        when no cutoffs clearly beat the most probable rating.
+
+    The most probable rating ignores how far apart two ratings are, while kappa
+    penalizes a miss by the squared distance. The probability-weighted mean
+    rating orders rows along the scale, and the cutoffs that split it start at
+    the midpoints between ratings and are improved one at a time. They are kept
+    only when their kappa on the held-out rows exceeds that of the most
+    probable rating by more than ``0.5 / sqrt(rows)``.
+    """
+    count = len(ratings)
+    order = np.argsort(ratings)
+    levels = ratings[order]
+    position = np.empty(count, dtype=np.int64)
+    position[order] = np.arange(count)
+    truth = position[encoded]
+    weights = np.square(levels[:, None] - levels[None, :])
+
+    def kappa(predicted: np.ndarray[Any, Any]) -> float:
+        counts = np.bincount(truth * count + predicted, minlength=count * count)
+        observed = counts.reshape(count, count).astype(np.float64)
+        chance = np.outer(observed.sum(axis=1), observed.sum(axis=0)) / observed.sum()
+        disagreement = float((weights * chance).sum())
+        if disagreement <= 0.0:
+            return 0.0
+        return 1.0 - float((weights * observed).sum()) / disagreement
+
+    expected = probability @ ratings
+    cutoffs: np.ndarray[Any, Any] = (levels[:-1] + levels[1:]) / 2.0
+    best = kappa(np.searchsorted(cutoffs, expected, side="right"))
+    for _ in range(_RATING_ROUNDS):
+        for index in range(count - 1):
+            lower = levels[0] if index == 0 else cutoffs[index - 1]
+            upper = levels[-1] if index == count - 2 else cutoffs[index + 1]
+            for trial in np.linspace(lower, upper, _RATING_GRID + 2)[1:-1]:
+                moved = cutoffs.copy()
+                moved[index] = trial
+                score = kappa(np.searchsorted(moved, expected, side="right"))
+                if score > best + 1e-12:
+                    best, cutoffs = score, moved
+    reference = kappa(position[np.argmax(probability, axis=1)])
+    if best - reference <= _THRESHOLD_NOISE / np.sqrt(len(truth)):
+        return None
+    return cutoffs
+
+
+def _rate(
+    probability: np.ndarray[Any, Any],
+    ratings: np.ndarray[Any, Any],
+    cutoffs: np.ndarray[Any, Any],
+) -> np.ndarray[Any, Any]:
+    """Return the class index whose rating interval holds each row's expected rating."""
+    order = np.argsort(ratings)
+    return cast(
+        "np.ndarray[Any, Any]",
+        order[np.searchsorted(cutoffs, probability @ ratings, side="right")],
+    )
 
 
 def _fit_lightgbm_regressors(

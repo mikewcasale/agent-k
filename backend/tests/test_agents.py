@@ -29,7 +29,7 @@ from pydantic_ai.exceptions import AgentRunError
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.openai import OpenAIChatModel
-from sklearn.datasets import load_breast_cancer, load_diabetes
+from sklearn.datasets import load_breast_cancer, load_diabetes, load_wine
 
 from agent_k.config import Settings
 from agent_k.datasets import DataModality, discover_dataset
@@ -834,6 +834,31 @@ def test_resampled_challenger_runs_only_when_evaluation_and_phase_can_absorb_it(
     assert challenger_affordable(120.0, remaining_seconds=3480.0, **limits)
     assert not challenger_affordable(121.0, remaining_seconds=3479.0, **limits)
     assert not challenger_affordable(20.0, remaining_seconds=2399.0, **limits)
+
+
+def test_profile_matches_decision_and_transform_guidance_to_the_metric() -> None:
+    diabetes = load_diabetes(as_frame=True).frame
+    wine = load_wine(as_frame=True).frame
+
+    relative = profile_training_data(diabetes, target_columns=("target",), metric_id="mape")
+    symmetric = profile_training_data(diabetes, target_columns=("target",), metric_id="smape")
+    centered = profile_training_data(diabetes, target_columns=("bmi",), metric_id="mape")
+    ordinal = profile_training_data(
+        wine, target_columns=("target",), classification=True, metric_id="qwk"
+    )
+    nominal = profile_training_data(
+        wine, target_columns=("target",), classification=True, metric_id="accuracy"
+    )
+
+    assert any("MAPE" in hint and "log1p" in hint for hint in relative.recommendations)
+    assert any("SMAPE" in hint and "log1p" in hint for hint in symmetric.recommendations)
+    assert any("the units are logarithmic" in hint for hint in relative.recommendations)
+    assert not any("log1p" in hint for hint in centered.recommendations)
+    assert any(
+        "quadratic weighted kappa" in hint and "decision_threshold='tuned'" in hint
+        for hint in ordinal.recommendations
+    )
+    assert not any("decision_threshold" in hint for hint in nominal.recommendations)
 
 
 def test_checkpoint_scores_read_only_fully_evaluated_programs(tmp_path: Path) -> None:

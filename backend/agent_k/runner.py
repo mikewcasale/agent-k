@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, Literal, Self
 
 import httpx
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .datasets import DataModality
 from .evaluator import CandidateResult, CandidateSpec, CandidateStatus
@@ -52,6 +52,7 @@ from .stores import (
 )
 
 __all__ = (
+    "MissionProcessOutcome",
     "WorkerApiClient",
     "WorkerApiError",
     "main",
@@ -79,8 +80,12 @@ class WorkerApiError(RuntimeError):
         self.details = details
 
 
-class _MissionProcessOutcome(BaseModel):
-    """Private child-process envelope for success or checkpointed control."""
+class MissionProcessOutcome(BaseModel):
+    """Envelope a mission process writes for its worker: a result or a checkpointed control.
+
+    The mission process writes it and the worker validates it with the same model,
+    so an envelope that is incomplete for its status is rejected on either side.
+    """
 
     model_config = ConfigDict(extra="forbid")
 
@@ -88,7 +93,18 @@ class _MissionProcessOutcome(BaseModel):
     result: MissionRunResult | None = None
     action: Literal["pause", "cancel"] | None = None
     reason: str | None = None
-    final_event_sequence: int | None = None
+    final_event_sequence: int | None = Field(default=None, ge=0)
+
+    @model_validator(mode="after")
+    def validate_status_payload(self) -> Self:
+        """Require the result of a completion and the control a pause or cancel acknowledged."""
+        if self.status == "completed" and self.result is None:
+            raise ValueError("a completed mission must carry its result")
+        if self.status == "interrupted" and (
+            self.action is None or self.final_event_sequence is None
+        ):
+            raise ValueError("an interrupted mission must carry its action and event sequence")
+        return self
 
 
 class WorkerApiClient:
@@ -523,10 +539,10 @@ async def _run_mission(job_path: Path, output_path: Path) -> int:
             from .mission import run_mission
 
             result = await run_mission(lease, client, workdir)
-            outcome = _MissionProcessOutcome(status="completed", result=result)
+            outcome = MissionProcessOutcome(status="completed", result=result)
             code = 0
         except MissionInterruptedError as error:
-            outcome = _MissionProcessOutcome(
+            outcome = MissionProcessOutcome(
                 status="interrupted",
                 action=error.action,
                 reason=error.reason,

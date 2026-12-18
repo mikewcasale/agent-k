@@ -54,7 +54,10 @@ targets greater than -1 in log space and inverts the averaged predictions.
 `decision_threshold="tuned"` applies to binary candidates scored on accuracy, balanced accuracy,
 F1, or Matthews correlation with at least two folds: each training row is scored by the fold
 models that did not fit it, and the 0.5 cutoff is replaced only when another cutoff scores clearly
-better on those rows. None of these controls reads validation or acceptance rows, and all default
+better on those rows. For a candidate scored on quadratic weighted kappa with integer ratings it
+instead tunes one cutoff between each pair of neighboring ratings on the probability-weighted mean
+rating, and keeps the most probable rating unless the cutoffs score clearly better on the same
+out-of-fold rows. None of these controls reads validation or acceptance rows, and all default
 to the single fixed-length, unweighted fit on the raw target, cut at 0.5, used by the baseline.
 
 A custom objective starts boosting from a constant measured on the rows it is fitted on: the

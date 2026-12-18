@@ -31,10 +31,13 @@ from agent_k.tabular import (
     _confusion_score,
     _partitions,
     _prepare_lightgbm_features,
+    _rate,
     _TrainingPlan,
+    _tune_rating_cutoffs,
     _tune_threshold,
     describe_hyperparameters,
     run_candidate,
+    tuned_decision_supported,
 )
 
 __all__ = ()
@@ -349,9 +352,10 @@ def test_cutoff_stays_at_one_half_without_clear_held_out_evidence() -> None:
 @pytest.mark.parametrize(
     ("frame_name", "metric", "parameters", "message"),
     [
-        ("wine", MetricId.ACCURACY, {"folds": 3}, "requires binary classification"),
-        ("cancer", MetricId.AUC, {"folds": 3}, "requires binary classification"),
-        ("cancer", MetricId.F1, {}, "requires binary classification"),
+        ("wine", MetricId.ACCURACY, {"folds": 3}, "either binary classification"),
+        ("cancer", MetricId.AUC, {"folds": 3}, "either binary classification"),
+        ("cancer", MetricId.F1, {}, "requires folds >= 2"),
+        ("wine", MetricId.QWK, {}, "requires folds >= 2"),
         ("diabetes", MetricId.RMSE, {"folds": 3}, "classification candidates only"),
     ],
 )
@@ -376,6 +380,75 @@ def test_tuned_decision_threshold_rejects_unsupported_candidates(
             metric,
             {**parameters, "decision_threshold": "tuned"},
         )
+
+
+def _disease_quartiles() -> pd.DataFrame:
+    """Real diabetes rows with disease progression reduced to its quartile, 1 to 4."""
+    frame = load_diabetes(as_frame=True).frame
+    frame["target"] = pd.qcut(frame["target"], 4, labels=False) + 1
+    return frame
+
+
+def test_tuned_rating_cutoffs_replace_the_most_probable_rating_on_real_diabetes(
+    tmp_path: Path,
+) -> None:
+    frame = _disease_quartiles()
+    parameters: dict[str, object] = {"folds": 5}
+
+    default, plain, _ = _score(tmp_path, "argmax", frame, MetricId.QWK, parameters)
+    score, diagnostics, tuned = _score(
+        tmp_path, "tuned", frame, MetricId.QWK, {**parameters, "decision_threshold": "tuned"}
+    )
+
+    assert "rating_cutoffs" not in plain
+    cutoffs = cast("list[float]", diagnostics["rating_cutoffs"])
+    assert len(cutoffs) == 3
+    assert cutoffs == sorted(cutoffs)
+    assert 1.0 < cutoffs[0] and cutoffs[-1] < 4.0
+    assert diagnostics["decision_threshold"] is None
+    assert set(tuned["target"]) <= {1, 2, 3, 4}
+    assert score > default
+
+
+def test_rating_cutoffs_are_kept_only_with_clear_held_out_evidence() -> None:
+    frame = _disease_quartiles()
+    ratings = np.array([1.0, 2.0, 3.0, 4.0])
+    encoded = frame["target"].to_numpy() - 1
+
+    # Probabilities that already name each row's rating leave nothing to gain.
+    assert _tune_rating_cutoffs(encoded, np.eye(4)[encoded], ratings) is None
+    # A real feature that orders the ratings, spread evenly over two neighbors, never
+    # makes the upper one most probable, so only cutoffs on the mean can separate them.
+    body_mass = frame["bmi"].rank(pct=True).to_numpy()
+    scale = 1.0 + 3.0 * body_mass
+    lower = np.minimum(np.floor(scale), 3.0)
+    share = np.clip(scale - lower, 0.0, 1.0) * 0.5
+    probability = np.zeros((len(frame), 4))
+    probability[np.arange(len(frame)), (lower - 1).astype(int)] = 1.0 - share
+    probability[np.arange(len(frame)), lower.astype(int)] = share
+    cutoffs = _tune_rating_cutoffs(encoded, probability, ratings)
+    assert cutoffs is not None
+
+    tuned = score_predictions(
+        MetricId.QWK, encoded + 1, ratings[_rate(probability, ratings, cutoffs)].astype(int)
+    )
+    most_probable = score_predictions(MetricId.QWK, encoded + 1, probability.argmax(axis=1) + 1)
+    assert tuned > most_probable
+
+
+def test_ratings_are_ordered_by_value_not_by_label_text() -> None:
+    # Class labels sort as text, so "10" precedes "8" in the candidate contract.
+    ratings = np.array([10.0, 8.0, 9.0])
+    probability = np.array([[0.9, 0.0, 0.1], [0.0, 0.9, 0.1], [0.4, 0.4, 0.2]])
+
+    assert _rate(probability, ratings, np.array([8.5, 9.5])).tolist() == [0, 1, 2]
+    assert tuned_decision_supported(MetricId.QWK, ("10", "8", "9"))
+    assert tuned_decision_supported(MetricId.QWK, ("0", "1"))
+    assert not tuned_decision_supported(MetricId.QWK, ("high", "low", "medium"))
+    assert not tuned_decision_supported(MetricId.QWK, ("1.5", "2.5"))
+    assert tuned_decision_supported(MetricId.F1, ("0", "1"))
+    assert not tuned_decision_supported(MetricId.F1, ("0", "1", "2"))
+    assert not tuned_decision_supported(MetricId.AUC, ("0", "1"))
 
 
 def test_lightgbm_threads_follow_the_sandbox_budget_without_changing_predictions(

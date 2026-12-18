@@ -15,7 +15,7 @@ import httpx
 import numpy as np
 import pandas as pd
 import pytest
-from pydantic import SecretStr
+from pydantic import JsonValue, SecretStr
 from pydantic_ai import (
     Agent,
     ModelMessage,
@@ -36,6 +36,7 @@ from agent_k.datasets import DataModality, discover_dataset
 from agent_k.evaluator import (
     CandidateEngine,
     CandidateResult,
+    CandidateSpec,
     CandidateStatus,
     EvaluationResult,
     build_candidate_spec,
@@ -45,6 +46,7 @@ from agent_k.evaluator import (
 from agent_k.events import AgentKEvent, EventData, EventEmitter, EventType
 from agent_k.evolution import (
     EvolutionContext,
+    EvolutionOutcome,
     EvolutionSettings,
     _model_config,
     build_system_message,
@@ -67,9 +69,11 @@ from agent_k.mission import (
     AGENT_TOOL_TASKS,
     ArtifactPointer,
     CheckpointPayload,
+    MissionState,
     _tool_arguments,
     challenger_affordable,
     challenger_parameters,
+    fall_back_to_reference,
     rank_candidates,
     run_agent,
     summarize_tool_result,
@@ -886,6 +890,72 @@ def test_profile_matches_decision_and_transform_guidance_to_the_metric() -> None
         for hint in ordinal.recommendations
     )
     assert not any("decision_threshold" in hint for hint in nominal.recommendations)
+
+
+def test_failed_selection_falls_back_to_the_measured_plain_baseline(tmp_path: Path) -> None:
+    root = tmp_path / "dataset"
+    root.mkdir()
+    frame = load_diabetes(as_frame=True).frame
+    frame.insert(0, "row_id", [f"row-{index}" for index in range(len(frame))])
+    frame.iloc[:350].to_csv(root / "train.csv", index=False)
+    frame.iloc[350:].drop(columns="target").to_csv(root / "test.csv", index=False)
+    frame.iloc[350:][["row_id", "target"]].to_csv(root / "sample_submission.csv", index=False)
+    manifest = discover_dataset(root, metric_id="rmse")
+
+    def spec(hyperparameters: dict[str, JsonValue]) -> CandidateSpec:
+        return build_submission_spec(
+            manifest,
+            candidate_id="baseline",
+            engine=CandidateEngine.LIGHTGBM,
+            metric_id=MetricId.RMSE,
+            hyperparameters=hyperparameters,
+        )
+
+    def scored(candidate_id: str, score: float) -> EvaluationResult:
+        return EvaluationResult(
+            candidate_id=candidate_id,
+            metric_id=MetricId.RMSE,
+            direction=MetricDirection.MINIMIZE,
+            score=score,
+            row_count=92,
+            predictions_sha256="0" * 64,
+            validated_columns=("row_id", "target"),
+            duration_seconds=1.0,
+        )
+
+    baseline_program = tmp_path / "baseline.py"
+    plain, resampled = spec({}), spec({"folds": 5})
+    state = MissionState(
+        mission_id=uuid.uuid4(),
+        baseline_spec=resampled,
+        baseline=scored("baseline-resampled", 52.0),
+        reference_spec=plain,
+        reference_baseline=scored("baseline", 55.0),
+        reference_acceptance=scored("acceptance-baseline", 56.0),
+        acceptance=scored("acceptance", 51.0),
+        selected_program=str(tmp_path / "evolution" / "selected.py"),
+        evolution=EvolutionOutcome(
+            program_path=str(tmp_path / "evolution" / "selected.py"),
+            validation=scored("selected", 50.0),
+            iterations=20,
+            improvements=3,
+            selected_baseline=False,
+        ),
+    )
+
+    assert fall_back_to_reference(state, baseline_program)
+
+    assert state.selected_program == str(baseline_program)
+    assert state.baseline_spec == plain
+    assert state.baseline is not None and state.baseline.score == 55.0
+    assert state.acceptance is not None and state.acceptance.score == 56.0
+    assert state.evolution is not None
+    assert state.evolution.selected_baseline and state.evolution.improvements == 0
+    assert state.evolution.validation.score == 55.0
+    assert state.evolution.iterations == 20
+    # The plain baseline is now selected, so a second failure has nothing to fall back to.
+    assert not fall_back_to_reference(state, baseline_program)
+    assert not fall_back_to_reference(MissionState(mission_id=uuid.uuid4()), baseline_program)
 
 
 def test_checkpoint_scores_read_only_fully_evaluated_programs(tmp_path: Path) -> None:

@@ -176,8 +176,7 @@ def discover_dataset(root: Path, *, metric_id: str | None = None) -> DatasetMani
     if not table_paths:
         return _discover_image_directories(dataset_root, metric_id=metric_id)
 
-    frames = {path: _read_table(path) for path in table_paths}
-    train_path, predict_path, sample_path = _select_table_roles(frames)
+    frames, train_path, predict_path, sample_path = _load_role_tables(table_paths)
     train = frames[train_path]
     predict = frames[predict_path]
     sample = frames[sample_path] if sample_path is not None else None
@@ -242,15 +241,36 @@ def _read_table(path: Path) -> pd.DataFrame:
     return pd.read_parquet(path)
 
 
-def _select_table_roles(
-    frames: dict[Path, pd.DataFrame],
-) -> tuple[Path, Path, Path | None]:
-    sample_path = _best_named_path(frames, _SAMPLE_NAMES)
-    train_path = _best_named_path(frames, _TRAIN_NAMES)
-    predict_path = _best_named_path(frames, _PREDICT_NAMES)
-    if train_path is not None and predict_path is not None and train_path != predict_path:
-        return train_path, predict_path, sample_path
+def _load_role_tables(
+    paths: list[Path],
+) -> tuple[dict[Path, pd.DataFrame], Path, Path, Path | None]:
+    """Read the training, prediction, and sample tables, choosing them by name when possible.
 
+    Args:
+        paths: Every table file found beneath the dataset root.
+
+    Returns:
+        The tables that were read, then the training, prediction, and sample paths.
+
+    Raises:
+        ValueError: Neither file names nor columns distinguish training from
+            prediction tables.
+
+    A competition can ship many tables beside the ones a mission trains on.
+    When file names identify the roles, only those tables are read, so the
+    others cost no memory and a damaged one cannot fail discovery. Otherwise
+    every table is read and the roles are inferred from shared columns.
+    """
+    sample_path = _best_named_path(paths, _SAMPLE_NAMES)
+    train_path = _best_named_path(paths, _TRAIN_NAMES)
+    predict_path = _best_named_path(paths, _PREDICT_NAMES)
+    if train_path is not None and predict_path is not None and train_path != predict_path:
+        roles = dict.fromkeys(
+            path for path in (train_path, predict_path, sample_path) if path is not None
+        )
+        return {path: _read_table(path) for path in roles}, train_path, predict_path, sample_path
+
+    frames = {path: _read_table(path) for path in paths}
     eligible = [path for path in frames if path != sample_path]
     pairs: list[tuple[int, int, Path, Path]] = []
     for left in eligible:
@@ -269,12 +289,12 @@ def _select_table_roles(
         pairs,
         key=lambda item: (item[1], -item[0], len(frames[item[2]])),
     )
-    return train_path, predict_path, sample_path
+    return frames, train_path, predict_path, sample_path
 
 
-def _best_named_path(frames: dict[Path, pd.DataFrame], names: tuple[str, ...]) -> Path | None:
+def _best_named_path(paths: list[Path], names: tuple[str, ...]) -> Path | None:
     ranked: list[tuple[int, int, Path]] = []
-    for path in frames:
+    for path in paths:
         stem = path.stem.lower().replace("-", "_")
         for position, name in enumerate(names):
             if stem == name or stem.startswith(f"{name}_") or stem.endswith(f"_{name}"):

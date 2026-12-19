@@ -54,7 +54,12 @@ from agent_k.sandbox import (
     validate_sandbox_runtime,
 )
 from agent_k.stores import MissionRunResult
-from agent_k.worker import _MISSION_ENVIRONMENT, _acquire_worker_lock, read_process_outcome
+from agent_k.worker import (
+    _MISSION_ENVIRONMENT,
+    WorkerSettings,
+    _acquire_worker_lock,
+    read_process_outcome,
+)
 
 __all__ = ()
 
@@ -469,6 +474,54 @@ async def test_unreachable_worker_api_is_reported_as_a_retryable_failure() -> No
         assert raised.value.retryable
         assert raised.value.status_code == 503
         assert isinstance(raised.value.__cause__, httpx.TransportError)
+
+
+def test_worker_settings_are_validated_from_the_environment(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    for name in list(os.environ):
+        if name.startswith("AGENT_K_"):
+            monkeypatch.delenv(name)
+    with pytest.raises(ValidationError) as missing:
+        WorkerSettings.from_environment()
+    assert {error["loc"][0] for error in missing.value.errors()} == {
+        "api_url",
+        "worker_id",
+        "worker_token",
+        "work_root",
+        "sandbox_image",
+    }
+
+    monkeypatch.setenv("AGENT_K_API_URL", "https://api.example.org/")
+    monkeypatch.setenv("AGENT_K_WORKER_ID", "worker-1")
+    monkeypatch.setenv("AGENT_K_WORKER_TOKEN", "t" * 32)
+    monkeypatch.setenv("AGENT_K_WORK_ROOT", str(tmp_path / "work"))
+    monkeypatch.setenv("AGENT_K_SANDBOX_IMAGE", "registry.example/candidate@sha256:" + "a" * 64)
+    # Settings of other processes share the prefix and are not worker fields.
+    monkeypatch.setenv("AGENT_K_MODEL", "openai:gpt-5")
+    monkeypatch.setenv("AGENT_K_DATABASE_URL", "postgresql://unused")
+    defaults = WorkerSettings.from_environment()
+    assert defaults.api_url == "https://api.example.org"
+    assert defaults.capabilities == ("cpu",)
+    assert defaults.gpu_devices == ()
+    assert (defaults.lease_seconds, defaults.heartbeat_seconds) == (60, 15.0)
+    assert "t" * 32 not in repr(defaults)
+
+    monkeypatch.setenv("AGENT_K_WORKER_CAPABILITIES", "cpu, gpu,,")
+    monkeypatch.setenv("AGENT_K_GPU_DEVICES", '["0", "1"]')
+    monkeypatch.setenv("AGENT_K_LEASE_SECONDS", "90")
+    monkeypatch.setenv("AGENT_K_HEARTBEAT_SECONDS", "30")
+    configured = WorkerSettings.from_environment()
+    assert configured.capabilities == ("cpu", "gpu")
+    assert configured.gpu_devices == ("0", "1")
+    assert (configured.lease_seconds, configured.heartbeat_seconds) == (90, 30.0)
+
+    monkeypatch.setenv("AGENT_K_HEARTBEAT_SECONDS", "45")
+    with pytest.raises(ValidationError, match="less than half of lease_seconds"):
+        WorkerSettings.from_environment()
+    monkeypatch.setenv("AGENT_K_HEARTBEAT_SECONDS", "soon")
+    with pytest.raises(ValidationError, match="heartbeat_seconds"):
+        WorkerSettings.from_environment()
 
 
 def test_worker_work_root_lock_is_exclusive(tmp_path: Path) -> None:

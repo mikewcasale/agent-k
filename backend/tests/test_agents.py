@@ -78,6 +78,7 @@ from agent_k.mission import (
     acceptance_key,
     challenger_affordable,
     challenger_parameters,
+    evaluation_wall_seconds,
     fall_back_to_reference,
     rank_candidates,
     run_agent,
@@ -927,6 +928,16 @@ def test_resampled_challenger_runs_only_when_evaluation_and_phase_can_absorb_it(
     assert challenger_affordable(120.0, remaining_seconds=3480.0, **limits)
     assert not challenger_affordable(121.0, remaining_seconds=3479.0, **limits)
     assert not challenger_affordable(20.0, remaining_seconds=2399.0, **limits)
+
+
+def test_split_evaluations_get_their_share_of_the_final_run_limit() -> None:
+    # A trusted split trains on fewer rows than the submission run, which gets the limit.
+    assert evaluation_wall_seconds(1200, train_rows=600, full_rows=1000) == 720.0
+    assert evaluation_wall_seconds(1200, train_rows=800, full_rows=1000) == 960.0
+    assert evaluation_wall_seconds(1200, train_rows=1000, full_rows=1000) == 1200.0
+    assert evaluation_wall_seconds(1, train_rows=1, full_rows=1000) == 1.0
+    assert evaluation_wall_seconds(1200, train_rows=None, full_rows=1000) == 1200.0
+    assert evaluation_wall_seconds(1200, train_rows=600, full_rows=None) == 1200.0
 
 
 def test_challenger_takes_the_training_settings_that_match_the_metric() -> None:

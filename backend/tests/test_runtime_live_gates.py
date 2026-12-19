@@ -14,6 +14,7 @@ import shutil
 import uuid
 from pathlib import Path
 
+import httpx
 import pandas as pd
 import pytest
 from pydantic import AliasChoices, JsonValue, ValidationError
@@ -36,7 +37,7 @@ from agent_k.evaluator import (
 from agent_k.kaggle import KaggleSettings
 from agent_k.metrics import MetricId
 from agent_k.migration import inspect_legacy_root
-from agent_k.runner import MissionProcessOutcome
+from agent_k.runner import MissionProcessOutcome, WorkerApiClient, WorkerApiError, retry_delay
 from agent_k.sandbox import (
     _DOCKER_RESOURCE_INFO_FORMAT,
     SandboxError,
@@ -431,6 +432,28 @@ def test_worker_accepts_only_a_complete_mission_outcome(tmp_path: Path) -> None:
         path.write_text(text, encoding="utf-8")
         assert read_process_outcome(path) is None
     assert read_process_outcome(tmp_path / "absent.json") is None
+
+
+async def test_unreachable_worker_api_is_reported_as_a_retryable_failure() -> None:
+    assert [retry_delay(attempt, 0.5) for attempt in range(4)] == [0.5, 1.0, 2.0, 4.0]
+    assert retry_delay(12, 0.5) == 30.0
+    with pytest.raises(ValueError, match="request_attempts"):
+        WorkerApiClient("http://127.0.0.1:1", "worker", "t" * 32, request_attempts=0)
+
+    # Port 1 refuses connections, so each request fails in transit without a server.
+    async with WorkerApiClient(
+        "http://127.0.0.1:1", "worker", "t" * 32, request_attempts=3, retry_seconds=0.0
+    ) as client:
+        with pytest.raises(WorkerApiError) as claimed:
+            await client.claim_jobs(("cpu",))
+        with pytest.raises(WorkerApiError) as migration:
+            await client.get_migration(uuid.uuid4())
+
+    for raised in (claimed, migration):
+        assert raised.value.code == "worker_api_unreachable"
+        assert raised.value.retryable
+        assert raised.value.status_code == 503
+        assert isinstance(raised.value.__cause__, httpx.TransportError)
 
 
 def test_worker_work_root_lock_is_exclusive(tmp_path: Path) -> None:

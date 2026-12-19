@@ -255,7 +255,18 @@ async def _run_locked_worker(settings: WorkerSettings) -> None:
             for lease in claimed.jobs:
                 if stopping.is_set():
                     break
-                await _run_lease(client, lease, settings, stopping, worker_owner)
+                try:
+                    await _run_lease(client, lease, settings, stopping, worker_owner)
+                except WorkerApiError as error:
+                    # The outcome could not be committed. The lease expires unrenewed and
+                    # the server queues the job again, so the worker keeps serving others.
+                    logfire.error(
+                        "Worker could not commit a mission outcome",
+                        code=error.code,
+                        retryable=error.retryable,
+                        status_code=error.status_code,
+                        job_id=str(lease.job_id),
+                    )
 
 
 async def _run_lease(

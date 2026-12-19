@@ -140,6 +140,13 @@ resizing a worker changes how many candidates fit in the evolution time budget a
 scores. A worker host needs `AGENT_K_EVALUATION_PARALLELISM` times these limits available to
 candidates, beside the mission process itself.
 
+`AGENT_K_EVALUATION_TIMEOUT_SECONDS` is the running time of the final submission run, which trains
+on every row. The validation split trains on about three fifths of the rows and the acceptance
+split on four fifths, so their evaluations are allowed the same fraction of that limit: 720 and 960
+seconds under the default 1,200. Training time grows with rows, and a candidate given the whole
+limit during the search would be killed when it later trained on more of them. The mutation prompt
+states the scaled limit.
+
 ## CUDA and offline assets
 
 GPU devices are never exposed wholesale. `AGENT_K_GPU_DEVICES` is a JSON array containing explicit

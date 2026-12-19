@@ -9,6 +9,7 @@ from __future__ import annotations as _annotations
 import asyncio
 import hashlib
 import json
+import math
 import shutil
 import stat
 import tarfile
@@ -110,6 +111,7 @@ __all__ = (
     "acceptance_key",
     "challenger_affordable",
     "challenger_parameters",
+    "evaluation_wall_seconds",
     "fall_back_to_reference",
     "rank_candidates",
     "run_agent",
@@ -415,6 +417,8 @@ class MissionContext:
                     total_iterations=state.criteria.max_evolution_rounds,
                 )
 
+        context = self._evaluation_context(state, state.baseline_spec)
+        evaluation_seconds = math.ceil(context.limits.wall_seconds)
         settings = EvolutionSettings(
             iterations=state.criteria.max_evolution_rounds,
             minimum_iterations=state.criteria.min_evolution_iterations,
@@ -423,18 +427,16 @@ class MissionContext:
             guidance=_evolution_guidance(state),
             baseline_feedback=state.baseline_feedback,
             parallel_evaluations=self.settings.evaluation_parallelism,
-            evaluation_timeout_seconds=self.settings.evaluation_timeout_seconds,
+            evaluation_timeout_seconds=evaluation_seconds,
             request_timeout_seconds=self.settings.agent_request_timeout_seconds,
             max_output_tokens=self.settings.evolution_max_output_tokens,
-            search_seconds=search_budget(
-                self.settings.phase_timeout_seconds, self.settings.evaluation_timeout_seconds
-            ),
+            search_seconds=search_budget(self.settings.phase_timeout_seconds, evaluation_seconds),
             phase_seconds=self.settings.phase_timeout_seconds,
         )
         state.evolution = await run_evolution(
             initial_program=Path(state.selected_program),
             baseline=state.baseline,
-            context=self._evaluation_context(state, state.baseline_spec),
+            context=context,
             settings=settings,
             checkpoint_callback=publish,
             checkpoint_path=Path(state.native_checkpoint) if state.native_checkpoint else None,
@@ -612,7 +614,7 @@ class MissionContext:
             spec=spec,
             image=self.settings.sandbox_image,
             workdir=str(self.workdir / "evolution"),
-            limits=self._sandbox_limits(),
+            limits=self._sandbox_limits(self._wall_seconds(state, acceptance=acceptance)),
             gpu_devices=self.settings.gpu_devices
             if spec.engine
             in {
@@ -623,12 +625,27 @@ class MissionContext:
             else (),
         )
 
-    def _sandbox_limits(self) -> SandboxLimits:
-        """Size every candidate container, in search and at submission, from settings."""
+    def _wall_seconds(self, state: MissionState, *, acceptance: bool = False) -> float:
+        """Return the running time one evaluation on a trusted split is allowed."""
+        manifest, splits = _dataset(state)
+        split = splits.acceptance if acceptance else splits.validation
+        return evaluation_wall_seconds(
+            self.settings.evaluation_timeout_seconds,
+            train_rows=split.manifest.train.row_count,
+            full_rows=manifest.train.row_count,
+        )
+
+    def _sandbox_limits(self, wall_seconds: float | None = None) -> SandboxLimits:
+        """Size every candidate container, in search and at submission, from settings.
+
+        Args:
+            wall_seconds: Running time allowed; the whole evaluation limit when unset,
+                which is what the submission run on the full training table receives.
+        """
         return SandboxLimits(
             cpus=self.settings.sandbox_cpus,
             memory_bytes=self.settings.sandbox_memory_bytes,
-            wall_seconds=self.settings.evaluation_timeout_seconds,
+            wall_seconds=wall_seconds or self.settings.evaluation_timeout_seconds,
         )
 
     async def _resampled_challenger(
@@ -652,7 +669,7 @@ class MissionContext:
             raise ValueError("A plain baseline is required before its challenger")
         if not challenger_affordable(
             baseline_seconds,
-            evaluation_seconds=self.settings.evaluation_timeout_seconds,
+            evaluation_seconds=self._wall_seconds(state),
             remaining_seconds=self.settings.phase_timeout_seconds - baseline_seconds,
         ):
             await self.emitter.emit(
@@ -1224,6 +1241,35 @@ def acceptance_key(program: Path, spec: CandidateSpec) -> tuple[str, str]:
         OSError: The program cannot be read.
     """
     return _digest(program), spec.model_dump_json(exclude={"candidate_id"})
+
+
+def evaluation_wall_seconds(
+    limit_seconds: float,
+    *,
+    train_rows: int | None,
+    full_rows: int | None,
+) -> float:
+    """Allow an evaluation the share of the limit that its share of training rows earns.
+
+    Args:
+        limit_seconds: Running time the submission run on the full training table gets.
+        train_rows: Training rows in the split being evaluated.
+        full_rows: Training rows in the whole competition table.
+
+    Returns:
+        The limit scaled by the fraction of rows the split trains on, never below
+        one second, and the whole limit when either count is unknown.
+
+    A candidate is searched on the validation split, which holds about three
+    fifths of the training rows, then accepted on four fifths and finally trained
+    on all of them under the same configured limit. Training time grows with rows,
+    so a candidate allowed the whole limit during the search would be killed at
+    acceptance or submission and replaced by the plain baseline. Scaling the
+    earlier limits keeps every candidate the search accepts inside the final one.
+    """
+    if not train_rows or not full_rows or train_rows >= full_rows:
+        return float(limit_seconds)
+    return max(1.0, limit_seconds * train_rows / full_rows)
 
 
 def challenger_affordable(

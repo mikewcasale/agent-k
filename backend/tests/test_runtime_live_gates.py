@@ -46,6 +46,7 @@ from agent_k.sandbox import (
     SandboxResult,
     _docker_create_command,
     _owned_container_query,
+    _read_bounded,
     _run_control_command,
     _validate_rootless_docker_info,
     remove_owned_sandbox_containers,
@@ -338,6 +339,20 @@ def test_sandbox_commands_are_scoped_to_worker_and_lease(tmp_path: Path) -> None
     assert f"label=agent-k.worker-owner={_WORKER_OWNER}" in query
     assert f"label=agent-k.lease-owner={_LEASE_OWNER}" in query
     assert "prune" not in query
+
+
+async def test_sandbox_keeps_the_end_of_long_candidate_output() -> None:
+    warning = b"UserWarning: repeated while training\n"
+    failure = b"ValueError: unsupported LightGBM hyperparameters: ['depth']\n"
+    stream = asyncio.StreamReader()
+    stream.feed_data(warning * 4000 + failure)
+    stream.feed_eof()
+
+    captured = await _read_bounded(stream)
+
+    assert len(captured) == 64 * 1024
+    assert captured.endswith(failure.decode())
+    assert await _read_bounded(None) == ""
 
 
 @pytest.mark.parametrize(

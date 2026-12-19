@@ -486,13 +486,18 @@ async def _run_control_command(command: list[str]) -> tuple[int, str, str]:
 
 
 async def _read_bounded(stream: asyncio.StreamReader | None) -> str:
+    """Drain a container stream and keep the end of it.
+
+    A failing candidate writes its traceback last, after any warnings its
+    libraries repeat while training, so the end is what explains the failure.
+    """
     if stream is None:
         return ""
     captured = bytearray()
     while chunk := await stream.read(8192):
-        if len(captured) < _OUTPUT_CAPTURE_LIMIT:
-            remaining = _OUTPUT_CAPTURE_LIMIT - len(captured)
-            captured.extend(chunk[:remaining])
+        captured.extend(chunk)
+        if len(captured) > _OUTPUT_CAPTURE_LIMIT:
+            del captured[:-_OUTPUT_CAPTURE_LIMIT]
     return captured.decode(errors="replace")
 
 

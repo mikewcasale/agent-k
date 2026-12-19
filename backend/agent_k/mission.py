@@ -28,6 +28,8 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue
 from pydantic.alias_generators import to_camel
 from pydantic_ai import (
     Agent,
+    FunctionToolCallEvent,
+    FunctionToolResultEvent,
     ModelSettings,
     RetryPromptPart,
     ToolCallPart,
@@ -1127,10 +1129,13 @@ async def run_agent(
         AgentRunError: The run exceeds its budget or deadline, or the model misbehaves.
         FallbackExceptionGroup: Every model in a fallback chain fails.
 
-    Only tools named in ``AGENT_TOOL_TASKS`` are reported. Events carry bounded
-    arguments and a result summary, never prompts or full tool content. The
-    request limit and per-request timeout bound a run only by their product, so
-    the deadline keeps one slow advisory run from consuming its whole phase.
+    Only tools named in ``AGENT_TOOL_TASKS`` are reported. Each call is reported
+    when the model requests it and each result when that tool finishes, so a
+    result carries its own tool's duration even when one response requests
+    several. Events carry bounded arguments and a result summary, never prompts
+    or full tool content. The request limit and per-request timeout bound a run
+    only by their product, so the deadline keeps one slow advisory run from
+    consuming its whole phase.
     """
     try:
         async with asyncio.timeout(timeout_seconds) as deadline:
@@ -1161,7 +1166,7 @@ async def _iterate_agent(
     model_settings: ModelSettings | None,
     usage_limits: UsageLimits | None,
 ) -> OutputT:
-    started: dict[str, float] = {}
+    started: dict[str, tuple[str, float]] = {}
     async with agent.iter(
         prompt,
         deps=deps,
@@ -1170,37 +1175,26 @@ async def _iterate_agent(
         usage_limits=usage_limits,
     ) as run:
         async for node in run:
-            if Agent.is_call_tools_node(node):
-                for part in node.model_response.parts:
-                    if isinstance(part, ToolCallPart) and part.tool_name in AGENT_TOOL_TASKS:
-                        task_id, tool_type = AGENT_TOOL_TASKS[part.tool_name]
-                        started[part.tool_call_id] = time.monotonic()
+            if not Agent.is_call_tools_node(node):
+                continue
+            # Streaming the node runs its tools and yields each result as it arrives.
+            async with node.stream(run.ctx) as events:
+                async for event in events:
+                    if isinstance(event, FunctionToolCallEvent):
+                        call = event.part
+                        if call.tool_name not in AGENT_TOOL_TASKS:
+                            continue
+                        task_id, tool_type = AGENT_TOOL_TASKS[call.tool_name]
+                        started[call.tool_call_id] = (task_id, time.monotonic())
                         await emitter.emit_tool_start(
                             task_id,
-                            part.tool_call_id,
+                            call.tool_call_id,
                             tool_type,
-                            part.tool_name,
-                            _tool_arguments(part),
+                            call.tool_name,
+                            _tool_arguments(call),
                         )
-            elif Agent.is_model_request_node(node):
-                for returned in node.request.parts:
-                    if not isinstance(returned, ToolReturnPart | RetryPromptPart):
-                        continue
-                    began = started.pop(returned.tool_call_id, None)
-                    if began is None or returned.tool_name not in AGENT_TOOL_TASKS:
-                        continue
-                    task_id, _ = AGENT_TOOL_TASKS[returned.tool_name]
-                    if isinstance(returned, RetryPromptPart):
-                        await emitter.emit_tool_error(
-                            task_id, returned.tool_call_id, _bounded(returned.model_response())
-                        )
-                        continue
-                    await emitter.emit_tool_result(
-                        task_id,
-                        returned.tool_call_id,
-                        summarize_tool_result(returned.content),
-                        int((time.monotonic() - began) * 1000),
-                    )
+                    elif isinstance(event, FunctionToolResultEvent):
+                        await _report_tool_result(emitter, event.result, started)
         usage = run.usage()
         logfire.info(
             "agent_run_complete",
@@ -1521,6 +1515,29 @@ async def _restore_legacy(context: MissionContext, migration: dict[str, Any]) ->
         state.submission_state = "uncertain"
     await context.checkpoint(state)
     return state
+
+
+async def _report_tool_result(
+    emitter: EventEmitter,
+    returned: ToolReturnPart | RetryPromptPart,
+    started: dict[str, tuple[str, float]],
+) -> None:
+    """Report one finished tool call whose start was reported, with its own duration."""
+    reported = started.pop(returned.tool_call_id, None)
+    if reported is None:
+        return
+    task_id, began = reported
+    if isinstance(returned, RetryPromptPart):
+        await emitter.emit_tool_error(
+            task_id, returned.tool_call_id, _bounded(returned.model_response())
+        )
+        return
+    await emitter.emit_tool_result(
+        task_id,
+        returned.tool_call_id,
+        summarize_tool_result(returned.content),
+        int((time.monotonic() - began) * 1000),
+    )
 
 
 def _tool_arguments(part: ToolCallPart) -> dict[str, JsonValue]:

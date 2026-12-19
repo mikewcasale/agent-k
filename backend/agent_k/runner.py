@@ -16,7 +16,7 @@ import sys
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
-from typing import Any, Literal, Self
+from typing import Any, Final, Literal, Self
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -56,9 +56,17 @@ __all__ = (
     "WorkerApiClient",
     "WorkerApiError",
     "main",
+    "retry_delay",
 )
 
 _CHUNK_SIZE = 1024 * 1024
+_RETRYABLE_STATUSES: Final[frozenset[int]] = frozenset({502, 503, 504})
+"""Gateway and availability statuses returned while the API restarts or is overloaded."""
+
+_TRANSFER_RETRYABLE_STATUSES: Final[frozenset[int]] = frozenset({500, 502, 503, 504})
+"""Object-storage statuses that ask the client to send the same request again."""
+
+_RETRY_CEILING_SECONDS: Final[float] = 30.0
 
 
 class WorkerApiError(RuntimeError):
@@ -117,12 +125,32 @@ class WorkerApiClient:
         token: str,
         *,
         timeout_seconds: float = 30.0,
+        request_attempts: int = 4,
+        retry_seconds: float = 0.5,
     ) -> None:
+        """Bind a client to one worker identity.
+
+        Args:
+            base_url: HTTP or HTTPS origin of the worker API.
+            worker_id: Identity sent with every request.
+            token: Bearer token issued to that identity.
+            timeout_seconds: Deadline for one API request.
+            request_attempts: Times a repeatable request is sent before its failure
+                is reported; one disables retries.
+            retry_seconds: Wait before the first retry, doubled for each later one.
+
+        Raises:
+            ValueError: The URL, identity, token, or retry settings are invalid.
+        """
         if not base_url.startswith(("http://", "https://")):
             raise ValueError("base_url must be HTTP or HTTPS")
         if not worker_id or not token:
             raise ValueError("worker_id and token are required")
+        if request_attempts < 1 or retry_seconds < 0:
+            raise ValueError("request_attempts must be positive and retry_seconds non-negative")
         self._worker_id = worker_id
+        self._request_attempts = request_attempts
+        self._retry_seconds = retry_seconds
         self._client = httpx.AsyncClient(
             base_url=base_url.rstrip("/"),
             headers={
@@ -166,9 +194,12 @@ class WorkerApiClient:
             lease_seconds=lease_seconds,
             max_jobs=max_jobs,
         )
+        # A claim whose response is lost leaves a lease this worker never learns of, so
+        # the polling loop asks again at its own pace instead of repeating it here.
         payload = await self._request_json(
             "POST",
             "/api/worker/v1/jobs/claim",
+            retry=False,
             json=request.model_dump(mode="json", by_alias=True),
         )
         return ClaimJobsResponse.model_validate(payload)
@@ -189,9 +220,11 @@ class WorkerApiClient:
             current_phase=current_phase,
             current_task_id=current_task_id,
         )
+        # The heartbeat loop repeats on its own interval, which the lease is sized to.
         payload = await self._request_json(
             "POST",
             f"/api/worker/v1/jobs/{lease.job_id}/heartbeat",
+            retry=False,
             json=request.model_dump(mode="json", by_alias=True, exclude_none=True),
         )
         return HeartbeatResponse.model_validate(payload)
@@ -324,12 +357,7 @@ class WorkerApiClient:
     ) -> ArtifactReference:
         """Upload and server-verify a file without exposing S3 credentials."""
         size_bytes, sha256 = await asyncio.to_thread(_file_metadata, path)
-        response = await self._transfer_client.put(
-            signed.url,
-            headers=signed.headers,
-            content=_iter_file(path),
-        )
-        response.raise_for_status()
+        await self._put_file(signed, path)
         payload = await self._request_json(
             "POST",
             (f"/api/worker/v1/jobs/{lease.job_id}/artifacts/{signed.artifact_id}/complete"),
@@ -352,12 +380,7 @@ class WorkerApiClient:
 
     async def upload_signed_file(self, signed: SignedArtifactURL, path: Path) -> None:
         """Upload a checksum-bound source whose completion uses a separate endpoint."""
-        response = await self._transfer_client.put(
-            signed.url,
-            headers=signed.headers,
-            content=_iter_file(path),
-        )
-        response.raise_for_status()
+        await self._put_file(signed, path)
 
     async def request_download(
         self,
@@ -380,40 +403,38 @@ class WorkerApiClient:
         expected_sha256: str,
         expected_size: int,
     ) -> None:
-        """Download an artifact atomically and verify its immutable metadata."""
-        temporary = destination.with_name(f".{destination.name}.{uuid.uuid4().hex}.tmp")
-        digest = hashlib.sha256()
-        size = 0
-        try:
-            async with self._transfer_client.stream(
-                "GET",
-                signed.url,
-                headers=signed.headers,
-            ) as response:
-                response.raise_for_status()
-                with temporary.open("xb") as target:
-                    os.chmod(temporary, 0o600)
-                    async for chunk in response.aiter_bytes(_CHUNK_SIZE):
-                        size += len(chunk)
-                        if size > expected_size:
-                            raise WorkerApiError(
-                                "artifact_size_mismatch",
-                                "Downloaded artifact exceeded its expected size",
-                                retryable=False,
-                                status_code=502,
-                            )
-                        digest.update(chunk)
-                        target.write(chunk)
-            if size != expected_size or digest.hexdigest() != expected_sha256:
-                raise WorkerApiError(
-                    "artifact_integrity_mismatch",
-                    "Downloaded artifact failed size or checksum validation",
-                    retryable=False,
-                    status_code=502,
-                )
-            temporary.replace(destination)
-        finally:
-            temporary.unlink(missing_ok=True)
+        """Download an artifact atomically and verify its immutable metadata.
+
+        Args:
+            signed: Short-lived GET URL for the artifact.
+            destination: Final path, replaced only by a verified download.
+            expected_sha256: Digest recorded when the artifact was stored.
+            expected_size: Size in bytes recorded when the artifact was stored.
+
+        Raises:
+            WorkerApiError: The bytes received do not match the recorded size or digest.
+            httpx.HTTPError: The transfer still fails after the configured attempts.
+
+        An interrupted transfer, or one object storage asks to be repeated, starts
+        again from the first byte. A completed transfer that fails verification is
+        never repeated.
+        """
+        for attempt in range(self._request_attempts):
+            final = attempt + 1 == self._request_attempts
+            try:
+                if await self._download_once(
+                    signed,
+                    destination,
+                    expected_sha256=expected_sha256,
+                    expected_size=expected_size,
+                    final=final,
+                ):
+                    return
+            except httpx.TransportError:
+                if final:
+                    raise
+            await asyncio.sleep(retry_delay(attempt, self._retry_seconds))
+        raise RuntimeError("Download retry loop terminated without a result")
 
     async def create_migration_upload(
         self,
@@ -456,39 +477,162 @@ class WorkerApiClient:
         )
         return MigrationRecord.model_validate(payload)
 
+    async def _download_once(
+        self,
+        signed: SignedArtifactURL,
+        destination: Path,
+        *,
+        expected_sha256: str,
+        expected_size: int,
+        final: bool,
+    ) -> bool:
+        """Attempt one verified download; report False when storage asks for a retry."""
+        temporary = destination.with_name(f".{destination.name}.{uuid.uuid4().hex}.tmp")
+        digest = hashlib.sha256()
+        size = 0
+        try:
+            async with self._transfer_client.stream(
+                "GET",
+                signed.url,
+                headers=signed.headers,
+            ) as response:
+                if response.status_code in _TRANSFER_RETRYABLE_STATUSES and not final:
+                    return False
+                response.raise_for_status()
+                with temporary.open("xb") as target:
+                    os.chmod(temporary, 0o600)
+                    async for chunk in response.aiter_bytes(_CHUNK_SIZE):
+                        size += len(chunk)
+                        if size > expected_size:
+                            raise WorkerApiError(
+                                "artifact_size_mismatch",
+                                "Downloaded artifact exceeded its expected size",
+                                retryable=False,
+                                status_code=502,
+                            )
+                        digest.update(chunk)
+                        target.write(chunk)
+            if size != expected_size or digest.hexdigest() != expected_sha256:
+                raise WorkerApiError(
+                    "artifact_integrity_mismatch",
+                    "Downloaded artifact failed size or checksum validation",
+                    retryable=False,
+                    status_code=502,
+                )
+            temporary.replace(destination)
+            return True
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    async def _put_file(self, signed: SignedArtifactURL, path: Path) -> None:
+        """Send a file to its checksum-bound URL, repeating interrupted transfers.
+
+        The signed URL fixes the object key and checksum, so sending the same
+        bytes again can only store the same object.
+        """
+        for attempt in range(self._request_attempts):
+            final = attempt + 1 == self._request_attempts
+            try:
+                response = await self._transfer_client.put(
+                    signed.url,
+                    headers=signed.headers,
+                    content=_iter_file(path),
+                )
+            except httpx.TransportError:
+                if final:
+                    raise
+            else:
+                if final or response.status_code not in _TRANSFER_RETRYABLE_STATUSES:
+                    response.raise_for_status()
+                    return
+            await asyncio.sleep(retry_delay(attempt, self._retry_seconds))
+        raise RuntimeError("Upload retry loop terminated without a response")
+
     async def _request_json(
         self,
         method: str,
         path: str,
+        *,
+        retry: bool = True,
         **kwargs: Any,
     ) -> dict[str, Any]:
-        response = await self._client.request(method, path, **kwargs)
-        try:
-            payload = response.json()
-        except ValueError as error:
-            raise WorkerApiError(
-                "invalid_worker_response",
-                "Worker API returned a non-JSON response",
-                retryable=response.status_code >= 500,
-                status_code=response.status_code,
-            ) from error
-        if response.is_error:
-            detail = payload.get("error", {}) if isinstance(payload, dict) else {}
-            raise WorkerApiError(
-                str(detail.get("code", "worker_api_error")),
-                str(detail.get("message", "Worker API request failed")),
-                retryable=bool(detail.get("retryable", response.status_code >= 500)),
-                status_code=response.status_code,
-                details=detail.get("details"),
-            )
-        if not isinstance(payload, dict):
-            raise WorkerApiError(
-                "invalid_worker_response",
-                "Worker API returned an invalid JSON envelope",
-                retryable=False,
-                status_code=response.status_code,
-            )
-        return payload
+        """Send one API request and return its JSON object.
+
+        Args:
+            method: HTTP method.
+            path: Path beneath the worker API origin.
+            retry: Whether the request may be sent again after a transport failure
+                or a gateway status. Every fenced write is deduplicated by the
+                server, through an event identifier, a snapshot sequence, or an
+                idempotency key, so repeating one cannot apply it twice.
+            **kwargs: Request options passed to the HTTP client.
+
+        Raises:
+            WorkerApiError: The API reports an error, returns an invalid body, or
+                stays unreachable after the permitted attempts. An unreachable API
+                is reported as retryable with code ``worker_api_unreachable``.
+        """
+        attempts = self._request_attempts if retry else 1
+        for attempt in range(attempts):
+            final = attempt + 1 == attempts
+            try:
+                response = await self._client.request(method, path, **kwargs)
+            except httpx.TransportError as error:
+                if final:
+                    raise WorkerApiError(
+                        "worker_api_unreachable",
+                        f"Worker API request failed in transit: {type(error).__name__}",
+                        retryable=True,
+                        status_code=503,
+                    ) from error
+            else:
+                if final or response.status_code not in _RETRYABLE_STATUSES:
+                    return _decode_response(response)
+            await asyncio.sleep(retry_delay(attempt, self._retry_seconds))
+        raise RuntimeError("Request retry loop terminated without a response")
+
+
+def retry_delay(attempt: int, base_seconds: float) -> float:
+    """Return the wait before the retry that follows a failed attempt.
+
+    Args:
+        attempt: Zero-based index of the attempt that just failed.
+        base_seconds: Wait after the first failure.
+
+    Returns:
+        The base doubled for each earlier failure, at most thirty seconds.
+    """
+    return float(min(base_seconds * 2**attempt, _RETRY_CEILING_SECONDS))
+
+
+def _decode_response(response: httpx.Response) -> dict[str, Any]:
+    """Return a successful response's JSON object or raise its structured error."""
+    try:
+        payload = response.json()
+    except ValueError as error:
+        raise WorkerApiError(
+            "invalid_worker_response",
+            "Worker API returned a non-JSON response",
+            retryable=response.status_code >= 500,
+            status_code=response.status_code,
+        ) from error
+    if response.is_error:
+        detail = payload.get("error", {}) if isinstance(payload, dict) else {}
+        raise WorkerApiError(
+            str(detail.get("code", "worker_api_error")),
+            str(detail.get("message", "Worker API request failed")),
+            retryable=bool(detail.get("retryable", response.status_code >= 500)),
+            status_code=response.status_code,
+            details=detail.get("details"),
+        )
+    if not isinstance(payload, dict):
+        raise WorkerApiError(
+            "invalid_worker_response",
+            "Worker API returned an invalid JSON envelope",
+            retryable=False,
+            status_code=response.status_code,
+        )
+    return payload
 
 
 async def _run_candidate(spec_path: Path, output_path: Path) -> int:

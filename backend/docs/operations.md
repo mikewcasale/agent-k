@@ -206,6 +206,14 @@ Set `AGENT_K_HEARTBEAT_SECONDS` to less than half `AGENT_K_LEASE_SECONDS`; inval
 worker startup. Attempt and lease IDs fence stale workers. An expired attempt resumes from its
 latest verified snapshot when one exists.
 
+A worker and its mission process send each repeatable API request up to four times, waiting half a
+second and then doubling, when the request fails in transit or the API answers 502, 503, or 504.
+Artifact transfers repeat the same way. The server deduplicates every fenced write, so a repeated
+request cannot apply twice. A job claim and a heartbeat are sent once and left to their own polling
+intervals. An API that stays unreachable is reported as the retryable `worker_api_unreachable`
+error: the worker keeps polling, and a job whose outcome it could not commit is queued again when
+its lease expires.
+
 Each candidate has managed, worker-owner, and server-issued lease labels. A worker holds an
 exclusive lock on its private work root, reconciles only containers carrying its stable owner
 label at startup, and removes only that lease's containers before deleting an attempt directory.

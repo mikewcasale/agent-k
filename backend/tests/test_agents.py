@@ -10,6 +10,7 @@ import asyncio
 import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any, cast
 
 import httpx
 import numpy as np
@@ -20,6 +21,7 @@ from pydantic_ai import (
     Agent,
     ModelMessage,
     ModelResponse,
+    ModelRetry,
     RetryPromptPart,
     TextPart,
     ToolCallPart,
@@ -29,6 +31,7 @@ from pydantic_ai.exceptions import AgentRunError
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.toolsets import FunctionToolset
 from sklearn.datasets import load_breast_cancer, load_diabetes, load_wine
 
 from agent_k.config import Settings
@@ -798,6 +801,78 @@ class _ClosedSink:
         self, mission_id: str, event_type: EventType, data: EventData, *, timestamp: datetime
     ) -> AgentKEvent:
         raise AssertionError(f"unexpected {event_type} event for {mission_id}")
+
+
+class _RecordingSink:
+    """Event sink that keeps what a run reports, in order."""
+
+    def __init__(self) -> None:
+        self.events: list[tuple[EventType, EventData]] = []
+
+    async def append_event(
+        self, mission_id: str, event_type: EventType, data: EventData, *, timestamp: datetime
+    ) -> AgentKEvent:
+        self.events.append((event_type, data))
+        return AgentKEvent(
+            event_id=str(len(self.events)),
+            sequence=len(self.events),
+            mission_id=mission_id,
+            type=event_type,
+            timestamp=timestamp,
+            data=data,
+        )
+
+
+async def test_each_tool_result_is_reported_when_its_own_tool_finishes() -> None:
+    toolset: FunctionToolset[None] = FunctionToolset(max_retries=1)
+
+    @toolset.tool
+    async def search_papers(query: str) -> list[str]:
+        """Return titles for a query, slowly and unsuccessfully for one of them."""
+        if query == "slow":
+            await asyncio.sleep(0.4)
+            raise ModelRetry("No papers matched; try other keywords")
+        return ["LightGBM", "CatBoost"]
+
+    @toolset.tool
+    def unreported(note: str) -> str:
+        """Echo a note; the browser has no task for this tool."""
+        return note
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) > 1:
+            return ModelResponse(parts=[TextPart("done")])
+        return ModelResponse(
+            parts=[
+                ToolCallPart("search_papers", {"query": "slow"}, tool_call_id="slow"),
+                ToolCallPart("search_papers", {"query": "fast"}, tool_call_id="fast"),
+                ToolCallPart("unreported", {"note": "kept private"}, tool_call_id="other"),
+            ]
+        )
+
+    sink = _RecordingSink()
+    agent = Agent(model=None, name="advisor", toolsets=[toolset])
+
+    output = await run_agent(
+        agent,
+        "Research.",
+        deps=None,
+        emitter=EventEmitter("mission", sink),
+        model=FunctionModel(respond),
+    )
+
+    assert output == "done"
+    assert [(kind, cast("dict[str, Any]", data)["toolCallId"]) for kind, data in sink.events] == [
+        ("tool-start", "slow"),
+        ("tool-start", "fast"),
+        ("tool-result", "fast"),
+        ("tool-error", "slow"),
+    ]
+    finished = cast("dict[str, Any]", sink.events[2][1])
+    assert finished["result"] == {"items": 2}
+    # The quick search ran beside the slow one and reports its own time, not the batch's.
+    assert finished["durationMs"] < 300
+    assert "No papers matched" in cast("dict[str, Any]", sink.events[3][1])["error"]
 
 
 async def test_agent_run_deadline_is_reported_as_a_run_failure() -> None:

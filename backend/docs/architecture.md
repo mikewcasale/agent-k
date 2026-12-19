@@ -43,8 +43,9 @@ a completion whose terminal event, sequence, mission identifier, or artifacts do
 
 Discovery and research resolve `AGENT_K_MODEL` followed by `AGENT_K_FALLBACK_MODELS` into one
 ordered chain. A later model is used only after a provider API failure, and every run is bounded by
-a request limit, a tool-call limit, and a per-request timeout. Runs are iterated node by node so
-each tool call is reported as a mission event. When the discovery agent fails, the mission selects
+a request limit, a tool-call limit, and a per-request timeout. Runs are iterated node by node, and
+each tool node's event stream reports a call when the model requests it and a result when that
+tool finishes, with the tool's own duration. When the discovery agent fails, the mission selects
 among the candidates that already satisfy its hard constraints by time remaining, then prize pool,
 and reports the fallback as a task error.
 

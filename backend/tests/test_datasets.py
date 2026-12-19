@@ -85,6 +85,28 @@ def test_discovers_real_regression_data(tmp_path: Path) -> None:
     assert manifest.class_labels == ()
 
 
+def test_discovery_reads_only_the_tables_its_file_names_identify(tmp_path: Path) -> None:
+    dataset_root = tmp_path / "competition"
+    frame = load_wine(as_frame=True).frame
+    _write_competition(dataset_root, frame, "target")
+    # Not a readable Parquet file: discovery must leave a table it does not need unopened.
+    (dataset_root / "supplement.parquet").write_bytes(b"not a parquet file")
+
+    manifest = discover_dataset(dataset_root, metric_id="accuracy")
+
+    assert (manifest.train.path, manifest.predict.path) == ("train.csv", "test.csv")
+    assert manifest.sample_submission is not None
+    assert manifest.sample_submission.path == "sample_submission.csv"
+    assert manifest.train.row_count == int(len(frame) * 0.8)
+
+    unnamed = tmp_path / "unnamed"
+    unnamed.mkdir()
+    (dataset_root / "train.csv").rename(unnamed / "labeled.csv")
+    (dataset_root / "test.csv").rename(unnamed / "unlabeled.csv")
+    inferred = discover_dataset(unnamed, metric_id="accuracy")
+    assert (inferred.train.path, inferred.predict.path) == ("labeled.csv", "unlabeled.csv")
+
+
 def test_archives_repeating_an_extracted_file_expand_once(tmp_path: Path) -> None:
     root = tmp_path / "dataset"
     root.mkdir()

@@ -95,6 +95,7 @@ OutputT = TypeVar("OutputT")
 """Type variable for validated agent output."""
 
 __all__ = (
+    "AGENT_TOOL_TASKS",
     "ArtifactPointer",
     "CheckpointPayload",
     "DiscoveryNode",
@@ -104,10 +105,14 @@ __all__ = (
     "PrototypeNode",
     "ResearchNode",
     "SubmissionNode",
+    "acceptance_key",
     "challenger_affordable",
     "challenger_parameters",
+    "fall_back_to_reference",
+    "rank_candidates",
     "run_agent",
     "run_mission",
+    "summarize_tool_result",
 )
 
 AGENT_TOOL_TASKS: Final[dict[str, tuple[str, str]]] = {
@@ -783,46 +788,55 @@ class MissionContext:
         return {"transformer_model": relative}
 
     async def _accept_selected(self, state: MissionState) -> None:
+        """Score the plain baseline, the search's starting point, and the selection.
+
+        The three are often the same program under the same settings: a search that
+        verified no improvement selects the candidate it started from, which is the
+        plain baseline unless a challenger replaced it. Training is seeded, so each
+        distinct candidate is evaluated once and its score reused.
+        """
         _, splits = _dataset(state)
         if state.baseline_spec is None or state.selected_program is None:
             raise ValueError("Missing selected candidate")
-        assets = self._offline_assets(
-            state.baseline_spec.engine, Path(splits.acceptance.candidate_input_root)
-        )
+        input_root = Path(splits.acceptance.candidate_input_root)
         spec = build_candidate_spec(
             splits.acceptance,
             candidate_id="acceptance",
             engine=state.baseline_spec.engine,
             metric_id=state.baseline_spec.metric_id,
             hyperparameters=state.baseline_spec.hyperparameters,
-            offline_assets=assets,
+            offline_assets=self._offline_assets(state.baseline_spec.engine, input_root),
         )
-        context = self._evaluation_context(state, spec, acceptance=True)
         baseline_program = self.workdir / "baseline.py"
         reference_spec = state.reference_spec or state.baseline_spec
-        reference_assets = self._offline_assets(
-            reference_spec.engine, Path(splits.acceptance.candidate_input_root)
-        )
         reference = build_candidate_spec(
             splits.acceptance,
             candidate_id="acceptance-baseline",
             engine=reference_spec.engine,
             metric_id=reference_spec.metric_id,
             hyperparameters=reference_spec.hyperparameters,
-            offline_assets=reference_assets,
+            offline_assets=self._offline_assets(reference_spec.engine, input_root),
         )
-        baseline = await asyncio.to_thread(
-            evaluate_program,
-            baseline_program,
-            self._evaluation_context(state, reference, acceptance=True),
-        )
+        scored: dict[tuple[str, str], EvaluationResult] = {}
+
+        async def score(program: Path, candidate: CandidateSpec) -> EvaluationResult:
+            key = acceptance_key(program, candidate)
+            if key not in scored:
+                scored[key] = await asyncio.to_thread(
+                    evaluate_program,
+                    program,
+                    self._evaluation_context(state, candidate, acceptance=True),
+                )
+            return scored[key]
+
+        baseline = await score(baseline_program, reference)
         state.reference_acceptance = baseline
         winning_spec = reference_spec
         winning_validation = state.reference_baseline or state.baseline
         seed_program = Path(state.seed_program) if state.seed_program else baseline_program
         if seed_program != baseline_program or state.baseline_spec != reference_spec:
             try:
-                seed = await asyncio.to_thread(evaluate_program, seed_program, context)
+                seed = await score(seed_program, spec)
             except (ValueError, OSError) as exc:
                 await self.emitter.emit(
                     "task-error",
@@ -838,9 +852,7 @@ class MissionContext:
                     winning_spec = state.baseline_spec
                     winning_validation = state.baseline
         try:
-            selected = await asyncio.to_thread(
-                evaluate_program, Path(state.selected_program), context
-            )
+            selected = await score(Path(state.selected_program), spec)
         except (ValueError, OSError) as exc:
             await self.emitter.emit(
                 "task-error",
@@ -1201,6 +1213,23 @@ async def _iterate_agent(
         if run.result is None:
             raise AgentRunError(f"Agent {agent.name} ended without a result")
         return run.result.output
+
+
+def acceptance_key(program: Path, spec: CandidateSpec) -> tuple[str, str]:
+    """Identify one acceptance evaluation by what determines its score.
+
+    Args:
+        program: Candidate program file.
+        spec: Acceptance contract the program would run under.
+
+    Returns:
+        The program's content digest and the contract without its candidate
+        identifier, which labels a run and changes nothing a candidate computes.
+
+    Raises:
+        OSError: The program cannot be read.
+    """
+    return _digest(program), spec.model_dump_json(exclude={"candidate_id"})
 
 
 def challenger_affordable(

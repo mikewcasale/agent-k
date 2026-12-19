@@ -34,7 +34,9 @@ Pydantic Graph defined in `agent_k.lycurgus`:
 5. Submission independently evaluates the selected program, prepares an immutable artifact, and
    submits only when service and mission authorization both allow it. A selected program that
    fails on the full training table or the competition's prediction rows is reported, and the
-   artifact is prepared from the plain baseline with that baseline's own scores.
+   artifact is prepared from the plain baseline with that baseline's own scores. Acceptance
+   evaluates each distinct program and contract once: a search that verified no improvement
+   selects the candidate it started from, whose seeded score is reused instead of measured again.
 
 The worker reports the `mission-complete` event before committing a terminal job. The store rejects
 a completion whose terminal event, sequence, mission identifier, or artifacts do not match.

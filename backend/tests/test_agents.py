@@ -72,6 +72,7 @@ from agent_k.mission import (
     CheckpointPayload,
     MissionState,
     _tool_arguments,
+    acceptance_key,
     challenger_affordable,
     challenger_parameters,
     fall_back_to_reference,
@@ -968,6 +969,16 @@ def test_failed_selection_falls_back_to_the_measured_plain_baseline(tmp_path: Pa
     # The plain baseline is now selected, so a second failure has nothing to fall back to.
     assert not fall_back_to_reference(state, baseline_program)
     assert not fall_back_to_reference(MissionState(mission_id=uuid.uuid4()), baseline_program)
+
+    # Acceptance scores one program under one contract once, whatever the run is called.
+    baseline_program.write_text("print('seed')\n", encoding="utf-8")
+    selected_program = tmp_path / "selected.py"
+    selected_program.write_text("print('seed')\n", encoding="utf-8")
+    relabeled = plain.model_copy(update={"candidate_id": "acceptance"})
+    assert acceptance_key(baseline_program, plain) == acceptance_key(selected_program, relabeled)
+    assert acceptance_key(baseline_program, plain) != acceptance_key(baseline_program, resampled)
+    selected_program.write_text("print('evolved')\n", encoding="utf-8")
+    assert acceptance_key(baseline_program, plain) != acceptance_key(selected_program, plain)
 
 
 def test_checkpoint_scores_read_only_fully_evaluated_programs(tmp_path: Path) -> None:

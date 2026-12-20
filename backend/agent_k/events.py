@@ -12,6 +12,7 @@ from typing import Final, Literal, Protocol, cast
 
 import logfire
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
+from pydantic.alias_generators import to_camel
 
 __all__ = (
     "AGENT_K_EVENT_TYPES",
@@ -93,16 +94,11 @@ AGENT_K_EVENT_TYPES: Final[frozenset[str]] = frozenset(
 EventData = JsonValue
 
 
-def _to_camel(value: str) -> str:
-    first, *rest = value.split("_")
-    return first + "".join(part.capitalize() for part in rest)
-
-
 class _WireModel(BaseModel):
     """Base model for strict camelCase wire payloads."""
 
     model_config = ConfigDict(
-        alias_generator=_to_camel,
+        alias_generator=to_camel,
         extra="forbid",
         populate_by_name=True,
     )

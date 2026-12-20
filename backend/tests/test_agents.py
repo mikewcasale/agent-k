@@ -41,9 +41,11 @@ from agent_k.evaluator import (
     CandidateResult,
     CandidateSpec,
     CandidateStatus,
+    EvaluationRequest,
     EvaluationResult,
     build_candidate_spec,
     build_submission_spec,
+    evaluate_candidate,
     materialize_trusted_splits,
 )
 from agent_k.events import AgentKEvent, EventData, EventEmitter, EventType
@@ -52,10 +54,15 @@ from agent_k.evolution import (
     EvolutionOutcome,
     EvolutionSettings,
     _model_config,
+    _recall_evaluation,
+    _remember_evaluation,
+    _ScoredEvaluation,
     build_system_message,
     checkpoint_scores,
+    evaluate,
     evaluate_program,
     hyperparameter_contract,
+    program_fingerprint,
     revalidation_affordable,
     search_budget,
     search_fitness,
@@ -567,7 +574,8 @@ def test_training_feedback_states_runtime_and_bounds_candidate_diagnostics() -> 
     assert len(feedback) < 4200
 
 
-def test_failed_evaluation_leaves_no_run_directory_behind(tmp_path: Path) -> None:
+def _unpullable_context(tmp_path: Path) -> EvolutionContext:
+    """Build a validation context on real diabetes rows whose image cannot be pulled."""
     root = tmp_path / "dataset"
     root.mkdir()
     frame = load_diabetes(as_frame=True).frame
@@ -578,7 +586,7 @@ def test_failed_evaluation_leaves_no_run_directory_behind(tmp_path: Path) -> Non
     splits = materialize_trusted_splits(
         discover_dataset(root, metric_id="rmse"), root, tmp_path / "inputs", tmp_path / "trusted"
     )
-    context = EvolutionContext(
+    return EvolutionContext(
         split=splits.validation,
         spec=build_candidate_spec(
             splits.validation,
@@ -589,6 +597,10 @@ def test_failed_evaluation_leaves_no_run_directory_behind(tmp_path: Path) -> Non
         image="registry.invalid/agent-k@sha256:" + "0" * 64,
         workdir=str(tmp_path / "evolution"),
     )
+
+
+def test_failed_evaluation_leaves_no_run_directory_behind(tmp_path: Path) -> None:
+    context = _unpullable_context(tmp_path)
     program = tmp_path / "program.py"
     program.write_text("raise SystemExit(1)\n", encoding="utf-8")
 
@@ -597,7 +609,53 @@ def test_failed_evaluation_leaves_no_run_directory_behind(tmp_path: Path) -> Non
         evaluate_program(program, context)
 
     assert list((tmp_path / "evolution" / "evaluations").iterdir()) == []
-    assert (Path(splits.validation.candidate_input_root) / "train.csv").is_file()
+    assert (Path(context.split.candidate_input_root) / "train.csv").is_file()
+
+
+def test_program_that_only_reworded_comments_reuses_the_recorded_score(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_k.tabular import run_candidate
+
+    context = _unpullable_context(tmp_path)
+    context_path = tmp_path / "context.json"
+    context_path.write_text(context.model_dump_json(), encoding="utf-8")
+    monkeypatch.setenv("AGENT_K_EVOLUTION_CONTEXT", str(context_path))
+    measured = evaluate_candidate(
+        EvaluationRequest(
+            candidate_result=run_candidate(
+                context.spec, Path(context.split.candidate_input_root), tmp_path / "output"
+            ),
+            metric_id=MetricId.RMSE,
+            prediction_root=str(tmp_path / "output"),
+            trusted_labels_path=context.split.trusted_labels_path,
+            id_columns=context.spec.id_columns,
+            target_columns=context.spec.target_columns,
+        )
+    )
+    original = "depth = 6  # shallow trees\n"
+    record = tmp_path / "evolution" / "scored" / f"{program_fingerprint(original, context)}.json"
+    scored = _ScoredEvaluation(
+        metrics={"metric_value": measured.score, "valid": 1.0, "full_evaluation": 1.0},
+        artifacts={"validation": measured.model_dump_json()},
+    )
+    _remember_evaluation(record, scored)
+    program = tmp_path / "program.py"
+
+    program.write_text("# Reworded.\n\ndepth = 6\n", encoding="utf-8")
+    reused = evaluate(str(program))
+    program.write_text("depth = 7\n", encoding="utf-8")
+    changed = evaluate(str(program))
+
+    assert reused.metrics == scored.metrics
+    assert reused.artifacts["validation"] == measured.model_dump_json()
+    assert "nothing was run" in str(reused.artifacts["reused"])
+    # A program that computes something else must run, and the image cannot be pulled.
+    assert changed.metrics == {"combined_score": -1.0, "valid": 0.0, "full_evaluation": 0.0}
+    assert [path.name for path in record.parent.iterdir()] == [record.name]
+    assert _recall_evaluation(record) == scored
+    record.write_text("{", encoding="utf-8")
+    assert _recall_evaluation(record) is None
 
 
 def test_unreachable_evolution_models_fail_before_the_mission_starts(
@@ -642,6 +700,8 @@ def test_verification_order_keeps_distinct_improvements_best_first() -> None:
     assert verification_order(scored, minimized, limit=1) == ["best"]
     maximized = result(0.9, MetricDirection.MAXIMIZE)
     assert verification_order([("a", 0.91), ("b", 0.95), ("c", 0.80)], maximized) == ["b", "a"]
+    reworded = [("depth = 6", 0.95), ("depth = 6  # same", 0.95), ("depth = 7", 0.93)]
+    assert verification_order(reworded, maximized, limit=2) == ["depth = 6", "depth = 7"]
     assert verification_order([], minimized) == []
 
 

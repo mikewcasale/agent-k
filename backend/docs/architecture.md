@@ -35,7 +35,8 @@ Pydantic Graph defined in `agent_k.lycurgus`:
 4. Evolution executes native OpenEvolve search, publishes per-iteration checkpoints, and never
    accesses hidden acceptance labels from candidate code. Its prompt states the measured objective
    and baseline, the hyperparameters the configured engine accepts, and research recommendations
-   labeled as unverified.
+   labeled as unverified. A mutation that changes only comments or formatting reuses the score
+   of the candidate it matches instead of running again.
 5. Submission independently evaluates the selected program, prepares an immutable artifact, and
    submits only when service and mission authorization both allow it. A selected program that
    fails on the full training table or the competition's prediction rows is reported, and the

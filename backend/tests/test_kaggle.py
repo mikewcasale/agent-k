@@ -244,3 +244,4 @@ def test_only_competitions_that_take_a_prediction_file_are_discoverable(
     )
 
     assert payload.accepts_file_submissions is accepted
+    assert _parse_competition(payload).accepts_file_submissions is accepted

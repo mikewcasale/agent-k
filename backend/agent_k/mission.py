@@ -267,6 +267,17 @@ class MissionContext:
         await self.adapter.authenticate()
         if self.job.command.competition_id:
             state.competition = await self.adapter.get_competition(self.job.command.competition_id)
+            if (
+                self.settings.allow_submissions
+                and state.criteria.allow_submission
+                and not state.competition.accepts_file_submissions
+            ):
+                # Searched competitions are already limited to those that accept a file.
+                raise ValueError(
+                    f"Competition {state.competition.id} accepts only notebook submissions or "
+                    "none, and a mission can submit only a prediction file; disable submission "
+                    "to measure it locally"
+                )
             return
         deps = LobbyistDeps(self.adapter, state.criteria)
         candidates = await search_candidates(deps)

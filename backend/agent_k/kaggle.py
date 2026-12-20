@@ -712,6 +712,7 @@ def _parse_competition(payload: _CompetitionPayload) -> Competition:
         ),
         tags=tags,
         url=payload.url,
+        accepts_file_submissions=payload.accepts_file_submissions,
     )
 
 

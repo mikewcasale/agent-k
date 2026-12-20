@@ -127,6 +127,10 @@ class Competition(BaseModel):
         default_factory=frozenset, description="Competition tags/categories"
     )
     url: str | None = Field(default=None, description="Full URL to competition page")
+    accepts_file_submissions: bool = Field(
+        default=True,
+        description="Whether a prediction file can be uploaded, as opposed to a notebook",
+    )
 
     @computed_field  # type: ignore[prop-decorator]
     @property

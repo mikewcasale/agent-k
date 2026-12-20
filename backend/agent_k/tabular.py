@@ -10,9 +10,10 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import time
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final, Literal, TypeAliasType, cast
@@ -76,6 +77,9 @@ _TIMESTAMP_PATTERN: Final[str] = (
     r"(?:[T\s]+\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?)?\s*(?:Z|[+-]\d{2}:?\d{2})?\s*"
 )
 """Numeric dates with a four-digit year and an optional time and offset."""
+
+_UNSAFE_NAME_CHARACTERS: Final[re.Pattern[str]] = re.compile(r"[\s\",:\[\]{}]")
+"""Characters LightGBM rejects in a feature name, or rewrites, when it saves a model."""
 
 _LIGHTGBM_PARAMETERS: Final[frozenset[str]] = frozenset(
     {
@@ -193,6 +197,9 @@ class _FitRecord:
     gain: dict[str, float] = field(default_factory=dict)
     """Split gain accumulated per model feature across every predicting model."""
 
+    names: dict[str, str] = field(default_factory=dict)
+    """Supplied name of each feature LightGBM was given under a different name."""
+
     def observe_stopping(self, model: lgb.LGBMModel) -> int:
         """Record where one model stopped and return its best round."""
         best = int(model.best_iteration_ or model.n_estimators_)
@@ -209,7 +216,8 @@ class _FitRecord:
         total = float(gains.sum())
         if not np.isfinite(total) or total <= 0.0:
             return
-        for name, gain in zip(booster.feature_name(), gains / total, strict=True):
+        for alias, gain in zip(booster.feature_name(), gains / total, strict=True):
+            name = self.names.get(alias, alias)
             self.gain[name] = self.gain.get(name, 0.0) + float(gain)
 
     def diagnostics(self) -> dict[str, JsonValue]:
@@ -377,7 +385,15 @@ def _lightgbm_prediction_frame(
         supplied_predict,
     )
     parameters, loss, plan = _lightgbm_parameters(spec)
-    record = _FitRecord()
+    supplied = [str(column) for column in train_features.columns]
+    aliases = _model_feature_names(supplied)
+    renamed = {alias: name for alias, name in zip(aliases, supplied, strict=True) if alias != name}
+    if renamed:
+        train_features = train_features.set_axis(aliases, axis=1)
+        predict_features = predict_features.set_axis(aliases, axis=1)
+        alias_of = dict(zip(supplied, aliases, strict=True))
+        categorical = [alias_of[name] for name in categorical]
+    record = _FitRecord(names=renamed)
     outputs: dict[str, np.ndarray[Any, Any]] = {}
     decision: dict[str, JsonValue] = {"decision_threshold": None}
     if spec.problem_type.task is TaskKind.CLASSIFICATION:
@@ -627,6 +643,29 @@ def _prepare_lightgbm_features(
             training[part] = values.iloc[:rows].reset_index(drop=True)
             prediction[part] = values.iloc[rows:].reset_index(drop=True)
     return pd.DataFrame(training), pd.DataFrame(prediction), categorical
+
+
+def _model_feature_names(columns: Sequence[str]) -> list[str]:
+    """Return a distinct name LightGBM accepts for each feature column, in order.
+
+    LightGBM refuses a feature name holding a quote, comma, colon, bracket, or
+    brace, and rewrites whitespace to an underscore, after which two columns can
+    share a name and it refuses both. Each such character becomes an underscore.
+    A column whose name needs no change always keeps it; a rewritten name that
+    is already taken gains a numeric suffix.
+    """
+    taken = {column for column in columns if not _UNSAFE_NAME_CHARACTERS.search(column)}
+    names: list[str] = []
+    for column in columns:
+        name = column
+        if column not in taken:
+            base = _UNSAFE_NAME_CHARACTERS.sub("_", column)
+            name, suffix = base, 2
+            while name in taken:
+                name, suffix = f"{base}__{suffix}", suffix + 1
+            taken.add(name)
+        names.append(name)
+    return names
 
 
 def parse_timestamps(series: pd.Series) -> pd.Series | None:

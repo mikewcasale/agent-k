@@ -40,6 +40,9 @@ _SUMMARY_LIMIT: Final[int] = 1200
 _TOOL_RETRIES: Final[int] = 2
 """Retries per tool; a toolset built outside its agent does not inherit the agent's."""
 
+_EVIDENCE_CORRECTIONS: Final[int] = 1
+"""Times the model is asked to fix unsupported evidence before it is removed instead."""
+
 SCIENTIST_SYSTEM_PROMPT = """Research the supplied competition and training-only profile.
 Use leaderboard and paper tools for evidence. Cite only observed URLs. Recommend
 generic techniques appropriate to the six supported classification/regression
@@ -215,15 +218,38 @@ def _candidate_scope(ctx: RunContext[ScientistDeps]) -> str:
 
 @scientist_agent.output_validator
 def _validate_evidence(ctx: RunContext[ScientistDeps], report: ResearchReport) -> ResearchReport:
+    """Keep only evidence the run observed, asking the model once to correct the rest.
+
+    A report that still cites an unobserved source, or claims external data is
+    allowed, after that correction is returned without those claims. Its
+    recommendations are advisory either way, and repeating the request until
+    the retry budget ran out discarded them along with the unsupported findings.
+    """
     observed = {_normalize_url(url) for url in ctx.deps.observed_urls}
-    if any(_normalize_url(str(finding.source)) not in observed for finding in report.findings):
+    supported = tuple(
+        finding for finding in report.findings if _normalize_url(str(finding.source)) in observed
+    )
+    if len(supported) == len(report.findings) and not report.external_data_allowed:
+        return report
+    if ctx.retry < _EVIDENCE_CORRECTIONS:
+        if report.external_data_allowed:
+            raise ModelRetry("No external-data rules have been verified by this research toolset")
         raise ModelRetry(
             "Every research citation must be a URL returned by the paper search tool; "
             "omit findings that have no observed source"
         )
-    if report.external_data_allowed:
-        raise ModelRetry("No external-data rules have been verified by this research toolset")
-    return report
+    logfire.warn(
+        "research_evidence_removed",
+        findings_removed=len(report.findings) - len(supported),
+        external_data_claim_removed=report.external_data_allowed,
+    )
+    return report.model_copy(
+        update={
+            "findings": supported,
+            "external_data_allowed": False,
+            "external_data_evidence": None,
+        }
+    )
 
 
 def rank_scores(entries: Sequence[LeaderboardEntry]) -> list[RankedScore]:

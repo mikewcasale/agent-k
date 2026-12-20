@@ -44,6 +44,7 @@ __all__ = (
     "SubmissionArtifact",
     "build_candidate_spec",
     "build_submission_spec",
+    "check_submission_template",
     "evaluate_candidate",
     "hyperparameter_schema",
     "load_candidate_dataset",
@@ -578,6 +579,44 @@ def write_candidate_predictions(
     )
 
 
+def check_submission_template(manifest: DatasetManifest, *, metric_id: MetricId) -> None:
+    """Confirm, before any candidate runs, that a submission file can be written.
+
+    Args:
+        manifest: Discovered dataset contract, including the sample submission's columns.
+        metric_id: Trusted competition metric, which fixes the prediction columns.
+
+    Raises:
+        ValueError: The competition ships no sample submission, the sample lacks
+            an identifier column, its row count differs from the prediction
+            table's, or its output columns cannot be matched to the predictions.
+
+    ``write_submission`` enforces the same conditions, but only after the search
+    has spent its whole budget. They depend on the competition's files alone, so
+    a mission that cannot end in a submission file is stopped when it starts.
+    """
+    if manifest.sample_submission is None:
+        raise ValueError("a sample submission is required for unambiguous final mapping")
+    sample = manifest.sample_submission
+    missing = [column for column in manifest.id_columns if column not in sample.columns]
+    if missing:
+        raise ValueError(f"sample submission lacks identifier columns: {missing}")
+    if sample.row_count != manifest.predict.row_count:
+        raise ValueError(
+            f"sample submission has {sample.row_count} rows but the prediction table has "
+            f"{manifest.predict.row_count}"
+        )
+    outputs = tuple(column for column in sample.columns if column not in manifest.id_columns)
+    if not outputs:
+        raise ValueError("sample submission has no output columns")
+    _submission_column_map(
+        prediction_columns(metric_id, manifest.target_columns, manifest.class_labels),
+        outputs,
+        manifest,
+        metric_id,
+    )
+
+
 def write_submission(
     prediction_path: Path,
     manifest: DatasetManifest,
@@ -752,23 +791,36 @@ def _map_submission_outputs(
     manifest: DatasetManifest,
     metric_id: MetricId,
 ) -> pd.DataFrame:
+    mapping = _submission_column_map(internal_columns, sample_outputs, manifest, metric_id)
+    return (
+        aligned.loc[:, list(internal_columns)]
+        .rename(columns=mapping)
+        .loc[:, list(sample_outputs)]
+        .reset_index(drop=True)
+    )
+
+
+def _submission_column_map(
+    internal_columns: tuple[str, ...],
+    sample_outputs: tuple[str, ...],
+    manifest: DatasetManifest,
+    metric_id: MetricId,
+) -> dict[str, str]:
+    """Match each internal prediction column to the sample column it fills.
+
+    A class's probability column is matched by the names a sample is known to
+    use for it: the label, or the target and label joined by underscores. Every
+    sample column must be claimed by exactly one class, so a schema that leaves
+    any doubt is rejected.
+    """
     if sample_outputs == internal_columns:
-        return aligned.loc[:, list(internal_columns)].reset_index(drop=True)
+        return dict(zip(internal_columns, sample_outputs, strict=True))
     if len(sample_outputs) == len(internal_columns) == 1:
-        return (
-            aligned.loc[:, [internal_columns[0]]]
-            .rename(columns={internal_columns[0]: sample_outputs[0]})
-            .reset_index(drop=True)
-        )
-    kind = metric_spec(metric_id).prediction_kind
-    if kind is not PredictionKind.PROBABILITY:
+        return {internal_columns[0]: sample_outputs[0]}
+    if metric_spec(metric_id).prediction_kind is not PredictionKind.PROBABILITY:
         if sample_outputs != manifest.target_columns:
             raise ValueError("sample output columns do not exactly match non-probability targets")
-        return (
-            aligned.loc[:, list(internal_columns)]
-            .set_axis(sample_outputs, axis=1)
-            .reset_index(drop=True)
-        )
+        return dict(zip(internal_columns, sample_outputs, strict=True))
     if len(manifest.target_columns) != 1 or len(manifest.class_labels) <= 2:
         raise ValueError("probability submission schema is ambiguous")
     target = manifest.target_columns[0]
@@ -784,14 +836,9 @@ def _map_submission_outputs(
         if len(matches) != 1:
             raise ValueError(f"cannot prove sample column mapping for class {label!r}: {matches}")
         mapping[internal] = matches[0]
-    if set(mapping.values()) != set(sample_outputs):
+    if len(set(mapping.values())) != len(mapping) or set(mapping.values()) != set(sample_outputs):
         raise ValueError("sample probability columns contain unmapped outputs")
-    return (
-        aligned.loc[:, list(internal_columns)]
-        .rename(columns=mapping)
-        .loc[:, list(sample_outputs)]
-        .reset_index(drop=True)
-    )
+    return mapping
 
 
 def _require_exact_columns(

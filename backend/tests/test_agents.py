@@ -1222,3 +1222,45 @@ async def test_research_instructions_carry_the_candidate_contract() -> None:
     assert "early_stopping_rounds" in seen[0] and "engineer_features" in seen[0]
     assert "metric is rmse; minimize it" in seen[0]
     assert "contract" not in seen[1] and "metric is rmse; minimize it" in seen[1]
+
+
+async def test_research_report_drops_evidence_the_model_will_not_correct() -> None:
+    frame = load_diabetes(as_frame=True).frame
+    profile = profile_training_data(frame, target_columns=("target",), metric_id="rmse")
+    competition = Competition(
+        id="measured-regression",
+        title="Measured regression",
+        competition_type=CompetitionType.PLAYGROUND,
+        metric=EvaluationMetric.RMSE,
+        metric_direction="minimize",
+        deadline=datetime.now(UTC) + timedelta(days=30),
+    )
+    observed_url = "http://arxiv.org/abs/1603.02754v3"
+    requests = 0
+
+    def finding(url: str) -> dict[str, str]:
+        return {"recommendation": "Test folds=5.", "source": url, "validation": "Compare RMSE."}
+
+    def report(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal requests
+        requests += 1
+        arguments = {
+            "summary": "Boosted trees with resampling.",
+            "findings": [finding(observed_url), finding("https://example.com/never-searched")],
+            "recommendations": ["Test folds=5 with early_stopping_rounds=50."],
+            "external_data_allowed": True,
+            "external_data_evidence": "Assumed.",
+        }
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, arguments)])
+
+    async with httpx.AsyncClient() as client:
+        adapter = KaggleAdapter(KaggleSettings(api_token=SecretStr("unused")), client)
+        deps = ScientistDeps(client, adapter, competition, profile, observed_urls={observed_url})
+        result = await scientist_agent.run("Research.", model=FunctionModel(report), deps=deps)
+
+    # One correction is requested; the second identical report is repaired, not retried.
+    assert requests == 2
+    assert [str(item.source) for item in result.output.findings] == [observed_url]
+    assert result.output.recommendations == ("Test folds=5 with early_stopping_rounds=50.",)
+    assert result.output.external_data_allowed is False
+    assert result.output.external_data_evidence is None

@@ -22,6 +22,7 @@ from agent_k.evaluator import (
     CandidateResult,
     CandidateStatus,
     EvaluationRequest,
+    check_submission_template,
     evaluate_candidate,
     write_submission,
 )
@@ -154,6 +155,27 @@ def test_write_submission_rejects_invalid_full_dataset_predictions(tmp_path: Pat
             manifest,
             dataset_root,
             tmp_path / "invalid-submission.csv",
+        )
+
+
+def test_submission_template_is_checked_before_any_candidate_runs(tmp_path: Path) -> None:
+    _, dataset_root, _ = _evaluation_fixture(tmp_path)
+    sample_path = dataset_root / "sample_submission.csv"
+    sample = pd.read_csv(sample_path, dtype={"row_id": str})
+
+    check_submission_template(
+        discover_dataset(dataset_root, metric_id="auc"), metric_id=MetricId.AUC
+    )
+
+    sample.iloc[:-1].to_csv(sample_path, index=False)
+    with pytest.raises(ValueError, match="118 rows but the prediction table has 119"):
+        check_submission_template(
+            discover_dataset(dataset_root, metric_id="auc"), metric_id=MetricId.AUC
+        )
+    sample_path.unlink()
+    with pytest.raises(ValueError, match="sample submission is required"):
+        check_submission_template(
+            discover_dataset(dataset_root, metric_id="auc"), metric_id=MetricId.AUC
         )
 
 

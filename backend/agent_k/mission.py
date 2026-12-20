@@ -52,6 +52,7 @@ from .evaluator import (
     PreparedSplitSet,
     build_candidate_spec,
     build_submission_spec,
+    check_submission_template,
     materialize_trusted_splits,
 )
 from .events import EventEmitter
@@ -305,6 +306,7 @@ class MissionContext:
         manifest = await asyncio.to_thread(
             discover_dataset, dataset_root, metric_id=_metric(competition).value
         )
+        check_submission_template(manifest, metric_id=_metric(competition))
         splits = await asyncio.to_thread(
             materialize_trusted_splits,
             manifest,

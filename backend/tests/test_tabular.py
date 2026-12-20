@@ -946,3 +946,47 @@ def test_feature_names_lightgbm_rejects_train_and_report_under_their_supplied_na
         "a_b__2",
         "plain",
     ]
+
+
+def test_class_probabilities_fill_sample_columns_named_by_a_shared_prefix(tmp_path: Path) -> None:
+    input_root = tmp_path / "prefixed"
+    manifest, _ = _write_data(input_root, load_wine(as_frame=True).frame, metric="logLoss")
+    sample_path = input_root / "sample_submission.csv"
+    ids = pd.read_csv(sample_path, dtype=str)["row_id"]
+    pd.DataFrame({"row_id": ids, "class_0": 0.3, "class_1": 0.3, "class_2": 0.4}).to_csv(
+        sample_path, index=False
+    )
+    manifest = discover_dataset(input_root, metric_id="logLoss")
+    spec = build_submission_spec(
+        manifest,
+        candidate_id="lightgbm-prefixed",
+        engine=CandidateEngine.LIGHTGBM,
+        metric_id=MetricId.LOG_LOSS,
+        hyperparameters={"n_estimators": 20},
+    )
+    run_candidate(spec, input_root, tmp_path / "prefixed-output")
+    predictions = pd.read_csv(tmp_path / "prefixed-output" / "predictions.csv")
+
+    write_submission(
+        tmp_path / "prefixed-output" / "predictions.csv",
+        manifest,
+        input_root,
+        tmp_path / "submission.csv",
+    )
+
+    written = pd.read_csv(tmp_path / "submission.csv")
+    assert list(written.columns) == ["row_id", "class_0", "class_1", "class_2"]
+    for label in manifest.class_labels:
+        internal = next(column for column in predictions.columns if column.endswith(label))
+        assert written[f"class_{label}"].tolist() == predictions[internal].tolist()
+
+    pd.DataFrame({"row_id": ids, "class_0": 0.3, "odds_0": 0.3, "class_2": 0.4}).to_csv(
+        sample_path, index=False
+    )
+    with pytest.raises(ValueError, match="cannot prove sample column mapping"):
+        write_submission(
+            tmp_path / "prefixed-output" / "predictions.csv",
+            discover_dataset(input_root, metric_id="logLoss"),
+            input_root,
+            tmp_path / "ambiguous.csv",
+        )

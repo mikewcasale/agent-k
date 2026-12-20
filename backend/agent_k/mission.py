@@ -117,6 +117,7 @@ __all__ = (
     "run_agent",
     "run_mission",
     "summarize_tool_result",
+    "transformer_challenger_blocker",
 )
 
 AGENT_TOOL_TASKS: Final[dict[str, tuple[str, str]]] = {
@@ -145,6 +146,12 @@ _RESAMPLED_LIGHTGBM: Final[dict[str, JsonValue]] = {
 
 _LOGARITHMIC_METRICS: Final[frozenset[MetricId]] = frozenset({MetricId.RMSLE, MetricId.MAPE})
 """Metrics of relative error, which a challenger fits in log space when targets allow."""
+
+_TRANSFORMER_CHALLENGER: Final[dict[str, JsonValue]] = {"device_policy": "cuda_required"}
+"""Settings for the fine-tuned text challenger, which fails at once without its GPU."""
+
+_CHECKPOINT_MARGIN_SECONDS: Final[float] = 60.0
+"""Time kept free after a challenger's evaluation limit for scoring and cleanup."""
 
 _RESAMPLING_COST: Final[float] = 10.0
 """Least a resampled fit costs relative to the plain baseline: five folds on four
@@ -391,6 +398,8 @@ class MissionContext:
             await self._resampled_challenger(state, program, parameters, elapsed)
         if state.criteria.enable_kumo and manifest.problem_type.modality is DataModality.TABULAR:
             await self._kumo_challenger(state, program)
+        if engine is CandidateEngine.TFIDF_LINEAR:
+            await self._transformer_challenger(state, program, time.monotonic() - phase_started)
         if state.legacy_program_code:
             await self._legacy_challenger(state)
         state.seed_program = state.selected_program
@@ -772,6 +781,72 @@ class MissionContext:
             return
         state.baselines.append(result)
         if state.baseline is not None and _better(result, state.baseline):
+            state.baseline, state.baseline_spec, state.baseline_feedback = result, spec, feedback
+
+    async def _transformer_challenger(
+        self, state: MissionState, program: Path, elapsed_seconds: float
+    ) -> None:
+        """Measure a fine-tuned pretrained transformer against the TF-IDF baseline.
+
+        The linear baseline reads word counts. A pretrained sequence model reads
+        word order and meaning, and usually scores better on text once it is
+        fine-tuned. It runs only on a worker that has a GPU and a mounted model
+        directory, and becomes the starting point for evolution only when it
+        scores better on the same trusted validation rows. The TF-IDF baseline
+        stays the acceptance reference either way.
+        """
+        _, splits = _dataset(state)
+        if state.baseline is None:
+            raise ValueError("A text baseline is required before its challenger")
+        blocker = transformer_challenger_blocker(
+            gpu_devices=self.settings.gpu_devices,
+            weights=self.settings.transformer_cache,
+            remaining_seconds=self.settings.phase_timeout_seconds - elapsed_seconds,
+            evaluation_seconds=self._wall_seconds(state),
+        )
+        if blocker is not None:
+            await self.emitter.emit(
+                "task-progress",
+                {"taskId": "prototype-baseline", "progress": 100, "message": blocker},
+            )
+            return
+        try:
+            spec = build_candidate_spec(
+                splits.validation,
+                candidate_id="transformer",
+                engine=CandidateEngine.TRANSFORMER,
+                metric_id=_metric(_competition(state)),
+                hyperparameters=dict(_TRANSFORMER_CHALLENGER),
+                offline_assets=self._offline_assets(
+                    CandidateEngine.TRANSFORMER, Path(splits.validation.candidate_input_root)
+                ),
+            )
+            result, feedback = await asyncio.to_thread(
+                evaluate_with_feedback, program, self._evaluation_context(state, spec)
+            )
+        except (ValueError, OSError, RuntimeError) as exc:
+            await self.emitter.emit(
+                "task-error",
+                {
+                    "taskId": "prototype-baseline",
+                    "error": _bounded(str(exc)),
+                    "message": "Transformer fine-tuning failed; retaining the TF-IDF baseline",
+                },
+            )
+            return
+        state.baselines.append(result)
+        selected = _better(result, state.baseline)
+        await self.emitter.emit(
+            "task-progress",
+            {
+                "taskId": "prototype-baseline",
+                "progress": 100,
+                "message": f"The fine-tuned transformer scored {result.score:.6g} against the "
+                f"TF-IDF baseline's {state.baseline.score:.6g} on validation; "
+                + ("evolution starts from it" if selected else "the TF-IDF baseline is kept"),
+            },
+        )
+        if selected:
             state.baseline, state.baseline_spec, state.baseline_feedback = result, spec, feedback
 
     def _offline_assets(self, engine: CandidateEngine, input_root: Path) -> dict[str, str]:
@@ -1334,6 +1409,41 @@ def challenger_parameters(
     ):
         parameters["target_transform"] = "log1p"
     return parameters
+
+
+def transformer_challenger_blocker(
+    *,
+    gpu_devices: Sequence[str],
+    weights: Path | None,
+    remaining_seconds: float,
+    evaluation_seconds: float,
+) -> str | None:
+    """Explain why a text mission cannot measure a fine-tuned transformer challenger.
+
+    Args:
+        gpu_devices: GPU devices the worker grants candidate containers.
+        weights: Local pretrained model directory the worker mounts, when configured.
+        remaining_seconds: Time left before the prototype phase deadline.
+        evaluation_seconds: Longest a single candidate evaluation may run.
+
+    Returns:
+        The reason to report, or nothing when the challenger can run.
+
+    Fine-tuning on CPU does not finish inside an evaluation limit on realistic
+    text, so a GPU is required instead of spending the limit to find that out.
+    The time check keeps a challenger that runs to its limit inside the phase,
+    whose deadline would otherwise end the mission attempt.
+    """
+    if not gpu_devices:
+        return "Transformer challenger skipped: a validated GPU worker is not configured"
+    if weights is None:
+        return "Transformer challenger skipped: a pretrained model directory is not configured"
+    if remaining_seconds < evaluation_seconds + _CHECKPOINT_MARGIN_SECONDS:
+        return (
+            f"Transformer challenger skipped: {max(remaining_seconds, 0.0):.0f} seconds remain "
+            "in the phase, too few for one more evaluation"
+        )
+    return None
 
 
 def fall_back_to_reference(state: MissionState, baseline_program: Path) -> bool:

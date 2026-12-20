@@ -26,7 +26,10 @@ Pydantic Graph defined in `agent_k.lycurgus`:
    baseline's duration shows it fits the budget, and evolution starts from whichever scores
    better. That challenger also takes the settings matched to the metric: a logarithmic target
    for RMSLE and MAPE when training targets are non-negative, and a tuned decision where one
-   applies. Kumo may run as a challenger when enabled.
+   applies. Kumo may run as a challenger when enabled. A text mission's baseline is a TF-IDF
+   linear model; on a worker with a GPU and a mounted pretrained model directory, a fine-tuned
+   transformer is measured on the same validation rows and evolution starts from it when it
+   scores better.
 4. Evolution executes native OpenEvolve search, publishes per-iteration checkpoints, and never
    accesses hidden acceptance labels from candidate code. Its prompt states the measured objective
    and baseline, the hyperparameters the configured engine accepts, and research recommendations

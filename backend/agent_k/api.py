@@ -25,6 +25,7 @@ from fastapi import Depends, FastAPI, Header, Query, Request, Response, WebSocke
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
+from pydantic.alias_generators import to_camel
 
 from .events import AgentKEvent, ModelFamily, ModelSize, WorkerEvent, parse_last_event_id
 from .exceptions import AuthenticationError, CompetitionNotFoundError, RateLimitError
@@ -59,16 +60,11 @@ MissionControlAction = Literal["resume", "pause", "cancel"]
 RuntimeFactory = Callable[[], AbstractAsyncContextManager["ApiRuntime"]]
 
 
-def _to_camel(value: str) -> str:
-    first, *rest = value.split("_")
-    return first + "".join(part.capitalize() for part in rest)
-
-
 class _WireModel(BaseModel):
     """Base model for strict camelCase API payloads."""
 
     model_config = ConfigDict(
-        alias_generator=_to_camel,
+        alias_generator=to_camel,
         extra="forbid",
         populate_by_name=True,
     )

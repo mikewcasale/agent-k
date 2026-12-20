@@ -7,6 +7,7 @@ Licensed under the MIT License.
 from __future__ import annotations as _annotations
 
 import hashlib
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -72,19 +73,35 @@ def load_dataset(
     if verify_hashes:
         _verify_hash(train_path, manifest.train.sha256)
         _verify_hash(predict_path, manifest.predict.sha256)
-    train = read_table(train_path)
-    predict = read_table(predict_path)
+    train = read_table(train_path, text_columns=manifest.id_columns)
+    predict = read_table(predict_path, text_columns=manifest.id_columns)
     _validate_columns(manifest, train, predict)
     _validate_ids(manifest, train, predict)
     _validate_targets(manifest, train, predict)
     return DatasetBundle(manifest=manifest, train=train, predict=predict)
 
 
-def read_table(path: Path) -> pd.DataFrame:
-    """Read a supported tabular asset without guessing its format."""
+def read_table(path: Path, *, text_columns: Sequence[str] = ()) -> pd.DataFrame:
+    """Read a supported tabular asset without guessing its format.
+
+    Args:
+        path: Table file whose suffix names its format.
+        text_columns: CSV columns to keep exactly as written instead of inferring
+            a type; names the file lacks are ignored.
+
+    Returns:
+        The table, with the named CSV columns as text.
+
+    Raises:
+        ValueError: The suffix is not a supported table format.
+
+    Identifier columns are read this way. Type inference turns the identifier
+    ``00042`` into the number 42, which no longer matches the same row in a
+    sample submission. Parquet stores each column's type, so it is read unchanged.
+    """
     suffix = path.suffix.lower()
     if suffix == ".csv":
-        return pd.read_csv(path, low_memory=False)
+        return pd.read_csv(path, low_memory=False, dtype=dict.fromkeys(text_columns, str))
     if suffix == ".parquet":
         return pd.read_parquet(path)
     raise ValueError(f"unsupported table format: {suffix}")

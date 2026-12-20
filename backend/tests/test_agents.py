@@ -71,6 +71,7 @@ from agent_k.evolution import (
     validate_model_specs,
     verification_order,
 )
+from agent_k.exceptions import RateLimitError
 from agent_k.hints import profile_training_data, summarize_profile
 from agent_k.kaggle import KaggleAdapter, KaggleSettings
 from agent_k.lobbyist import CompetitionSummary, _summarize, lobbyist_agent, lobbyist_toolset
@@ -89,6 +90,7 @@ from agent_k.mission import (
     fall_back_to_reference,
     rank_candidates,
     run_agent,
+    submission_refused,
     summarize_tool_result,
     transformer_challenger_blocker,
 )
@@ -980,6 +982,23 @@ async def test_agent_run_deadline_is_reported_as_a_run_failure() -> None:
         )
         == "done"
     )
+
+
+def test_only_a_request_kaggle_answered_and_refused_clears_an_uncertain_submission() -> None:
+    request = httpx.Request(
+        "POST", "https://www.kaggle.com/api/v1/competitions/submissions/submit/x"
+    )
+
+    def failure(status: int) -> httpx.HTTPStatusError:
+        response = httpx.Response(status, request=request)
+        return httpx.HTTPStatusError("refused", request=request, response=response)
+
+    assert submission_refused(failure(400))
+    assert submission_refused(failure(403))
+    assert submission_refused(RateLimitError("kaggle", "Kaggle rate limit exhausted"))
+    assert not submission_refused(failure(408))
+    assert not submission_refused(failure(502))
+    assert not submission_refused(httpx.ReadTimeout("no answer", request=request))
 
 
 def test_transformer_challenger_needs_a_gpu_weights_and_room_in_the_phase(tmp_path: Path) -> None:

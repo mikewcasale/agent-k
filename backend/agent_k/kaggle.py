@@ -427,6 +427,28 @@ class KaggleAdapter:
         message: str = "",
     ) -> Submission:
         """Upload one explicitly authorized submission, without automatic retries."""
+        token = await self.upload_submission(competition_id, file_path)
+        return await self.create_submission(
+            competition_id, token, file_name=Path(file_path).name, message=message
+        )
+
+    async def upload_submission(self, competition_id: str, file_path: str) -> str:
+        """Upload a prediction file to Kaggle's storage without submitting it.
+
+        Args:
+            competition_id: Competition slug or canonical Kaggle competition URL.
+            file_path: Prediction file to upload.
+
+        Returns:
+            The token ``create_submission`` turns into a submission.
+
+        Raises:
+            SubmissionError: Kaggle names an upload endpoint outside its storage host.
+            httpx.HTTPError: A request fails.
+
+        No submission exists until the token is used, so a failure here leaves
+        nothing to reconcile and the upload can be repeated.
+        """
         slug = validate_slug(competition_id)
         path = Path(file_path)
         response = await self._request(
@@ -451,18 +473,46 @@ class KaggleAdapter:
             timeout=self.config.timeout,
         )
         uploaded.raise_for_status()
+        return upload.token
+
+    async def create_submission(
+        self,
+        competition_id: str,
+        upload_token: str,
+        *,
+        file_name: str,
+        message: str = "",
+    ) -> Submission:
+        """Turn an uploaded file into a submission, without automatic retries.
+
+        Args:
+            competition_id: Competition slug or canonical Kaggle competition URL.
+            upload_token: Token returned by ``upload_submission``.
+            file_name: Name of the uploaded file, recorded on the receipt.
+            message: Description shown beside the submission.
+
+        Returns:
+            The receipt for the pending submission.
+
+        Raises:
+            RateLimitError: Kaggle refused the request as rate limited.
+            httpx.HTTPError: The request fails. A response with a client-error
+                status means Kaggle created nothing; any other failure leaves
+                the outcome unknown.
+        """
+        slug = validate_slug(competition_id)
         receipt = await self._request(
             "POST",
             f"/competitions/submissions/submit/{slug}",
             fields={
                 "competitionName": slug,
-                "blobFileTokens": upload.token,
+                "blobFileTokens": upload_token,
                 "submissionDescription": message,
             },
         )
         receipt.raise_for_status()
         reference = _SubmissionReceipt.model_validate(receipt.json())
-        return Submission(id=str(reference.ref), competition_id=slug, file_name=path.name)
+        return Submission(id=str(reference.ref), competition_id=slug, file_name=file_name)
 
     async def get_submission_status(self, competition_id: str, submission_id: str) -> Submission:
         """Return only scores actually reported by Kaggle.

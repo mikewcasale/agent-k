@@ -69,6 +69,7 @@ from .evolution import (
     validate_model_specs,
     write_seed_program,
 )
+from .exceptions import RateLimitError
 from .hints import TargetProfile, profile_training_data, summarize_profile
 from .kaggle import KaggleAdapter, KaggleSettings
 from .lobbyist import LobbyistDeps, lobbyist_agent, search_candidates
@@ -117,6 +118,7 @@ __all__ = (
     "rank_candidates",
     "run_agent",
     "run_mission",
+    "submission_refused",
     "summarize_tool_result",
     "transformer_challenger_blocker",
 )
@@ -509,13 +511,24 @@ class MissionContext:
             raise ValueError("Minimum evolution iteration requirement was not met")
         if state.evolution.improvements < state.criteria.min_improvements_required:
             raise ValueError("Minimum validated improvement requirement was not met")
+        competition_id = _competition(state).id
+        # Nothing is submitted until the uploaded file's token is used, so a failed
+        # upload leaves the prepared artifact ready for the next attempt.
+        token = await self.adapter.upload_submission(competition_id, str(artifact))
         state.submission_state = "uncertain"
         await self.checkpoint(state)
-        state.submission = await self.adapter.submit(
-            _competition(state).id,
-            str(artifact),
-            message=f"AGENT-K mission {state.mission_id}",
-        )
+        try:
+            state.submission = await self.adapter.create_submission(
+                competition_id,
+                token,
+                file_name=artifact.name,
+                message=f"AGENT-K mission {state.mission_id}",
+            )
+        except (httpx.HTTPStatusError, RateLimitError) as exc:
+            if submission_refused(exc):
+                state.submission_state = "prepared"
+                await self.checkpoint(state)
+            raise
         state.submission_state = "pending"
         await self.checkpoint(state)
         await self._await_submission(state)
@@ -1507,6 +1520,29 @@ def rank_candidates(candidates: Sequence[Competition]) -> list[Competition]:
         candidates,
         key=lambda item: (-item.days_remaining, -(item.prize_pool or 0), item.id),
     )
+
+
+def submission_refused(error: Exception) -> bool:
+    """Report whether a failed submission request is known to have created nothing.
+
+    Args:
+        error: Failure raised while asking Kaggle to create a submission.
+
+    Returns:
+        True when Kaggle answered and refused: a rate limit, or a client-error
+        status other than a request timeout. False for a server error, a
+        timeout, or a broken connection, after which a submission may exist.
+
+    A refused request needs no reconciliation, so the mission returns to its
+    prepared artifact and can submit again. Any other failure keeps the receipt
+    uncertain, because a second submission could spend a daily attempt twice.
+    """
+    if isinstance(error, RateLimitError):
+        return True
+    if not isinstance(error, httpx.HTTPStatusError):
+        return False
+    status = error.response.status_code
+    return 400 <= status < 500 and status != httpx.codes.REQUEST_TIMEOUT
 
 
 def summarize_tool_result(content: object) -> JsonValue:

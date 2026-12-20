@@ -43,6 +43,9 @@ Pydantic Graph defined in `agent_k.lycurgus`:
    artifact is prepared from the plain baseline with that baseline's own scores. Acceptance
    evaluates each distinct program and contract once: a search that verified no improvement
    selects the candidate it started from, whose seeded score is reused instead of measured again.
+   The file is uploaded before the receipt is marked uncertain, and a creation request Kaggle
+   answers with a refusal returns the mission to its prepared artifact; only a request with no
+   definite answer needs reconciliation before a resume.
 
 The worker reports the `mission-complete` event before committing a terminal job. The store rejects
 a completion whose terminal event, sequence, mission identifier, or artifacts do not match.

@@ -809,9 +809,10 @@ def _submission_column_map(
     """Match each internal prediction column to the sample column it fills.
 
     A class's probability column is matched by the names a sample is known to
-    use for it: the label, or the target and label joined by underscores. Every
-    sample column must be claimed by exactly one class, so a schema that leaves
-    any doubt is rejected.
+    use for it: the label, the target and label joined by underscores, or, when
+    none of those is present, the one sample column that ends with an underscore
+    and the label, as in ``class_0``. Every sample column must be claimed by
+    exactly one class, so a schema that leaves any doubt is rejected.
     """
     if sample_outputs == internal_columns:
         return dict(zip(internal_columns, sample_outputs, strict=True))
@@ -833,6 +834,8 @@ def _submission_column_map(
             f"{target}__{label}",
         }
         matches = [column for column in sample_outputs if column in recognized]
+        if not matches:
+            matches = [column for column in sample_outputs if column.endswith(f"_{label}")]
         if len(matches) != 1:
             raise ValueError(f"cannot prove sample column mapping for class {label!r}: {matches}")
         mapping[internal] = matches[0]

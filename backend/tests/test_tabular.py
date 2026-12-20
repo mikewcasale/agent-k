@@ -32,6 +32,7 @@ from agent_k.mission import _RESAMPLED_LIGHTGBM
 from agent_k.tabular import (
     FeatureTransform,
     _confusion_score,
+    _model_feature_names,
     _partitions,
     _prepare_lightgbm_features,
     _rate,
@@ -916,3 +917,32 @@ def test_zero_padded_identifiers_survive_trusted_splits_and_submission(tmp_path:
     assert scored.row_count == len(split_ids)
     assert split_ids.str.fullmatch(r"\d{6}").all()
     assert written.tolist() == [f"{index:06d}" for index in range(450, len(data))]
+
+
+def test_feature_names_lightgbm_rejects_train_and_report_under_their_supplied_names(
+    tmp_path: Path,
+) -> None:
+    frame = load_diabetes(as_frame=True).frame.rename(
+        columns={"bmi": "body[mass]: index", "s1": "serum one", "s2": "serum_one"}
+    )
+    input_root = tmp_path / "named"
+    manifest, _ = _write_data(input_root, frame)
+    spec = build_submission_spec(
+        manifest,
+        candidate_id="lightgbm-names",
+        engine=CandidateEngine.LIGHTGBM,
+        metric_id=MetricId.RMSE,
+        hyperparameters={"n_estimators": 30},
+    )
+
+    result = run_candidate(spec, input_root, tmp_path / "named-output")
+
+    shares = cast("dict[str, float]", result.diagnostics["feature_gain_shares"])
+    assert {"body[mass]: index", "serum one", "serum_one"} <= set(shares)
+    assert _model_feature_names(["serum one", "serum_one", "a,b", "a:b", "plain"]) == [
+        "serum_one__2",
+        "serum_one",
+        "a_b",
+        "a_b__2",
+        "plain",
+    ]

@@ -47,6 +47,7 @@ __all__ = (
     "evaluate_stage1",
     "evaluate_stage2",
     "hyperparameter_contract",
+    "program_fingerprint",
     "revalidation_affordable",
     "run_evolution",
     "search_budget",
@@ -69,6 +70,10 @@ _REQUEST_RETRIES: Final[int] = 2
 _VERIFICATION_ATTEMPTS: Final[int] = 3
 _PHASE_RESERVE_FRACTION: Final[float] = 0.25
 _CHECKPOINT_RESERVE_SECONDS: Final[float] = 120.0
+_REUSED_NOTICE: Final[str] = (
+    "This program differs from an earlier candidate only in comments or formatting, so that "
+    "candidate's score was reused and nothing was run. Change what the program computes."
+)
 
 
 class EvolutionSettings(BaseModel):
@@ -130,6 +135,14 @@ class _ProgramMetrics(BaseModel):
     combined_score: float = Field(allow_inf_nan=False)
     valid: float = 0.0
     full_evaluation: float = 0.0
+
+
+class _ScoredEvaluation(BaseModel):
+    """A fully scored evaluation, kept so an equivalent program is not run again."""
+
+    model_config = ConfigDict(frozen=True)
+    metrics: dict[str, float]
+    artifacts: dict[str, str]
 
 
 class _ProgramRecord(BaseModel):
@@ -358,13 +371,35 @@ def evaluate_stage2(program_path: str) -> NativeEvaluationResult:
 
 
 def evaluate(program_path: str) -> NativeEvaluationResult:
-    """OpenEvolve evaluator entry point loaded in the isolated mission's process pool."""
+    """OpenEvolve evaluator entry point loaded in the isolated mission's process pool.
+
+    Args:
+        program_path: Candidate Python file written by the native search.
+
+    Returns:
+        The trusted score and training feedback, or an invalid result that ranks
+        below every scored candidate when the run fails.
+
+    A mutation that changes only comments or formatting computes what an earlier
+    candidate computed. Training is seeded, so its recorded score is returned
+    without another sandbox run, with a note telling the mutation model why.
+    Only scored evaluations are recorded: a failure may be a timeout or an
+    engine fault, so a failed program runs again if it is proposed again.
+    """
     try:
         context = EvolutionContext.model_validate_json(
             Path(os.environ[_CONTEXT_ENVIRONMENT]).read_bytes(),
         )
+        code = Path(program_path).read_text(encoding="utf-8")
+        record = Path(context.workdir) / "scored" / f"{program_fingerprint(code, context)}.json"
+        scored = _recall_evaluation(record)
+        if scored is not None:
+            return NativeEvaluationResult(
+                metrics=dict(scored.metrics),
+                artifacts={**scored.artifacts, "reused": _REUSED_NOTICE},
+            )
         candidate, result = _execute_program(Path(program_path), context)
-        return NativeEvaluationResult(
+        scored = _ScoredEvaluation(
             metrics={
                 "combined_score": search_fitness(
                     result.score, result.direction, baseline=context.baseline_score
@@ -378,6 +413,10 @@ def evaluate(program_path: str) -> NativeEvaluationResult:
                 "validation": result.model_dump_json(),
                 "training": training_feedback(candidate, context.limits),
             },
+        )
+        _remember_evaluation(record, scored)
+        return NativeEvaluationResult(
+            metrics=dict(scored.metrics), artifacts=dict(scored.artifacts)
         )
     except Exception as exc:
         # Invalid, incomplete, timed-out, and failed runs cannot outrank a full result.
@@ -569,6 +608,24 @@ def checkpoint_scores(checkpoint: Path) -> list[float]:
     return scores
 
 
+def program_fingerprint(code: str, context: EvolutionContext) -> str:
+    """Identify a candidate by the statements it executes and the evaluation it runs under.
+
+    Args:
+        code: Candidate program source.
+        context: Split, contract, image, and limits the candidate is evaluated with.
+
+    Returns:
+        A digest that two programs share exactly when they parse to the same
+        syntax tree, which ignores comments and formatting, under the same context.
+
+    Raises:
+        SyntaxError: The source does not parse.
+    """
+    tree = ast.dump(ast.parse(code))
+    return hashlib.sha256(f"{tree}\n{context.model_dump_json()}".encode()).hexdigest()
+
+
 def search_budget(phase_seconds: float, evaluation_seconds: float) -> float:
     """Reserve the end of a phase for evaluations in flight and for revalidation.
 
@@ -630,7 +687,8 @@ def verification_order(
     Returns:
         Distinct program sources that beat the baseline during search, ordered
         from best to worst metric. Candidates at or below the baseline are
-        omitted, because revalidating them cannot change the selection.
+        omitted, because revalidating them cannot change the selection. Programs
+        that differ only in comments or formatting count once.
     """
     threshold = _quality(baseline.score, baseline.direction)
     ranked = sorted(
@@ -638,7 +696,10 @@ def verification_order(
         key=lambda item: _quality(item[1], baseline.direction),
         reverse=True,
     )
-    return list(dict.fromkeys(code for code, _ in ranked))[:limit]
+    distinct: dict[str, str] = {}
+    for code, _ in ranked:
+        distinct.setdefault(_statements(code), code)
+    return list(distinct.values())[:limit]
 
 
 def search_fitness(
@@ -813,6 +874,33 @@ def _run_and_score(
             class_labels=spec.class_labels,
         ),
     )
+
+
+def _statements(code: str) -> str:
+    """Return a program's syntax tree as text, or its source when it does not parse."""
+    try:
+        return ast.dump(ast.parse(code))
+    except (SyntaxError, ValueError):
+        return code
+
+
+def _recall_evaluation(record: Path) -> _ScoredEvaluation | None:
+    """Read a recorded evaluation; an absent or damaged record means run the program."""
+    try:
+        return _ScoredEvaluation.model_validate_json(record.read_bytes())
+    except (OSError, ValidationError):
+        return None
+
+
+def _remember_evaluation(record: Path, scored: _ScoredEvaluation) -> None:
+    """Record a scored evaluation atomically; a failed write only forgoes the reuse."""
+    temporary = record.with_name(f".{record.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        record.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        temporary.write_text(scored.model_dump_json(), encoding="utf-8")
+        temporary.replace(record)
+    except OSError:
+        temporary.unlink(missing_ok=True)
 
 
 async def _revalidate(

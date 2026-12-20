@@ -83,6 +83,7 @@ from agent_k.mission import (
     rank_candidates,
     run_agent,
     summarize_tool_result,
+    transformer_challenger_blocker,
 )
 from agent_k.models import Competition, CompetitionType, EvaluationMetric, LeaderboardEntry
 from agent_k.providers import resolve_model
@@ -918,6 +919,22 @@ async def test_agent_run_deadline_is_reported_as_a_run_failure() -> None:
             timeout_seconds=30,
         )
         == "done"
+    )
+
+
+def test_transformer_challenger_needs_a_gpu_weights_and_room_in_the_phase(tmp_path: Path) -> None:
+    ready = {"gpu_devices": ("0",), "weights": tmp_path, "evaluation_seconds": 720.0}
+
+    assert transformer_challenger_blocker(remaining_seconds=780.0, **ready) is None
+    assert "GPU" in (
+        transformer_challenger_blocker(remaining_seconds=3000.0, **{**ready, "gpu_devices": ()})
+        or ""
+    )
+    assert "model directory" in (
+        transformer_challenger_blocker(remaining_seconds=3000.0, **{**ready, "weights": None}) or ""
+    )
+    assert "779 seconds remain" in (
+        transformer_challenger_blocker(remaining_seconds=779.0, **ready) or ""
     )
 
 

@@ -390,7 +390,9 @@ def materialize_trusted_splits(
     if validation_fraction + acceptance_fraction >= 1.0:
         raise ValueError("validation and acceptance fractions must sum to less than one")
     _validate_separate_roots(candidate_root, trusted_root)
-    source = read_table(_safe_artifact_path(dataset_root, manifest.train.path))
+    source = read_table(
+        _safe_artifact_path(dataset_root, manifest.train.path), text_columns=manifest.id_columns
+    )
     row_indices = np.arange(len(source))
     stratify = _stratification_values(source, manifest)
     retained = np.empty(0, dtype=row_indices.dtype)

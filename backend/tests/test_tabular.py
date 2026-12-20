@@ -20,8 +20,11 @@ from agent_k.datasets import DatasetManifest, discover_dataset
 from agent_k.evaluator import (
     CandidateEngine,
     EvaluationRequest,
+    build_candidate_spec,
     build_submission_spec,
     evaluate_candidate,
+    materialize_trusted_splits,
+    write_submission,
 )
 from agent_k.evolution import write_seed_program
 from agent_k.metrics import MetricId, score_predictions
@@ -859,3 +862,57 @@ def test_robust_objectives_scaled_to_the_target_spread_fit_real_diabetes(tmp_pat
     assert spread == pytest.approx(124.0, abs=10.0)
     assert all(value < squared * 1.05 for value in scaled.values()), (squared, scaled)
     assert unscaled > squared * 1.5
+
+
+def test_zero_padded_identifiers_survive_trusted_splits_and_submission(tmp_path: Path) -> None:
+    root = tmp_path / "dataset"
+    root.mkdir()
+    data = load_breast_cancer(as_frame=True).frame
+    data.insert(0, "row_id", [f"{index:06d}" for index in range(len(data))])
+    train, held = data.iloc[:450], data.iloc[450:]
+    train.to_csv(root / "train.csv", index=False)
+    held.drop(columns="target").to_csv(root / "test.csv", index=False)
+    held[["row_id", "target"]].to_csv(root / "sample_submission.csv", index=False)
+    manifest = discover_dataset(root, metric_id="auc")
+    splits = materialize_trusted_splits(manifest, root, tmp_path / "inputs", tmp_path / "trusted")
+    validation_root = Path(splits.validation.candidate_input_root)
+    validation = build_candidate_spec(
+        splits.validation,
+        candidate_id="padded-validation",
+        engine=CandidateEngine.LIGHTGBM,
+        metric_id=MetricId.AUC,
+        hyperparameters={"n_estimators": 20},
+    )
+    submission = build_submission_spec(
+        manifest,
+        candidate_id="padded-submission",
+        engine=CandidateEngine.LIGHTGBM,
+        metric_id=MetricId.AUC,
+        hyperparameters={"n_estimators": 20},
+    )
+
+    scored = evaluate_candidate(
+        EvaluationRequest(
+            candidate_result=run_candidate(validation, validation_root, tmp_path / "validation"),
+            metric_id=MetricId.AUC,
+            prediction_root=str(tmp_path / "validation"),
+            trusted_labels_path=splits.validation.trusted_labels_path,
+            id_columns=manifest.id_columns,
+            target_columns=manifest.target_columns,
+            class_labels=manifest.class_labels,
+        )
+    )
+    run_candidate(submission, root, tmp_path / "final")
+    write_submission(
+        tmp_path / "final" / "predictions.csv",
+        manifest,
+        root,
+        tmp_path / "submission.csv",
+        metric_id=MetricId.AUC,
+    )
+
+    split_ids = pd.read_csv(validation_root / "predict.csv", dtype=str)["row_id"]
+    written = pd.read_csv(tmp_path / "submission.csv", dtype=str)["row_id"]
+    assert scored.row_count == len(split_ids)
+    assert split_ids.str.fullmatch(r"\d{6}").all()
+    assert written.tolist() == [f"{index:06d}" for index in range(450, len(data))]

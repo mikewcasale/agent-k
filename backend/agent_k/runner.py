@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, Final, Literal, Self
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from .datasets import DataModality
 from .evaluator import CandidateResult, CandidateSpec, CandidateStatus
@@ -86,6 +86,26 @@ class WorkerApiError(RuntimeError):
         self.retryable = retryable
         self.status_code = status_code
         self.details = details
+
+
+class _ErrorBody(BaseModel):
+    """The fields of an API error a worker acts on; any it lacks take a default."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    code: str = "worker_api_error"
+    message: str = "Worker API request failed"
+    retryable: bool | None = None
+    """Whether the API says to retry; decided by the status code when unstated."""
+    details: dict[str, Any] | None = None
+
+
+class _ErrorEnvelope(BaseModel):
+    """An API error response, read leniently so a newer API's additions are ignored."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    error: _ErrorBody = Field(default_factory=_ErrorBody)
 
 
 class MissionProcessOutcome(BaseModel):
@@ -606,7 +626,12 @@ def retry_delay(attempt: int, base_seconds: float) -> float:
 
 
 def _decode_response(response: httpx.Response) -> dict[str, Any]:
-    """Return a successful response's JSON object or raise its structured error."""
+    """Return a successful response's JSON object or raise its structured error.
+
+    An error response that is not the API's envelope, such as one a gateway
+    writes while the API restarts, raises the same error type with a generic
+    code and is retryable when its status is a server error.
+    """
     try:
         payload = response.json()
     except ValueError as error:
@@ -617,13 +642,18 @@ def _decode_response(response: httpx.Response) -> dict[str, Any]:
             status_code=response.status_code,
         ) from error
     if response.is_error:
-        detail = payload.get("error", {}) if isinstance(payload, dict) else {}
+        try:
+            detail = _ErrorEnvelope.model_validate(payload).error
+        except ValidationError:
+            # A gateway in front of the API answers in its own shape, not the envelope.
+            detail = _ErrorBody()
+        retryable = response.status_code >= 500 if detail.retryable is None else detail.retryable
         raise WorkerApiError(
-            str(detail.get("code", "worker_api_error")),
-            str(detail.get("message", "Worker API request failed")),
-            retryable=bool(detail.get("retryable", response.status_code >= 500)),
+            detail.code,
+            detail.message,
+            retryable=retryable,
             status_code=response.status_code,
-            details=detail.get("details"),
+            details=detail.details,
         )
     if not isinstance(payload, dict):
         raise WorkerApiError(

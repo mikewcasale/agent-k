@@ -37,7 +37,13 @@ from agent_k.evaluator import (
 from agent_k.kaggle import KaggleSettings
 from agent_k.metrics import MetricId
 from agent_k.migration import inspect_legacy_root
-from agent_k.runner import MissionProcessOutcome, WorkerApiClient, WorkerApiError, retry_delay
+from agent_k.runner import (
+    MissionProcessOutcome,
+    WorkerApiClient,
+    WorkerApiError,
+    _decode_response,
+    retry_delay,
+)
 from agent_k.sandbox import (
     _DOCKER_RESOURCE_INFO_FORMAT,
     SandboxError,
@@ -707,3 +713,27 @@ def test_configured_legacy_source_is_structurally_valid() -> None:
         pytest.skip("requires a real read-only legacy root in AGENT_K_TEST_LEGACY_ROOT")
     report = inspect_legacy_root(Path(legacy_root))
     assert report.mission_state_files + report.experiment_rows > 0
+
+
+def test_worker_client_reads_api_errors_and_gateway_errors_as_one_error_type() -> None:
+    envelope = {
+        "error": {"code": "stale_lease", "message": "Lease expired", "retryable": False},
+        "requestId": "request-1",
+        "addedLater": True,
+    }
+
+    with pytest.raises(WorkerApiError) as stale:
+        _decode_response(httpx.Response(409, json=envelope))
+    with pytest.raises(WorkerApiError) as gateway:
+        _decode_response(httpx.Response(503, json={"error": "Service Unavailable"}))
+    with pytest.raises(WorkerApiError) as rejected:
+        _decode_response(httpx.Response(404, json=["not", "an", "envelope"]))
+
+    assert (stale.value.code, stale.value.retryable, str(stale.value)) == (
+        "stale_lease",
+        False,
+        "Lease expired",
+    )
+    assert (gateway.value.code, gateway.value.retryable) == ("worker_api_error", True)
+    assert (rejected.value.code, rejected.value.retryable) == ("worker_api_error", False)
+    assert _decode_response(httpx.Response(200, json={"jobs": []})) == {"jobs": []}

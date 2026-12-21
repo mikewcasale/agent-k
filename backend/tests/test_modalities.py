@@ -27,7 +27,11 @@ from agent_k.evaluator import (
     evaluate_candidate,
 )
 from agent_k.metrics import MetricId
-from agent_k.text import batches_by_length, run_candidate as run_text_candidate
+from agent_k.text import (
+    batches_by_length,
+    learning_rate_factor,
+    run_candidate as run_text_candidate,
+)
 from agent_k.vision import run_candidate as run_vision_candidate
 
 __all__ = ()
@@ -395,3 +399,20 @@ def test_resnet18_rejects_a_hyperparameter_its_configuration_does_not_declare(
 
     with pytest.raises(ValueError, match=r"unsupported ResNet18 hyperparameters: \['momentum'\]"):
         run_vision_candidate(spec, input_root, tmp_path / "out-unknown")
+
+
+def test_learning_rate_rises_over_warmup_then_holds_or_falls_to_the_last_step() -> None:
+    linear = [
+        learning_rate_factor(step, 20, schedule="linear", warmup_fraction=0.2) for step in range(20)
+    ]
+    constant = [
+        learning_rate_factor(step, 20, schedule="constant", warmup_fraction=0.2)
+        for step in range(20)
+    ]
+
+    assert linear[:5] == pytest.approx([0.2, 0.4, 0.6, 0.8, 1.0])
+    assert linear[5:] == sorted(linear[5:], reverse=True)
+    assert linear[-1] == pytest.approx(1 / 16)
+    assert constant[:4] == linear[:4]
+    assert constant[4:] == [1.0] * 16
+    assert learning_rate_factor(0, 20, schedule="constant", warmup_fraction=0.0) == 1.0

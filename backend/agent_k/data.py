@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from .datasets import DatasetManifest
+from .datasets import DatasetManifest, labeled_rows
 
 __all__ = (
     "DatasetBundle",
@@ -30,6 +30,8 @@ class DatasetBundle:
     manifest: DatasetManifest
     train: pd.DataFrame
     predict: pd.DataFrame
+    unlabeled_rows: int = 0
+    """Rows of the training table left out of ``train`` because they lack a target."""
 
     @property
     def train_features(self) -> pd.DataFrame:
@@ -66,19 +68,26 @@ def load_dataset(
         verify_hashes: Whether to verify immutable asset digests.
 
     Returns:
-        Validated frames ready for candidate training and prediction.
+        Validated frames ready for candidate training and prediction. Training
+        rows that lack a target are left out and counted in ``unlabeled_rows``.
     """
     train_path = resolve_input_path(input_root, manifest.train.path)
     predict_path = resolve_input_path(input_root, manifest.predict.path)
     if verify_hashes:
         _verify_hash(train_path, manifest.train.sha256)
         _verify_hash(predict_path, manifest.predict.sha256)
-    train = read_table(train_path, text_columns=manifest.id_columns)
+    table = read_table(train_path, text_columns=manifest.id_columns)
     predict = read_table(predict_path, text_columns=manifest.id_columns)
-    _validate_columns(manifest, train, predict)
+    _validate_columns(manifest, table, predict)
+    train = labeled_rows(table, manifest.target_columns)
     _validate_ids(manifest, train, predict)
     _validate_targets(manifest, train, predict)
-    return DatasetBundle(manifest=manifest, train=train, predict=predict)
+    return DatasetBundle(
+        manifest=manifest,
+        train=train,
+        predict=predict,
+        unlabeled_rows=len(table) - len(train),
+    )
 
 
 def read_table(path: Path, *, text_columns: Sequence[str] = ()) -> pd.DataFrame:
@@ -168,9 +177,8 @@ def _validate_targets(
     train: pd.DataFrame,
     predict: pd.DataFrame,
 ) -> None:
-    targets = train.loc[:, list(manifest.target_columns)]
-    if targets.isna().any(axis=None):
-        raise ValueError("training targets contain missing values")
+    if train.empty:
+        raise ValueError("training data has no row with a value for every target")
     exposed = [column for column in manifest.target_columns if column in predict.columns]
     if exposed:
         raise ValueError(f"prediction input exposes target columns: {exposed}")

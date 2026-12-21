@@ -14,7 +14,8 @@ import pytest
 from sklearn.datasets import load_breast_cancer, load_diabetes, load_wine
 
 from agent_k.datasets import ProblemType, discover_dataset
-from agent_k.evaluator import materialize_trusted_splits
+from agent_k.evaluator import check_submission_template, materialize_trusted_splits
+from agent_k.metrics import MetricId
 from agent_k.mission import _extract_archives
 
 __all__ = ()
@@ -105,6 +106,31 @@ def test_discovery_reads_only_the_tables_its_file_names_identify(tmp_path: Path)
     (dataset_root / "test.csv").rename(unnamed / "unlabeled.csv")
     inferred = discover_dataset(unnamed, metric_id="accuracy")
     assert (inferred.train.path, inferred.predict.path) == ("labeled.csv", "unlabeled.csv")
+
+
+@pytest.mark.parametrize(
+    ("train_name", "test_name", "sample_name"),
+    [
+        ("train.csv", "test.csv", "sampleSubmission.csv"),
+        ("train.csv", "test.csv", "SampleSubmission.csv"),
+        ("trainSet.csv", "testSet.csv", "sample-submission.csv"),
+    ],
+)
+def test_discovery_recognizes_role_files_named_in_camel_case(
+    tmp_path: Path, train_name: str, test_name: str, sample_name: str
+) -> None:
+    dataset_root = tmp_path / "competition"
+    _write_competition(dataset_root, load_wine(as_frame=True).frame, "target")
+    (dataset_root / "train.csv").rename(dataset_root / train_name)
+    (dataset_root / "test.csv").rename(dataset_root / test_name)
+    (dataset_root / "sample_submission.csv").rename(dataset_root / sample_name)
+
+    manifest = discover_dataset(dataset_root, metric_id="accuracy")
+
+    assert (manifest.train.path, manifest.predict.path) == (train_name, test_name)
+    assert manifest.sample_submission is not None
+    assert manifest.sample_submission.path == sample_name
+    check_submission_template(manifest, metric_id=MetricId.ACCURACY)
 
 
 def test_archives_repeating_an_extracted_file_expand_once(tmp_path: Path) -> None:

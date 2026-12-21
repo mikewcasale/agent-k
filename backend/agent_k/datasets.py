@@ -8,6 +8,7 @@ from __future__ import annotations as _annotations
 
 import hashlib
 import math
+import re
 from enum import StrEnum
 from pathlib import Path
 from typing import Final, Self
@@ -33,6 +34,9 @@ _IMAGE_SUFFIXES: Final[frozenset[str]] = frozenset(
 _TRAIN_NAMES: Final[tuple[str, ...]] = ("train", "training", "development", "dev")
 _PREDICT_NAMES: Final[tuple[str, ...]] = ("test", "testing", "predict", "inference")
 _SAMPLE_NAMES: Final[tuple[str, ...]] = ("sample_submission", "submission", "sample")
+_WORD_START: Final[re.Pattern[str]] = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+"""Position inside a camel-case name where a lowercase letter or digit meets a capital."""
+
 _ID_NAMES: Final[frozenset[str]] = frozenset(
     {"id", "index", "row_id", "image_id", "text_id", "record_id", "sample_id"}
 )
@@ -293,9 +297,15 @@ def _load_role_tables(
 
 
 def _best_named_path(paths: list[Path], names: tuple[str, ...]) -> Path | None:
+    """Return the table whose file name states a role, preferring earlier names.
+
+    A stem is compared as lowercase words joined by underscores, so
+    ``sampleSubmission``, ``Sample-Submission``, and ``sample_submission`` all
+    name the same role.
+    """
     ranked: list[tuple[int, int, Path]] = []
     for path in paths:
-        stem = path.stem.lower().replace("-", "_")
+        stem = _WORD_START.sub("_", path.stem).lower().replace("-", "_")
         for position, name in enumerate(names):
             if stem == name or stem.startswith(f"{name}_") or stem.endswith(f"_{name}"):
                 ranked.append((position, len(path.parts), path))

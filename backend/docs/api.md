@@ -29,6 +29,10 @@ during rotation and checks issuer, audience, clock skew, and maximum lifetime.
 
 Kaggle routes return `503` when credentials are not configured; they never invent competitions.
 
+A chat message that links to a Kaggle competition, as `kaggle.com/competitions/<slug>` or
+`kaggle.com/c/<slug>`, enqueues the mission for that competition. A number it states outside a
+criteria limit enqueues the mission at the limit.
+
 ## Worker authentication
 
 Worker routes require `Authorization: Bearer <worker-token>` plus `X-Worker-Id`. The body worker ID

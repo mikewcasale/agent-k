@@ -1040,10 +1040,12 @@ def _install_public_routes(application: FastAPI) -> None:  # noqa: C901
             )
 
         _require_artifact_store(runtime)
-        mission_request = {
+        mission_request: JsonObject = {
             "schemaVersion": "1.0.0",
             "criteria": intent.criteria.model_dump(mode="json", by_alias=True),
         }
+        if intent.competition_id is not None:
+            mission_request["competitionId"] = intent.competition_id
         result = await runtime.store.create_mission(
             owner_id=identity.user_id,
             request=mission_request,

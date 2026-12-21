@@ -6,6 +6,7 @@ Licensed under the MIT License.
 
 from __future__ import annotations as _annotations
 
+import math
 import os
 import time
 from collections.abc import Sequence
@@ -33,6 +34,7 @@ from .metrics import MetricId, PredictionKind, metric_spec, prediction_columns
 __all__ = (
     "batches_by_length",
     "describe_hyperparameters",
+    "learning_rate_factor",
     "run_candidate",
     "run_tfidf_candidate",
     "run_transformer_candidate",
@@ -63,7 +65,17 @@ class _TransformerConfig(BaseModel):
     device_policy: Literal["auto", "cuda_required", "cpu"] = "auto"
     epochs: int = Field(default=3, ge=1, le=20)
     learning_rate: float = Field(default=2e-5, gt=0.0, le=1e-2)
+    learning_rate_schedule: Literal["constant", "linear"] = Field(
+        default="constant",
+        description="linear lowers the rate to zero by the last training step",
+    )
     max_length: int = Field(default=256, ge=8, le=4_096)
+    warmup_fraction: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=0.5,
+        description="share of training steps over which the rate rises to learning_rate",
+    )
     weight_decay: float = Field(default=0.01, ge=0.0, le=1.0)
 
 
@@ -229,6 +241,16 @@ def run_transformer_candidate(
         lr=config.learning_rate,
         weight_decay=config.weight_decay,
     )
+    steps = config.epochs * math.ceil(len(train_text) / config.batch_size)
+    scheduler = torch.optim.lr_scheduler.LambdaLR(
+        optimizer,
+        lambda step: learning_rate_factor(
+            step,
+            steps,
+            schedule=config.learning_rate_schedule,
+            warmup_fraction=config.warmup_fraction,
+        ),
+    )
     order_generator = torch.Generator().manual_seed(spec.seed)
     model.train()
     for _ in range(config.epochs):
@@ -243,6 +265,7 @@ def run_transformer_candidate(
                 raise ValueError("transformer training produced a non-finite loss")
             output.loss.backward()
             optimizer.step()
+            scheduler.step()
 
     raw = np.empty((len(predict_text), output_count), dtype=np.float32)
     model.eval()
@@ -273,6 +296,7 @@ def run_transformer_candidate(
             "device": device.type,
             "epochs": config.epochs,
             "max_length": config.max_length,
+            "training_steps": steps,
         },
     )
 
@@ -294,6 +318,34 @@ def batches_by_length(lengths: Sequence[int], batch_size: int) -> list[list[int]
     """
     ordered = sorted(range(len(lengths)), key=lambda row: (-lengths[row], row))
     return [ordered[start : start + batch_size] for start in range(0, len(ordered), batch_size)]
+
+
+def learning_rate_factor(
+    step: int,
+    steps: int,
+    *,
+    schedule: Literal["constant", "linear"],
+    warmup_fraction: float,
+) -> float:
+    """Return the share of the configured learning rate one training step uses.
+
+    Args:
+        step: Training steps already taken.
+        steps: Training steps in the whole run.
+        schedule: ``linear`` lowers the rate to zero by the last step; ``constant`` holds it.
+        warmup_fraction: Share of the run over which the rate first rises.
+
+    Returns:
+        A factor above zero and at most one. The rate rises evenly over the
+        warmup steps, so the first step already trains, and reaches the
+        configured rate on the step after them.
+    """
+    warmup = int(steps * warmup_fraction)
+    if step < warmup:
+        return (step + 1) / (warmup + 1)
+    if schedule == "constant":
+        return 1.0
+    return max(steps - step, 1) / max(steps - warmup, 1)
 
 
 def _classification_frame(

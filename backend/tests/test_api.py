@@ -103,6 +103,32 @@ def test_chat_numbers_outside_the_criteria_limits_start_a_mission_at_the_limit(
     assert intent.is_mission
     assert intent.criteria is not None
     assert getattr(intent.criteria, field) == expected
+    assert intent.competition_id is None
+
+
+@pytest.mark.parametrize(
+    ("text", "slug"),
+    [
+        (
+            "Run a mission on https://www.kaggle.com/competitions/playground-series-s5e3/overview",
+            "playground-series-s5e3",
+        ),
+        ("enter kaggle.com/c/Titanic for 30 rounds", "titanic"),
+        ("start https://www.kaggle.com/competitions/30-days-of-ml", "30-days-of-ml"),
+    ],
+)
+def test_chat_mission_keeps_the_linked_competition_and_ignores_the_words_of_its_link(
+    text: str, slug: str
+) -> None:
+    intent = parse_mission_intent(_chat(text))
+    unlinked = parse_mission_intent(_chat("start a kaggle mission"))
+
+    assert intent.competition_id == slug
+    assert intent.criteria is not None and unlinked.criteria is not None
+    assert intent.criteria.target_competition_types == unlinked.criteria.target_competition_types
+    assert intent.criteria.min_days_remaining == unlinked.criteria.min_days_remaining
+    assert intent.criteria.max_evolution_rounds == (30 if "30 rounds" in text else 100)
+    assert not parse_mission_intent(_chat("what is kaggle.com/c/titanic")).is_mission
 
 
 @pytest.mark.skipif(

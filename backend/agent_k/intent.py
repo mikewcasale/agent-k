@@ -71,6 +71,11 @@ _PERCENTILE_PATTERN: Final[re.Pattern[str]] = re.compile(
     r"\btop\s+(\d+(?:\.\d+)?)\s*%",
     re.IGNORECASE,
 )
+_COMPETITION_URL: Final[re.Pattern[str]] = re.compile(
+    r"(?:https?://)?(?:www\.)?kaggle\.com/(?:competitions|c)/([a-z0-9-]{1,100})\S*"
+)
+"""A Kaggle competition address in lowercased text; the group is the competition's slug."""
+
 _ROUNDS_PATTERN: Final[re.Pattern[str]] = re.compile(
     r"\b(\d+)\s*(?:evolution\s+)?(?:rounds?|generations?|iterations?)\b",
     re.IGNORECASE,
@@ -84,6 +89,8 @@ class MissionIntentResult(BaseModel):
 
     is_mission: bool
     criteria: MissionCriteriaInput | None = None
+    competition_id: str | None = None
+    """Slug of the Kaggle competition the message links to, when it links to one."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,7 +107,9 @@ class MissionIntentParser:
             message: User-authored text from the latest chat message.
 
         Returns:
-            A classification and validated criteria for mission requests.
+            A classification and validated criteria for mission requests, with
+            the slug of a Kaggle competition the message links to. The link's
+            own words are not read as criteria.
         """
         normalized = " ".join(message.lower().split())
         if not normalized or normalized.startswith(_EXPLANATION_PREFIXES):
@@ -111,9 +120,11 @@ class MissionIntentParser:
         if not (has_action and has_object):
             return MissionIntentResult(is_mission=False)
 
+        link = _COMPETITION_URL.search(normalized)
         return MissionIntentResult(
             is_mission=True,
-            criteria=_extract_criteria(normalized),
+            criteria=_extract_criteria(_COMPETITION_URL.sub(" ", normalized)),
+            competition_id=link.group(1) if link else None,
         )
 
 

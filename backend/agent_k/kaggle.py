@@ -718,12 +718,27 @@ def _retry_delay(response: httpx.Response, attempt: int) -> float:
 
 
 def validate_slug(value: str) -> str:
-    """Accept a competition slug or canonical Kaggle URL, rejecting other paths."""
+    """Accept a competition slug or a Kaggle competition URL, rejecting other paths.
+
+    Args:
+        value: A bare slug, or an ``https`` address on ``kaggle.com``.
+
+    Returns:
+        The competition's slug.
+
+    Raises:
+        ValueError: The value is not a slug, or the address is not a
+            competition's on Kaggle.
+
+    The address of any page of a competition is accepted, such as its data or
+    leaderboard tab, along with the short ``/c/<slug>`` form Kaggle redirects.
+    A browser shows these more often than the bare competition address.
+    """
     if "://" in value:
         parsed = urlparse(value)
         if parsed.scheme != "https" or parsed.hostname not in {"kaggle.com", "www.kaggle.com"}:
             raise ValueError("Expected a Kaggle competition URL")
-        match = re.fullmatch(r"/competitions/([A-Za-z0-9-]+)/?", parsed.path)
+        match = re.fullmatch(r"/(?:competitions|c)/([A-Za-z0-9-]+)(?:/.*)?", parsed.path)
         if match is None:
             raise ValueError("Invalid Kaggle competition URL")
         value = match.group(1)

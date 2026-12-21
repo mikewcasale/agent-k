@@ -34,11 +34,37 @@ def test_unknown_metrics_cannot_become_accuracy(metric: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "value", ["../dataset", "https://example.com/competitions/a", "a/b", "a?b"]
+    "value",
+    [
+        "../dataset",
+        "https://example.com/competitions/a",
+        "http://www.kaggle.com/competitions/a",
+        "https://www.kaggle.com/datasets/a",
+        "https://www.kaggle.com/competitions/",
+        "https://www.kaggle.com/competitions/a_b/data",
+        "a/b",
+        "a?b",
+    ],
 )
 def test_slug_rejects_paths_and_other_domains(value: str) -> None:
     with pytest.raises(ValueError):
         validate_slug(value)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "real-slug",
+        "https://www.kaggle.com/competitions/real-slug",
+        "https://www.kaggle.com/competitions/real-slug/",
+        "https://www.kaggle.com/competitions/real-slug/overview",
+        "https://www.kaggle.com/competitions/real-slug/data?select=train.csv",
+        "https://kaggle.com/competitions/real-slug/leaderboard#team",
+        "https://www.kaggle.com/c/real-slug",
+    ],
+)
+def test_slug_is_read_from_the_address_of_any_competition_page(value: str) -> None:
+    assert validate_slug(value) == "real-slug"
 
 
 def test_metric_distinguishes_log_loss_and_logarithmic_regression() -> None:

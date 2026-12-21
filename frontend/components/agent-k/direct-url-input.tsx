@@ -4,7 +4,9 @@ import { Link2, Loader2, TriangleAlert } from "lucide-react";
 import { useMemo, useState } from "react";
 import { cn } from "@/lib/utils";
 
-const KAGGLE_URL_PATTERN = /kaggle\.com\/competitions\/([a-zA-Z0-9-]+)/;
+// Mirrors the API's rule: an https address of any page of a competition, or its /c/ short form.
+const KAGGLE_URL_PATTERN =
+  /^https:\/\/(?:www\.)?kaggle\.com\/(?:competitions|c)\/[a-zA-Z0-9-]+(?:[/?#].*)?$/;
 
 type DirectUrlInputProps = {
   value: string;

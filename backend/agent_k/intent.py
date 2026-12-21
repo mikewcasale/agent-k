@@ -8,8 +8,9 @@ from __future__ import annotations as _annotations
 
 import re
 from dataclasses import dataclass
-from typing import Any, Final
+from typing import Any, Final, cast
 
+from annotated_types import Ge, Le
 from pydantic import BaseModel, ConfigDict
 
 from .models import CompetitionType, MissionCriteria as MissionCriteriaInput
@@ -185,13 +186,13 @@ def _extract_criteria(text: str) -> MissionCriteriaInput:
             amount *= 1_000
         elif suffix in {"m", "million"}:
             amount *= 1_000_000
-        values["min_prize_pool"] = int(amount)
+        values["min_prize_pool"] = int(_within_limits("min_prize_pool", amount))
 
     if days_match := _DAYS_PATTERN.search(text):
         days = int(days_match.group(1))
         if days_match.group(2).lower().startswith("week"):
             days *= 7
-        values["min_days_remaining"] = days
+        values["min_days_remaining"] = int(_within_limits("min_days_remaining", days))
 
     domains = {
         domain
@@ -202,12 +203,28 @@ def _extract_criteria(text: str) -> MissionCriteriaInput:
         values["target_domains"] = domains
 
     if percentile_match := _PERCENTILE_PATTERN.search(text):
-        values["target_leaderboard_percentile"] = min(
-            float(percentile_match.group(1)) / 100,
-            1.0,
+        values["target_leaderboard_percentile"] = _within_limits(
+            "target_leaderboard_percentile", float(percentile_match.group(1)) / 100
         )
 
     if rounds_match := _ROUNDS_PATTERN.search(text):
-        values["max_evolution_rounds"] = int(rounds_match.group(1))
+        values["max_evolution_rounds"] = int(
+            _within_limits("max_evolution_rounds", int(rounds_match.group(1)))
+        )
 
     return MissionCriteriaInput(**values)
+
+
+def _within_limits(field: str, value: float) -> float:
+    """Move a number a user stated to the nearest value its criteria field accepts.
+
+    The limits are the ones declared on the ``MissionCriteria`` field, so a
+    request for more iterations than a mission allows starts one with the most
+    allowed instead of failing validation.
+    """
+    for limit in MissionCriteriaInput.model_fields[field].metadata:
+        if isinstance(limit, Ge):
+            value = max(value, cast("float", limit.ge))
+        elif isinstance(limit, Le):
+            value = min(value, cast("float", limit.le))
+    return value

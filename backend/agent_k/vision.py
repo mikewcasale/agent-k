@@ -9,7 +9,7 @@ from __future__ import annotations as _annotations
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Final, Literal
+from typing import Any, Literal
 
 import numpy as np
 import pandas as pd
@@ -34,19 +34,6 @@ from .evaluator import (
 from .metrics import MetricId, PredictionKind, metric_spec, prediction_columns
 
 __all__ = ("describe_hyperparameters", "run_candidate")
-
-_VISION_PARAMETERS: Final[frozenset[str]] = frozenset(
-    {
-        "batch_size",
-        "cpu_threads",
-        "device_policy",
-        "epochs",
-        "freeze_backbone",
-        "image_size",
-        "learning_rate",
-        "weight_decay",
-    }
-)
 
 
 class _VisionConfig(BaseModel):
@@ -113,7 +100,7 @@ def run_candidate(
         raise ValueError("vision candidates require image_column")
     if len(spec.target_columns) != 1:
         raise ValueError("vision candidates require exactly one target")
-    unknown = set(spec.hyperparameters) - _VISION_PARAMETERS
+    unknown = set(spec.hyperparameters) - set(_VisionConfig.model_fields)
     if unknown:
         raise ValueError(f"unsupported ResNet18 hyperparameters: {sorted(unknown)}")
 

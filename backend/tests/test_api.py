@@ -12,6 +12,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 from agent_k.api import create_app
+from agent_k.config import MAX_MISSION_EVOLUTION_ROUNDS
+from agent_k.intent import parse_mission_intent
 
 __all__ = ()
 
@@ -74,6 +76,33 @@ def test_openapi_uses_camel_case_wire_fields() -> None:
         "minEvolutionIterations",
         "targetCompetitionTypes",
     } <= criteria_fields.keys()
+
+
+def _chat(text: str) -> list[dict[str, object]]:
+    return [{"role": "user", "parts": [{"type": "text", "text": text}]}]
+
+
+@pytest.mark.parametrize(
+    ("text", "field", "expected"),
+    [
+        (
+            "start a kaggle mission with 500 iterations",
+            "max_evolution_rounds",
+            MAX_MISSION_EVOLUTION_ROUNDS,
+        ),
+        ("find a kaggle competition with at least 0 days left", "min_days_remaining", 1),
+        ("join a kaggle competition and reach the top 150%", "target_leaderboard_percentile", 1.0),
+        ("find a kaggle competition with 3 weeks left", "min_days_remaining", 21),
+    ],
+)
+def test_chat_numbers_outside_the_criteria_limits_start_a_mission_at_the_limit(
+    text: str, field: str, expected: float
+) -> None:
+    intent = parse_mission_intent(_chat(text))
+
+    assert intent.is_mission
+    assert intent.criteria is not None
+    assert getattr(intent.criteria, field) == expected
 
 
 @pytest.mark.skipif(

@@ -8,6 +8,7 @@ from __future__ import annotations as _annotations
 
 import os
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Final, Literal
 
@@ -30,6 +31,7 @@ from .evaluator import (
 from .metrics import MetricId, PredictionKind, metric_spec, prediction_columns
 
 __all__ = (
+    "batches_by_length",
     "describe_hyperparameters",
     "run_candidate",
     "run_tfidf_candidate",
@@ -233,20 +235,17 @@ def run_transformer_candidate(
             else "regression"
         ),
     ).to(device)
-    train_encoding = tokenizer(
-        train_text,
-        padding=True,
-        truncation=True,
-        max_length=config.max_length,
-        return_tensors="pt",
-    )
-    predict_encoding = tokenizer(
-        predict_text,
-        padding=True,
-        truncation=True,
-        max_length=config.max_length,
-        return_tensors="pt",
-    )
+    train_encoding = tokenizer(train_text, truncation=True, max_length=config.max_length)
+    predict_encoding = tokenizer(predict_text, truncation=True, max_length=config.max_length)
+
+    def batch_of(encoding: Any, rows: Sequence[int]) -> dict[str, torch.Tensor]:
+        """Pad the chosen rows to the longest of them and move them to the device."""
+        padded = tokenizer.pad(
+            {name: [values[row] for row in rows] for name, values in encoding.items()},
+            return_tensors="pt",
+        )
+        return {name: tensor.to(device) for name, tensor in padded.items()}
+
     labels = _transformer_labels(spec, bundle.train_targets.iloc[:, 0])
     optimizer = torch.optim.AdamW(
         model.parameters(),
@@ -259,7 +258,7 @@ def run_transformer_candidate(
         order = torch.randperm(len(train_text), generator=order_generator)
         for start in range(0, len(order), config.batch_size):
             indices = order[start : start + config.batch_size]
-            batch = {name: tensor[indices].to(device) for name, tensor in train_encoding.items()}
+            batch = batch_of(train_encoding, indices.tolist())
             batch["labels"] = labels[indices].to(device)
             optimizer.zero_grad(set_to_none=True)
             output = model(**batch)
@@ -268,16 +267,13 @@ def run_transformer_candidate(
             output.loss.backward()
             optimizer.step()
 
-    logits: list[np.ndarray[Any, Any]] = []
+    raw = np.empty((len(predict_text), output_count), dtype=np.float32)
     model.eval()
     with torch.inference_mode():
-        for start in range(0, len(predict_text), config.batch_size):
-            stop = start + config.batch_size
-            batch = {
-                name: tensor[start:stop].to(device) for name, tensor in predict_encoding.items()
-            }
-            logits.append(model(**batch).logits.cpu().numpy())
-    raw = np.concatenate(logits, axis=0)
+        for rows in batches_by_length(
+            [len(tokens) for tokens in predict_encoding["input_ids"]], config.batch_size
+        ):
+            raw[rows] = model(**batch_of(predict_encoding, rows)).logits.float().cpu().numpy()
     columns = prediction_columns(spec.metric_id, spec.target_columns, spec.class_labels)
     if spec.problem_type.task is TaskKind.CLASSIFICATION:
         shifted = raw - raw.max(axis=1, keepdims=True)
@@ -302,6 +298,25 @@ def run_transformer_candidate(
             "max_length": config.max_length,
         },
     )
+
+
+def batches_by_length(lengths: Sequence[int], batch_size: int) -> list[list[int]]:
+    """Group row positions into batches of texts with similar token counts.
+
+    Args:
+        lengths: Token count of each text, in row order.
+        batch_size: Most rows one batch holds.
+
+    Returns:
+        Batches that together hold every row position once, longest texts
+        first, so the first batch is the one that needs the most memory.
+
+    A batch is padded to its longest text. Batching rows in table order pads
+    most texts to the length of an unrelated long one; batching by length pads
+    each text only to the length of its neighbors.
+    """
+    ordered = sorted(range(len(lengths)), key=lambda row: (-lengths[row], row))
+    return [ordered[start : start + batch_size] for start in range(0, len(ordered), batch_size)]
 
 
 def _classification_frame(

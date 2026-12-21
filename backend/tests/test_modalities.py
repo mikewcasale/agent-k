@@ -17,7 +17,7 @@ import numpy as np
 import pandas as pd
 import pytest
 from PIL import Image
-from sklearn.datasets import load_digits
+from sklearn.datasets import load_digits, load_wine
 
 from agent_k.datasets import DatasetManifest, ProblemType, discover_dataset
 from agent_k.evaluator import (
@@ -27,7 +27,7 @@ from agent_k.evaluator import (
     evaluate_candidate,
 )
 from agent_k.metrics import MetricId
-from agent_k.text import run_candidate as run_text_candidate
+from agent_k.text import batches_by_length, run_candidate as run_text_candidate
 from agent_k.vision import run_candidate as run_vision_candidate
 
 __all__ = ()
@@ -362,3 +362,19 @@ def test_transformer_executes_offline_when_assets_are_available(tmp_path: Path) 
     result = run_text_candidate(spec, input_root, tmp_path / "out-transformer")
 
     assert result.row_count == 128
+
+
+def test_length_batches_hold_every_row_once_beside_texts_of_similar_length() -> None:
+    lengths = [len(line.split()) for line in load_wine().DESCR.splitlines()]
+
+    batches = batches_by_length(lengths, 8)
+
+    table_order = [lengths[start : start + 8] for start in range(0, len(lengths), 8)]
+    grouped = [[lengths[row] for row in batch] for batch in batches]
+    assert sorted(row for batch in batches for row in batch) == list(range(len(lengths)))
+    assert all(len(batch) == 8 for batch in batches[:-1])
+    assert max(grouped[0]) == max(lengths)
+    # Padding is the gap between each text and the longest text in its batch.
+    assert sum(max(batch) * len(batch) for batch in grouped) < 0.6 * sum(
+        max(batch) * len(batch) for batch in table_order
+    )

@@ -10,7 +10,7 @@ import os
 import time
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Final, Literal
+from typing import Any, Literal
 
 import numpy as np
 import pandas as pd
@@ -36,29 +36,6 @@ __all__ = (
     "run_candidate",
     "run_tfidf_candidate",
     "run_transformer_candidate",
-)
-
-_TFIDF_PARAMETERS: Final[frozenset[str]] = frozenset(
-    {
-        "alpha",
-        "c",
-        "class_weight",
-        "max_features",
-        "max_iter",
-        "min_df",
-        "ngram_max",
-    }
-)
-_TRANSFORMER_PARAMETERS: Final[frozenset[str]] = frozenset(
-    {
-        "batch_size",
-        "cpu_threads",
-        "device_policy",
-        "epochs",
-        "learning_rate",
-        "max_length",
-        "weight_decay",
-    }
 )
 
 
@@ -128,7 +105,7 @@ def run_tfidf_candidate(
 ) -> CandidateResult:
     """Fit a word n-gram TF-IDF representation and a regularized linear model."""
     started = time.monotonic()
-    _validate_text_spec(spec, _TFIDF_PARAMETERS)
+    _validate_text_spec(spec, _TfidfConfig)
     config = _TfidfConfig.model_validate(spec.hyperparameters)
     bundle = load_candidate_dataset(spec, input_root)
     assert spec.text_column is not None
@@ -195,7 +172,7 @@ def run_transformer_candidate(
 ) -> CandidateResult:
     """Fine-tune a locally mounted Hugging Face sequence model without network access."""
     started = time.monotonic()
-    _validate_text_spec(spec, _TRANSFORMER_PARAMETERS)
+    _validate_text_spec(spec, _TransformerConfig)
     config = _TransformerConfig.model_validate(spec.hyperparameters)
     bundle = load_candidate_dataset(spec, input_root)
     model_relative = spec.offline_assets.get("transformer_model")
@@ -347,12 +324,12 @@ def _transformer_labels(spec: CandidateSpec, target: pd.Series) -> torch.Tensor:
     return torch.from_numpy(labels.map(encoding).to_numpy(dtype=np.int64))
 
 
-def _validate_text_spec(spec: CandidateSpec, allowed: frozenset[str]) -> None:
+def _validate_text_spec(spec: CandidateSpec, config: type[BaseModel]) -> None:
     if spec.text_column is None:
         raise ValueError("text candidates require text_column")
     if len(spec.target_columns) != 1:
         raise ValueError("text candidates require exactly one target")
-    unknown = set(spec.hyperparameters) - allowed
+    unknown = set(spec.hyperparameters) - set(config.model_fields)
     if unknown:
         raise ValueError(f"unsupported text hyperparameters: {sorted(unknown)}")
 

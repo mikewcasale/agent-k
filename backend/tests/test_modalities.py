@@ -378,3 +378,20 @@ def test_length_batches_hold_every_row_once_beside_texts_of_similar_length() -> 
     assert sum(max(batch) * len(batch) for batch in grouped) < 0.6 * sum(
         max(batch) * len(batch) for batch in table_order
     )
+
+
+def test_resnet18_rejects_a_hyperparameter_its_configuration_does_not_declare(
+    tmp_path: Path,
+) -> None:
+    input_root = tmp_path / "digit-unknown"
+    manifest = _write_image_data(input_root, metric_id=MetricId.ACCURACY.value)
+    spec = build_submission_spec(
+        manifest,
+        candidate_id="resnet-unknown",
+        engine=CandidateEngine.RESNET18,
+        metric_id=MetricId.ACCURACY,
+        hyperparameters={"epochs": 1, "momentum": 0.9},
+    )
+
+    with pytest.raises(ValueError, match=r"unsupported ResNet18 hyperparameters: \['momentum'\]"):
+        run_vision_candidate(spec, input_root, tmp_path / "out-unknown")

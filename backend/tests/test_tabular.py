@@ -990,3 +990,79 @@ def test_class_probabilities_fill_sample_columns_named_by_a_shared_prefix(tmp_pa
             input_root,
             tmp_path / "ambiguous.csv",
         )
+
+
+def test_training_rows_without_a_target_are_left_out_of_every_fit(tmp_path: Path) -> None:
+    root = tmp_path / "dataset"
+    root.mkdir()
+    data = load_breast_cancer(as_frame=True).frame
+    data.insert(0, "row_id", range(len(data)))
+    train, held = data.iloc[:450].copy(), data.iloc[450:]
+    # A whole-number column with gaps is read back as floating point.
+    train["target"] = train["target"].astype("Int64")
+    train.loc[train.index[::15], "target"] = pd.NA
+    labeled = int(train["target"].notna().sum())
+    train.to_csv(root / "train.csv", index=False)
+    held.drop(columns="target").to_csv(root / "test.csv", index=False)
+    held[["row_id", "target"]].to_csv(root / "sample_submission.csv", index=False)
+
+    manifest = discover_dataset(root, metric_id="accuracy")
+    splits = materialize_trusted_splits(manifest, root, tmp_path / "inputs", tmp_path / "trusted")
+    validation_root = Path(splits.validation.candidate_input_root)
+    validation = build_candidate_spec(
+        splits.validation,
+        candidate_id="unlabeled-validation",
+        engine=CandidateEngine.LIGHTGBM,
+        metric_id=MetricId.ACCURACY,
+        hyperparameters={"n_estimators": 20},
+    )
+    submission = build_submission_spec(
+        manifest,
+        candidate_id="unlabeled-submission",
+        engine=CandidateEngine.LIGHTGBM,
+        metric_id=MetricId.ACCURACY,
+        hyperparameters={"n_estimators": 20},
+    )
+    scored = evaluate_candidate(
+        EvaluationRequest(
+            candidate_result=run_candidate(validation, validation_root, tmp_path / "validation"),
+            metric_id=MetricId.ACCURACY,
+            prediction_root=str(tmp_path / "validation"),
+            trusted_labels_path=splits.validation.trusted_labels_path,
+            id_columns=manifest.id_columns,
+            target_columns=manifest.target_columns,
+            class_labels=manifest.class_labels,
+        )
+    )
+    run_candidate(submission, root, tmp_path / "final")
+    write_submission(
+        tmp_path / "final" / "predictions.csv",
+        manifest,
+        root,
+        tmp_path / "submission.csv",
+        metric_id=MetricId.ACCURACY,
+    )
+
+    fitted = pd.read_csv(validation_root / "train.csv")
+    acceptance = pd.read_csv(splits.acceptance.trusted_labels_path)
+    written = pd.read_csv(tmp_path / "submission.csv", dtype=str)
+    assert manifest.class_labels == ("0", "1")
+    assert manifest.train.row_count == 450
+    assert f"{450 - labeled} training rows lack a target and are unused" in manifest.discovery_notes
+    assert fitted["target"].notna().all()
+    assert len(fitted) + scored.row_count + len(acceptance) == labeled
+    assert scored.score > 0.9
+    assert set(written["target"]) <= {"0", "1"}
+    assert len(written) == len(held)
+
+
+def test_a_training_table_with_no_target_value_is_rejected(tmp_path: Path) -> None:
+    root = tmp_path / "dataset"
+    root.mkdir()
+    data = load_diabetes(as_frame=True).frame
+    data.insert(0, "row_id", range(len(data)))
+    data.iloc[:350].assign(target=np.nan).to_csv(root / "train.csv", index=False)
+    data.iloc[350:].drop(columns="target").to_csv(root / "test.csv", index=False)
+
+    with pytest.raises(ValueError, match="no row with a value for every target"):
+        discover_dataset(root, metric_id="rmse")

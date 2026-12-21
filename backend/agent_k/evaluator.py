@@ -20,7 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
 from sklearn.model_selection import train_test_split
 
 from .data import DatasetBundle, load_dataset, read_table
-from .datasets import DataAsset, DataModality, DatasetManifest, ProblemType, TaskKind
+from .datasets import DataAsset, DataModality, DatasetManifest, ProblemType, TaskKind, labeled_rows
 from .metrics import (
     MetricDirection,
     MetricId,
@@ -359,7 +359,8 @@ def load_candidate_dataset(spec: CandidateSpec, input_root: Path) -> DatasetBund
         metric_id=spec.metric_id.value,
     )
     bundle = load_dataset(manifest, input_root)
-    if len(bundle.train) != spec.train_row_count or len(bundle.predict) != spec.predict_row_count:
+    train_rows = len(bundle.train) + bundle.unlabeled_rows
+    if train_rows != spec.train_row_count or len(bundle.predict) != spec.predict_row_count:
         raise ValueError("candidate data row counts do not match the signed specification")
     return bundle
 
@@ -380,6 +381,9 @@ def materialize_trusted_splits(
     candidate trains on all non-acceptance rows, including validation rows,
     but neither candidate input contains its own holdout labels.
 
+    Training rows that lack a target are in no partition, because they can be
+    neither fitted nor scored.
+
     Rows of a class with fewer than three rows cannot be stratified across
     training and two holdouts. They are kept in both training partitions, so
     every candidate still sees every class, and neither holdout scores them.
@@ -391,9 +395,10 @@ def materialize_trusted_splits(
     if validation_fraction + acceptance_fraction >= 1.0:
         raise ValueError("validation and acceptance fractions must sum to less than one")
     _validate_separate_roots(candidate_root, trusted_root)
-    source = read_table(
+    table = read_table(
         _safe_artifact_path(dataset_root, manifest.train.path), text_columns=manifest.id_columns
     )
+    source = labeled_rows(table, manifest.target_columns)
     row_indices = np.arange(len(source))
     stratify = _stratification_values(source, manifest)
     retained = np.empty(0, dtype=row_indices.dtype)
@@ -419,11 +424,14 @@ def materialize_trusted_splits(
     )
     fit = np.concatenate((fit, retained))
     development = np.concatenate((development, retained))
-    notes = (
-        (f"{len(retained)} rows of classes with fewer than three rows are kept in training",)
-        if len(retained)
-        else ()
-    )
+    notes: tuple[str, ...] = ()
+    if len(source) != len(table):
+        notes = (f"{len(table) - len(source)} training rows lack a target and are unused",)
+    if len(retained):
+        notes = (
+            *notes,
+            f"{len(retained)} rows of classes with fewer than three rows are kept in training",
+        )
     candidate_root.mkdir(parents=True, exist_ok=True)
     trusted_root.mkdir(parents=True, exist_ok=True)
     validation_split = _materialize_split(

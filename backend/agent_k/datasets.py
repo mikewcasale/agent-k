@@ -9,6 +9,7 @@ from __future__ import annotations as _annotations
 import hashlib
 import math
 import re
+from collections.abc import Sequence
 from enum import StrEnum
 from pathlib import Path
 from typing import Final, Self
@@ -25,6 +26,7 @@ __all__ = (
     "ProblemType",
     "TaskKind",
     "discover_dataset",
+    "labeled_rows",
 )
 
 _TABLE_SUFFIXES: Final[frozenset[str]] = frozenset({".csv", ".parquet"})
@@ -36,6 +38,9 @@ _PREDICT_NAMES: Final[tuple[str, ...]] = ("test", "testing", "predict", "inferen
 _SAMPLE_NAMES: Final[tuple[str, ...]] = ("sample_submission", "submission", "sample")
 _WORD_START: Final[re.Pattern[str]] = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 """Position inside a camel-case name where a lowercase letter or digit meets a capital."""
+
+_EXACT_INTEGER_LIMIT: Final[float] = 2.0**53
+"""Magnitude below which every whole number is exactly representable as a float."""
 
 _ID_NAMES: Final[frozenset[str]] = frozenset(
     {"id", "index", "row_id", "image_id", "text_id", "record_id", "sample_id"}
@@ -181,11 +186,14 @@ def discover_dataset(root: Path, *, metric_id: str | None = None) -> DatasetMani
         return _discover_image_directories(dataset_root, metric_id=metric_id)
 
     frames, train_path, predict_path, sample_path = _load_role_tables(table_paths)
-    train = frames[train_path]
+    table = frames[train_path]
     predict = frames[predict_path]
     sample = frames[sample_path] if sample_path is not None else None
 
-    target_columns = _infer_targets(train, predict, sample)
+    target_columns = _infer_targets(table, predict, sample)
+    train = labeled_rows(table, target_columns)
+    if train.empty:
+        raise ValueError("training data has no row with a value for every target")
     id_columns = _infer_ids(train, predict, sample, target_columns)
     feature_columns = tuple(
         column for column in predict.columns if column not in {*id_columns, *target_columns}
@@ -212,14 +220,16 @@ def discover_dataset(root: Path, *, metric_id: str | None = None) -> DatasetMani
         _class_labels(train.loc[:, list(target_columns)]) if task is TaskKind.CLASSIFICATION else ()
     )
     problem_type = ProblemType.from_parts(modality, task)
-    notes = (
+    notes: tuple[str, ...] = (
         f"inferred train table from {train_path.name}",
         f"inferred prediction table from {predict_path.name}",
         f"inferred {problem_type.value} from data values",
     )
+    if len(train) != len(table):
+        notes = (*notes, f"{len(table) - len(train)} training rows lack a target and are unused")
     return DatasetManifest(
         problem_type=problem_type,
-        train=_asset(dataset_root, train_path, train),
+        train=_asset(dataset_root, train_path, table),
         predict=_asset(dataset_root, predict_path, predict),
         sample_submission=(
             _asset(dataset_root, sample_path, sample)
@@ -237,6 +247,38 @@ def discover_dataset(root: Path, *, metric_id: str | None = None) -> DatasetMani
         metric_id=metric_id,
         discovery_notes=notes,
     )
+
+
+def labeled_rows(frame: pd.DataFrame, target_columns: Sequence[str]) -> pd.DataFrame:
+    """Return the training rows that have a value for every target.
+
+    Args:
+        frame: Training table as read from the competition's file.
+        target_columns: Columns a row must have a value in to be trained on.
+
+    Returns:
+        The same frame when no target value is missing. Otherwise a new frame
+        without the rows that lack one, numbered from zero.
+
+    A row without a target cannot be fitted or scored. A column of whole numbers
+    with a missing entry is read as floating point, which would spell the class
+    ``1`` as ``1.0``, so such a target column is integer again once the
+    incomplete rows are gone.
+    """
+    targets = list(target_columns)
+    incomplete = frame.loc[:, targets].isna().any(axis=1)
+    if not incomplete.any():
+        return frame
+    labeled = frame.loc[~incomplete].reset_index(drop=True)
+    for column in targets:
+        values = labeled[column]
+        if (
+            pd.api.types.is_float_dtype(values)
+            and bool((values % 1 == 0).all())
+            and bool((values.abs() < _EXACT_INTEGER_LIMIT).all())
+        ):
+            labeled[column] = values.astype("int64")
+    return labeled
 
 
 def _read_table(path: Path) -> pd.DataFrame:

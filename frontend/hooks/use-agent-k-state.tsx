@@ -114,6 +114,13 @@ const PHASE_TASKS: Record<MissionPhase, TaskTemplate[]> = {
   ],
   research: [
     {
+      id: "research-competition",
+      name: "Read competition pages",
+      description: "Read the host's task, scoring, data, and rules pages.",
+      agent: "scientist",
+      toolsRequired: ["kaggle_mcp"],
+    },
+    {
       id: "research-leaderboard",
       name: "Analyze leaderboard",
       description: "Review leaderboard trends and metric behavior.",

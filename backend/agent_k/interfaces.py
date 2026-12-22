@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Protocol, runtime_checkable
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
-    from .models import Competition, LeaderboardEntry, Submission
+    from .models import Competition, CompetitionPage, LeaderboardEntry, Submission
 
 __all__ = ("PlatformAdapter",)
 
@@ -100,6 +100,18 @@ class PlatformAdapter(Protocol):
 
         Returns:
             List of leaderboard entries sorted by rank.
+        """
+        ...
+
+    @abstractmethod
+    async def get_competition_pages(self, competition_id: str) -> list[CompetitionPage]:
+        """Read the pages the host wrote to describe a competition.
+
+        Args:
+            competition_id: Target competition.
+
+        Returns:
+            Published pages as plain text, in the platform's order.
         """
         ...
 

@@ -15,6 +15,7 @@ import zipfile
 from collections.abc import AsyncIterator, Generator
 from dataclasses import dataclass, field
 from datetime import datetime
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Annotated, Any, Final, Literal, Self
 from urllib.parse import quote, urlparse
@@ -41,12 +42,20 @@ from .exceptions import (
     RateLimitError,
     SubmissionError,
 )
-from .models import Competition, CompetitionType, EvaluationMetric, LeaderboardEntry, Submission
+from .models import (
+    Competition,
+    CompetitionPage,
+    CompetitionType,
+    EvaluationMetric,
+    LeaderboardEntry,
+    Submission,
+)
 
 __all__ = (
     "KaggleAdapter",
     "KaggleAuth",
     "KaggleSettings",
+    "page_text",
     "parse_metric",
     "validate_slug",
 )
@@ -55,6 +64,15 @@ _TITLE_LIMIT: Final[int] = 500
 _DESCRIPTION_LIMIT: Final[int] = 10_000
 _RETRYABLE_STATUSES: Final[frozenset[int]] = frozenset({429, 500, 502, 503, 504})
 _MAX_FILE_PAGES: Final[int] = 50
+_PAGE_TEXT_LIMIT: Final[int] = 50_000
+_BLOCK_TAGS: Final[frozenset[str]] = frozenset(
+    {"br", "div", "h1", "h2", "h3", "h4", "h5", "h6", "li", "p", "pre", "table", "tr"}
+)
+"""Tags that end a line of page text."""
+
+_UNREAD_TAGS: Final[frozenset[str]] = frozenset({"script", "style"})
+"""Tags whose content is code for a browser, not text for a reader."""
+
 _LISTING: Final[TypeAdapter[list[dict[str, Any]]]] = TypeAdapter(list[dict[str, Any]])
 _METRIC_ALIASES: Final[dict[str, EvaluationMetric]] = {
     "accuracy": EvaluationMetric.ACCURACY,
@@ -190,6 +208,42 @@ class _FileListing(BaseModel):
     next_page_token: str | None = Field(
         default=None, validation_alias=AliasChoices("nextPageToken", "next_page_token")
     )
+
+
+class _PagePayload(BaseModel):
+    model_config = ConfigDict(extra="ignore", alias_generator=to_camel, populate_by_name=True)
+    name: str = Field(min_length=1)
+    content: str = ""
+    post_title: str | None = None
+    is_published: bool | None = None
+
+
+class _PageText(HTMLParser):
+    """Collect the text a reader sees in a page, one line per block element."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.parts: list[str] = []
+        self._unread = 0
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        """Start a new line at a block element and stop reading inside code for a browser."""
+        if tag in _UNREAD_TAGS:
+            self._unread += 1
+        if tag in _BLOCK_TAGS:
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        """End the line a block element holds and resume reading after browser code."""
+        if tag in _UNREAD_TAGS and self._unread:
+            self._unread -= 1
+        if tag in _BLOCK_TAGS:
+            self.parts.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        """Keep text that is outside browser code."""
+        if not self._unread:
+            self.parts.append(data)
 
 
 class _UploadPayload(BaseModel):
@@ -401,6 +455,42 @@ class KaggleAdapter:
                 # Teams without a parseable public score are omitted, never estimated.
                 continue
         return entries
+
+    async def get_competition_pages(self, competition_id: str) -> list[CompetitionPage]:
+        """Read the pages the host wrote to describe a competition.
+
+        Args:
+            competition_id: Competition slug or canonical Kaggle competition URL.
+
+        Returns:
+            Each published page that holds text, as plain text in Kaggle's order.
+            These are the tabs a competitor reads: the description, how
+            predictions are scored, what the data files hold, and the rules.
+
+        Raises:
+            CompetitionNotFoundError: Kaggle knows no competition by that slug.
+            httpx.HTTPError: The request fails.
+
+        A page that cannot be parsed or is marked unpublished is left out.
+        """
+        slug = validate_slug(competition_id)
+        response = await self._request("GET", f"/competitions/{slug}/pages")
+        if response.status_code == 404:
+            raise CompetitionNotFoundError(slug)
+        response.raise_for_status()
+        pages: list[CompetitionPage] = []
+        for raw in _listing_items(response, "pages"):
+            try:
+                payload = _PagePayload.model_validate(raw)
+            except ValidationError:
+                continue
+            text = page_text(payload.content)
+            if payload.is_published is False or not text:
+                continue
+            pages.append(
+                CompetitionPage(name=payload.name, title=payload.post_title or None, text=text)
+            )
+        return pages
 
     async def download_data(self, competition_id: str, destination: str) -> list[str]:
         """Download files beneath a private destination using atomic replacement."""
@@ -707,6 +797,24 @@ def _parse_file_listing(body: object) -> _FileListing:
         The listed files and, when more pages exist, the token for the next one.
     """
     return _FileListing.model_validate({"files": body} if isinstance(body, list) else body)
+
+
+def page_text(content: str) -> str:
+    """Reduce a competition page to the text a reader sees.
+
+    Args:
+        content: Page body as Kaggle stores it, in HTML or Markdown.
+
+    Returns:
+        The text without markup, scripts, or styles, one line per block
+        element, with runs of spaces and blank lines collapsed, cut at a
+        fixed length. Markdown has no tags to remove and passes through.
+    """
+    reader = _PageText()
+    reader.feed(content)
+    reader.close()
+    lines = (" ".join(line.split()) for line in "".join(reader.parts).splitlines())
+    return "\n".join(line for line in lines if line)[:_PAGE_TEXT_LIMIT]
 
 
 def _retry_delay(response: httpx.Response, attempt: int) -> float:

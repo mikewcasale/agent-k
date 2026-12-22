@@ -16,9 +16,11 @@ from agent_k.kaggle import (
     KaggleAuth,
     KaggleSettings,
     _CompetitionPayload,
+    _PagePayload,
     _parse_competition,
     _parse_file_listing,
     _SubmissionPayload,
+    page_text,
     parse_metric,
     validate_slug,
 )
@@ -271,3 +273,37 @@ def test_only_competitions_that_take_a_prediction_file_are_discoverable(
 
     assert payload.accepts_file_submissions is accepted
     assert _parse_competition(payload).accepts_file_submissions is accepted
+
+
+def test_competition_pages_are_reduced_to_the_text_a_reader_sees() -> None:
+    page = _PagePayload.model_validate(
+        {
+            "name": "evaluation",
+            "postTitle": "Evaluation",
+            "isPublished": True,
+            "mimeType": "text/html",
+            "content": (
+                "<h2>Metric</h2><p>Submissions are scored on the <b>root mean squared "
+                "error</b> between the predicted &amp; observed value.</p>"
+                "<script>track('view')</script><style>p { color: red }</style>"
+                "<ul><li>id</li><li>target</li></ul>"
+            ),
+        }
+    )
+
+    assert page.name == "evaluation" and page.post_title == "Evaluation" and page.is_published
+    assert page_text(page.content) == (
+        "Metric\n"
+        "Submissions are scored on the root mean squared error between the predicted & "
+        "observed value.\n"
+        "id\n"
+        "target"
+    )
+    # Markdown has no markup to remove; only its spacing is collapsed.
+    assert page_text("## Files\n\n\n- train.csv   the training set\n") == (
+        "## Files\n- train.csv the training set"
+    )
+    assert page_text("<div>  </div>") == ""
+    assert len(page_text("word " * 20_000)) == 50_000
+    with pytest.raises(ValidationError):
+        _PagePayload.model_validate({"content": "<p>unnamed</p>"})

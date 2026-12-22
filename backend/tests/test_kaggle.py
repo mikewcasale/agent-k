@@ -19,6 +19,7 @@ from agent_k.kaggle import (
     _PagePayload,
     _parse_competition,
     _parse_file_listing,
+    _SubmissionListing,
     _SubmissionPayload,
     page_text,
     parse_metric,
@@ -307,3 +308,17 @@ def test_competition_pages_are_reduced_to_the_text_a_reader_sees() -> None:
     assert len(page_text("word " * 20_000)) == 50_000
     with pytest.raises(ValidationError):
         _PagePayload.model_validate({"content": "<p>unnamed</p>"})
+
+
+def test_submission_listings_expose_the_next_page_token_in_either_shape() -> None:
+    paged = _SubmissionListing.model_validate(
+        {"submissions": [{"ref": 7}, {"ref": 8}], "nextPageToken": "abc"}
+    )
+    snake = _SubmissionListing.model_validate({"submissions": [], "next_page_token": "abc"})
+    last = _SubmissionListing.model_validate({"submissions": [{"ref": 9}]})
+
+    assert [item["ref"] for item in paged.submissions] == [7, 8]
+    assert paged.next_page_token == snake.next_page_token == "abc"
+    assert last.next_page_token is None
+    with pytest.raises(ValidationError):
+        _SubmissionListing.model_validate({"submissions": "none", "nextPageToken": "abc"})

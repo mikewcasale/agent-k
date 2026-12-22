@@ -291,6 +291,14 @@ class _SubmissionPayload(BaseModel):
         return "pending"
 
 
+class _SubmissionListing(BaseModel):
+    """One page of a submission listing, in either shape Kaggle has returned."""
+
+    model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True, extra="ignore")
+    submissions: list[dict[str, Any]] = Field(default_factory=list)
+    next_page_token: str | None = None
+
+
 class _LeaderboardRow(BaseModel):
     model_config = ConfigDict(extra="ignore", str_strip_whitespace=True)
     rank: int = Field(ge=1, validation_alias="Rank")
@@ -632,7 +640,10 @@ class KaggleAdapter:
             )
             response.raise_for_status()
             body = response.json()
-            for raw in _listing_items(response, "submissions"):
+            listing = _SubmissionListing.model_validate(
+                {"submissions": body} if isinstance(body, list) else body
+            )
+            for raw in listing.submissions:
                 try:
                     item = _SubmissionPayload.model_validate(raw)
                 except ValidationError:
@@ -648,7 +659,7 @@ class KaggleAdapter:
                     private_score=item.private_score,
                     error_message=item.error_description,
                 )
-            token = body.get("nextPageToken") if isinstance(body, dict) else None
+            token = listing.next_page_token
             if not token:
                 break
         raise SubmissionError(slug, "Submission receipt not found", submission_id=submission_id)

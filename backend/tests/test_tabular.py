@@ -14,7 +14,7 @@ from typing import cast
 import numpy as np
 import pandas as pd
 import pytest
-from sklearn.datasets import load_breast_cancer, load_diabetes, load_wine
+from sklearn.datasets import load_breast_cancer, load_diabetes, load_digits, load_wine
 
 from agent_k.datasets import DatasetManifest, discover_dataset
 from agent_k.evaluator import (
@@ -22,6 +22,7 @@ from agent_k.evaluator import (
     EvaluationRequest,
     build_candidate_spec,
     build_submission_spec,
+    check_submission_template,
     evaluate_candidate,
     materialize_trusted_splits,
     write_submission,
@@ -1066,3 +1067,90 @@ def test_a_training_table_with_no_target_value_is_rejected(tmp_path: Path) -> No
 
     with pytest.raises(ValueError, match="no row with a value for every target"):
         discover_dataset(root, metric_id="rmse")
+
+
+def test_rows_numbered_only_by_the_sample_submission_are_scored_and_submitted_in_order(
+    tmp_path: Path,
+) -> None:
+    # The layout of Kaggle's Digit Recognizer: no identifier in either table, a
+    # sample that counts the test rows from one, and a target spelled differently.
+    root = tmp_path / "dataset"
+    root.mkdir()
+    digits = load_digits(as_frame=True).frame.rename(columns={"target": "label"})
+    train, held = digits.iloc[:1400], digits.iloc[1400:]
+    train.to_csv(root / "train.csv", index=False)
+    held.drop(columns="label").to_csv(root / "test.csv", index=False)
+    sample = pd.DataFrame({"ImageId": range(1, len(held) + 1), "Label": 0})
+    sample.to_csv(root / "sample_submission.csv", index=False)
+
+    manifest = discover_dataset(root, metric_id="accuracy")
+    check_submission_template(manifest, metric_id=MetricId.ACCURACY)
+    splits = materialize_trusted_splits(manifest, root, tmp_path / "inputs", tmp_path / "trusted")
+    validation_root = Path(splits.validation.candidate_input_root)
+    validation = build_candidate_spec(
+        splits.validation,
+        candidate_id="numbered-validation",
+        engine=CandidateEngine.LIGHTGBM,
+        metric_id=MetricId.ACCURACY,
+        hyperparameters={"n_estimators": 30},
+    )
+    scored = evaluate_candidate(
+        EvaluationRequest(
+            candidate_result=run_candidate(validation, validation_root, tmp_path / "validation"),
+            metric_id=MetricId.ACCURACY,
+            prediction_root=str(tmp_path / "validation"),
+            trusted_labels_path=splits.validation.trusted_labels_path,
+            id_columns=manifest.id_columns,
+            target_columns=manifest.target_columns,
+            class_labels=manifest.class_labels,
+        )
+    )
+    submission = build_submission_spec(
+        manifest,
+        candidate_id="numbered-submission",
+        engine=CandidateEngine.LIGHTGBM,
+        metric_id=MetricId.ACCURACY,
+        hyperparameters={"n_estimators": 30},
+    )
+    run_candidate(submission, root, tmp_path / "final")
+    write_submission(
+        tmp_path / "final" / "predictions.csv",
+        manifest,
+        root,
+        tmp_path / "submission.csv",
+        metric_id=MetricId.ACCURACY,
+    )
+
+    assert manifest.id_columns == ("ImageId",) and manifest.row_identifier_start == 1
+    assert manifest.target_columns == ("label",) and len(manifest.feature_columns) == 64
+    assert splits.validation.manifest.row_identifier_start is None
+    assert "ImageId" in pd.read_csv(validation_root / "train.csv").columns
+    assert scored.score > 0.9
+    written = pd.read_csv(tmp_path / "submission.csv")
+    assert list(written.columns) == ["ImageId", "Label"]
+    assert written["ImageId"].tolist() == sample["ImageId"].tolist()
+    # Row k of the submission answers row k of the test table, or accuracy would be chance.
+    assert (written["Label"].to_numpy() == held["label"].to_numpy()).mean() > 0.8
+
+
+@pytest.mark.parametrize("numbers", ["shuffled", "from_two", "text"])
+def test_a_sample_that_does_not_count_the_prediction_rows_identifies_nothing(
+    tmp_path: Path, numbers: str
+) -> None:
+    root = tmp_path / "dataset"
+    root.mkdir()
+    digits = load_digits(as_frame=True).frame.rename(columns={"target": "label"})
+    train, held = digits.iloc[:1400], digits.iloc[1400:]
+    train.to_csv(root / "train.csv", index=False)
+    held.drop(columns="label").to_csv(root / "test.csv", index=False)
+    identifiers: list[object] = {
+        "shuffled": list(range(len(held), 0, -1)),
+        "from_two": list(range(2, len(held) + 2)),
+        "text": [f"image-{index}" for index in range(len(held))],
+    }[numbers]
+    pd.DataFrame({"ImageId": identifiers, "Label": 0}).to_csv(
+        root / "sample_submission.csv", index=False
+    )
+
+    with pytest.raises(ValueError, match="could not infer a stable ID column"):
+        discover_dataset(root, metric_id="accuracy")

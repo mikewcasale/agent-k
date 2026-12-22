@@ -12,8 +12,9 @@ import re
 from collections.abc import Sequence
 from enum import StrEnum
 from pathlib import Path
-from typing import Final, Self
+from typing import Final, Literal, Self
 
+import numpy as np
 import pandas as pd
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -134,6 +135,13 @@ class DatasetManifest(BaseModel):
     class_labels: tuple[str, ...] = ()
     metric_id: str | None = None
     discovery_notes: tuple[str, ...] = ()
+    row_identifier_start: Literal[0, 1] | None = None
+    """Number of the first row when the tables hold no identifier column.
+
+    The single identifier column then exists only in the sample submission, which
+    numbers its rows in prediction-table order. Each table is given that column
+    when it is loaded, counting from this number.
+    """
 
     @model_validator(mode="after")
     def validate_contract(self) -> Self:
@@ -156,6 +164,8 @@ class DatasetManifest(BaseModel):
             raise ValueError("text manifests require text_column")
         if self.problem_type.task is TaskKind.CLASSIFICATION and not self.class_labels:
             raise ValueError("classification manifests require class_labels")
+        if self.row_identifier_start is not None and len(self.id_columns) != 1:
+            raise ValueError("numbered rows are identified by exactly one column")
         return self
 
 
@@ -194,7 +204,13 @@ def discover_dataset(root: Path, *, metric_id: str | None = None) -> DatasetMani
     train = labeled_rows(table, target_columns)
     if train.empty:
         raise ValueError("training data has no row with a value for every target")
-    id_columns = _infer_ids(train, predict, sample, target_columns)
+    numbering = _row_numbering(train, predict, sample, target_columns)
+    row_identifier_start: Literal[0, 1] | None = None
+    id_columns: tuple[str, ...]
+    if numbering is not None:
+        id_columns, row_identifier_start = (numbering[0],), numbering[1]
+    else:
+        id_columns = _infer_ids(train, predict, sample, target_columns)
     assigned = {*id_columns, *target_columns}
     feature_columns = tuple(
         column for column in predict.columns if column in train.columns and column not in assigned
@@ -229,6 +245,12 @@ def discover_dataset(root: Path, *, metric_id: str | None = None) -> DatasetMani
     )
     if len(train) != len(table):
         notes = (*notes, f"{len(table) - len(train)} training rows lack a target and are unused")
+    if row_identifier_start is not None:
+        notes = (
+            *notes,
+            f"rows are identified by position, as the sample submission numbers them in "
+            f"{id_columns[0]!r} from {row_identifier_start}",
+        )
     if untrained:
         # A model cannot be fitted on a column the training table does not have.
         notes = (
@@ -254,6 +276,7 @@ def discover_dataset(root: Path, *, metric_id: str | None = None) -> DatasetMani
         class_labels=labels,
         metric_id=metric_id,
         discovery_notes=notes,
+        row_identifier_start=row_identifier_start,
     )
 
 
@@ -417,6 +440,50 @@ def _infer_ids(
     if len(unique) == 1:
         return (unique[0],)
     raise ValueError("could not infer a stable ID column")
+
+
+def _row_numbering(
+    train: pd.DataFrame,
+    predict: pd.DataFrame,
+    sample: pd.DataFrame | None,
+    targets: tuple[str, ...],
+) -> tuple[str, Literal[0, 1]] | None:
+    """Recognize a sample submission that numbers rows the tables do not identify.
+
+    Args:
+        train: Labeled training rows.
+        predict: Prediction table.
+        sample: Sample submission, when the competition ships one.
+        targets: Inferred target columns.
+
+    Returns:
+        The sample's identifier column and the number of its first row, or
+        nothing when the tables carry an identifier of their own.
+
+    Some competitions ship training and prediction tables with no identifier
+    and a sample submission whose first column counts the prediction rows. The
+    layout is accepted only when nothing else can be meant: no sample column is
+    in the prediction table, the first one is in neither table and is not a
+    target under another spelling, and it holds one whole number per
+    prediction row, ascending by one from zero or one.
+    """
+    if sample is None or sample.empty or len(sample) != len(predict):
+        return None
+    if any(column in predict.columns for column in sample.columns):
+        return None
+    column = str(sample.columns[0])
+    spelled = {str(name).lower() for name in (*train.columns, *targets)}
+    if column.lower() in spelled:
+        return None
+    values = sample[column]
+    if not pd.api.types.is_integer_dtype(values):
+        return None
+    first = int(values.iloc[0])
+    if first not in (0, 1) or not np.array_equal(
+        values.to_numpy(), np.arange(first, first + len(values))
+    ):
+        return None
+    return column, (0 if first == 0 else 1)
 
 
 def _looks_like_id(column: str) -> bool:

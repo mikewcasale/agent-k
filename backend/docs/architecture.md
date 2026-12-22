@@ -21,7 +21,9 @@ Pydantic Graph defined in `agent_k.lycurgus`:
 2. Research downloads the actual competition files, discovers their structure, and creates trusted
    validation and acceptance splits. A competition whose sample submission is missing, or cannot
    be matched to the prediction rows and columns, is rejected here, before any candidate
-   trains. The research agent is advisory: when its provider or tools
+   trains. When neither table holds an identifier and the sample submission counts the prediction
+   rows from zero or one, rows are identified by their position in each file. A prediction column
+   the training table lacks is not a feature. The research agent is advisory: when its provider or tools
    fail, the mission continues with guidance derived from the training profile and records why.
 3. Prototype evaluates a generic baseline, preferring LightGBM for tabular problems. A
    fold-averaged, early-stopped LightGBM is measured on the same validation rows when the

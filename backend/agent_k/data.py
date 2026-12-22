@@ -18,6 +18,7 @@ from .datasets import DatasetManifest, labeled_rows
 __all__ = (
     "DatasetBundle",
     "load_dataset",
+    "read_identified_table",
     "read_table",
     "resolve_input_path",
 )
@@ -76,8 +77,8 @@ def load_dataset(
     if verify_hashes:
         _verify_hash(train_path, manifest.train.sha256)
         _verify_hash(predict_path, manifest.predict.sha256)
-    table = read_table(train_path, text_columns=manifest.id_columns)
-    predict = read_table(predict_path, text_columns=manifest.id_columns)
+    table = read_identified_table(train_path, manifest)
+    predict = read_identified_table(predict_path, manifest)
     _validate_columns(manifest, table, predict)
     train = labeled_rows(table, manifest.target_columns)
     _validate_ids(manifest, train, predict)
@@ -114,6 +115,36 @@ def read_table(path: Path, *, text_columns: Sequence[str] = ()) -> pd.DataFrame:
     if suffix == ".parquet":
         return pd.read_parquet(path)
     raise ValueError(f"unsupported table format: {suffix}")
+
+
+def read_identified_table(path: Path, manifest: DatasetManifest) -> pd.DataFrame:
+    """Read one of a manifest's tables with its identifier columns present as text.
+
+    Args:
+        path: Training or prediction table the manifest describes.
+        manifest: Dataset contract naming the identifier columns.
+
+    Returns:
+        The table as ``read_table`` returns it. When the manifest identifies
+        rows by position, the identifier column is added first: the row's
+        number in the file, counted from ``row_identifier_start`` and written
+        as text like every other identifier.
+
+    Raises:
+        ValueError: The file already holds the column that positions would fill.
+
+    Rows are numbered as the file lists them, before any are left out, so a
+    prediction row's number is the one the sample submission gives it.
+    """
+    frame = read_table(path, text_columns=manifest.id_columns)
+    if manifest.row_identifier_start is None:
+        return frame
+    column = manifest.id_columns[0]
+    if column in frame.columns:
+        raise ValueError(f"table already holds the positional identifier column: {column}")
+    start = manifest.row_identifier_start
+    frame.insert(0, column, pd.RangeIndex(start, start + len(frame)).astype(str))
+    return frame
 
 
 def resolve_input_path(root: Path, relative_path: str) -> Path:

@@ -12,14 +12,14 @@ import shutil
 import time
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, Final, Self
+from typing import Any, Final, Literal, Self
 
 import numpy as np
 import pandas as pd
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
 from sklearn.model_selection import train_test_split
 
-from .data import DatasetBundle, load_dataset, read_table
+from .data import DatasetBundle, load_dataset, read_identified_table
 from .datasets import DataAsset, DataModality, DatasetManifest, ProblemType, TaskKind, labeled_rows
 from .metrics import (
     MetricDirection,
@@ -108,6 +108,8 @@ class CandidateSpec(BaseModel):
     text_column: str | None = None
     hyperparameters: dict[str, JsonValue] = Field(default_factory=dict)
     offline_assets: dict[str, str] = Field(default_factory=dict)
+    row_identifier_start: Literal[0, 1] | None = None
+    """First row's number when the tables hold no identifier and rows are numbered instead."""
 
     @model_validator(mode="after")
     def validate_engine_and_problem(self) -> Self:
@@ -265,6 +267,7 @@ def build_candidate_spec(
         text_column=manifest.text_column,
         hyperparameters=hyperparameters or {},
         offline_assets=offline_assets or {},
+        row_identifier_start=manifest.row_identifier_start,
     )
 
 
@@ -303,6 +306,7 @@ def build_submission_spec(
         text_column=manifest.text_column,
         hyperparameters=hyperparameters or {},
         offline_assets=offline_assets or {},
+        row_identifier_start=manifest.row_identifier_start,
     )
 
 
@@ -357,6 +361,7 @@ def load_candidate_dataset(spec: CandidateSpec, input_root: Path) -> DatasetBund
         text_column=spec.text_column,
         class_labels=spec.class_labels,
         metric_id=spec.metric_id.value,
+        row_identifier_start=spec.row_identifier_start,
     )
     bundle = load_dataset(manifest, input_root)
     train_rows = len(bundle.train) + bundle.unlabeled_rows
@@ -395,9 +400,7 @@ def materialize_trusted_splits(
     if validation_fraction + acceptance_fraction >= 1.0:
         raise ValueError("validation and acceptance fractions must sum to less than one")
     _validate_separate_roots(candidate_root, trusted_root)
-    table = read_table(
-        _safe_artifact_path(dataset_root, manifest.train.path), text_columns=manifest.id_columns
-    )
+    table = read_identified_table(_safe_artifact_path(dataset_root, manifest.train.path), manifest)
     source = labeled_rows(table, manifest.target_columns)
     row_indices = np.arange(len(source))
     stratify = _stratification_values(source, manifest)

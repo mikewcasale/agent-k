@@ -27,7 +27,7 @@ No custom SSE `event:` field is used, so standard `EventSource.onmessage` contin
 
 Discovery and research agents report each tool call as `tool-start` followed by `tool-result` or
 `tool-error`. The `taskId` is the frontend task the tool serves: `discovery-search`,
-`research-leaderboard`, or `research-techniques`. `params` holds bounded scalar arguments, and
+`research-competition`, `research-leaderboard`, or `research-techniques`. `params` holds bounded scalar arguments, and
 `result` holds a summary (`items` for collections, `message` for notices), never full tool content.
 
 Generation events retain `generation` and add `iteration` and `totalIterations`. Relevant model and

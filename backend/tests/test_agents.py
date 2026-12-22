@@ -95,7 +95,13 @@ from agent_k.mission import (
     summarize_tool_result,
     transformer_challenger_blocker,
 )
-from agent_k.models import Competition, CompetitionType, EvaluationMetric, LeaderboardEntry
+from agent_k.models import (
+    Competition,
+    CompetitionPage,
+    CompetitionType,
+    EvaluationMetric,
+    LeaderboardEntry,
+)
 from agent_k.providers import resolve_model
 from agent_k.sandbox import SandboxLimits
 from agent_k.scientist import (
@@ -105,6 +111,7 @@ from agent_k.scientist import (
     rank_scores,
     scientist_agent,
     scientist_toolset,
+    summarize_pages,
 )
 
 __all__ = ()
@@ -836,6 +843,85 @@ def test_leaderboard_evidence_withholds_competitor_chosen_team_names() -> None:
     assert [(item.rank, item.score) for item in scores] == [(1, 0.9731), (2, 0.9702)]
     assert all(injected not in item.model_dump_json() for item in scores)
     assert summarize_tool_result(scores) == {"items": 2}
+
+
+def test_competition_pages_are_bounded_before_they_reach_the_prompt() -> None:
+    address = "https://www.kaggle.com/competitions/measured-regression"
+    pages = [
+        CompetitionPage(name=f"page-{index}", title=None, text="Scored on RMSE. " * (index * 40))
+        for index in range(1, 11)
+    ]
+
+    excerpts = summarize_pages(pages, source=address)
+
+    assert [item.name for item in excerpts] == [f"page-{index}" for index in range(1, 9)]
+    assert excerpts[0].text == pages[0].text and not excerpts[0].truncated
+    assert len(excerpts[-1].text) == 3000 and excerpts[-1].truncated
+    assert all(item.source == address for item in excerpts)
+    assert summarize_pages(pages[:1])[0].source is None
+    assert summarize_tool_result(excerpts) == {"items": 8}
+
+
+async def test_research_reads_competition_pages_and_continues_without_them() -> None:
+    frame = load_diabetes(as_frame=True).frame
+    profile = profile_training_data(frame, target_columns=("target",), metric_id="rmse")
+    address = "https://www.kaggle.com/competitions/measured-regression"
+    competition = Competition(
+        id="measured-regression",
+        title="Measured regression",
+        competition_type=CompetitionType.PLAYGROUND,
+        metric=EvaluationMetric.RMSE,
+        metric_direction="minimize",
+        deadline=datetime.now(UTC) + timedelta(days=30),
+        url=address,
+    )
+    returned: list[object] = []
+
+    def report(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        results = [
+            part.content
+            for message in messages
+            for part in message.parts
+            if isinstance(part, ToolReturnPart) and part.tool_name == "competition_pages"
+        ]
+        if not results:
+            return ModelResponse(parts=[ToolCallPart("competition_pages", {})])
+        returned.extend(results)
+        finding = {
+            "recommendation": "Fit the logarithm of the target.",
+            "source": address,
+            "validation": "Compare RMSE.",
+        }
+        arguments = {
+            "summary": "Read the evaluation page.",
+            "findings": [finding],
+            "recommendations": ["Test target_transform='log1p'."],
+        }
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, arguments)])
+
+    # Nothing listens on the discard port, so the page request fails at the connection.
+    settings = KaggleSettings(
+        api_token=SecretStr("unused"), base_url="http://127.0.0.1:9/api/v1", max_retries=0
+    )
+    async with httpx.AsyncClient(trust_env=False) as client:
+        adapter = KaggleAdapter(settings, client)
+        unreachable = ScientistDeps(client, adapter, competition, profile)
+        without = await scientist_agent.run(
+            "Research.", model=FunctionModel(report), deps=unreachable
+        )
+        page = CompetitionPage(name="evaluation", title="Evaluation", text="Scored on RMSE.")
+        read = ScientistDeps(
+            client, adapter, competition, profile, pages=summarize_pages([page], source=address)
+        )
+        cited = await scientist_agent.run("Research.", model=FunctionModel(report), deps=read)
+
+    assert returned[0] == "The competition pages are unavailable; rely on the supplied metadata."
+    assert unreachable.pages is None and not unreachable.observed_urls
+    # A page that was never read is not evidence, so the finding citing it is removed.
+    assert without.output.findings == ()
+    assert without.output.recommendations == ("Test target_transform='log1p'.",)
+    assert returned[-1] == read.pages and read.observed_urls == {address}
+    assert [str(item.source) for item in cited.output.findings] == [address]
 
 
 def test_paper_search_arguments_are_bounded_in_the_tool_schema() -> None:

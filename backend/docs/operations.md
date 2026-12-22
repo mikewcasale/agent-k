@@ -295,6 +295,8 @@ record separate evidence for:
   gate recorded in [Acceptance evidence](acceptance.md);
 - real model-provider and Kaggle authentication, competition discovery, download, and a full
   no-submission mission;
+- a competition pages read (`GET /competitions/{slug}/pages`), whose path and response fields
+  follow the published Kaggle SDK and have not been exercised against Kaggle;
 - an explicitly authorized Kaggle submission gate, separate from the no-submission mission;
 - owner-authorized legacy upload/import/resume; inspection alone is not import acceptance.
 

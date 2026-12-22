@@ -18,6 +18,7 @@ from .types import CompetitionId, MetricDirection
 
 __all__ = (
     "Competition",
+    "CompetitionPage",
     "CompetitionType",
     "EvaluationMetric",
     "LeaderboardEntry",
@@ -144,6 +145,15 @@ class Competition(BaseModel):
         """Days until deadline (negative if passed)."""
         delta = self.deadline - datetime.now(UTC)
         return delta.days
+
+
+class CompetitionPage(BaseModel):
+    """One page a competition host wrote, such as its evaluation or data description."""
+
+    model_config = ConfigDict(frozen=True)
+    name: str = Field(..., min_length=1, description="Page identifier assigned by the platform")
+    title: str | None = Field(default=None, description="Heading shown above the page")
+    text: str = Field(..., min_length=1, description="Page content as plain text")
 
 
 class LeaderboardEntry(BaseModel):

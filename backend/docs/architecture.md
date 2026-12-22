@@ -131,7 +131,10 @@ migration interval would split a mission budget into searches that never share a
 Each mutation request carries an explicit timeout, retry count, and output-token budget.
 
 The mutation prompt states the resources one candidate container receives, the hyperparameters the
-starting spec already sets, and the training evidence the baseline reported. Each scored candidate
+starting spec already sets, and the training evidence the baseline reported. For a LightGBM
+candidate it also lists the feature columns that feature engineering receives, each with its pandas
+dtype, distinct count, and share of missing values on training rows, cut short for a wide table. No
+row's values are included. Each scored candidate
 returns its running time against the evaluation limit and its diagnostics to the mutations made
 from it, bounded to a fixed size and labeled as unverified. The directory an evaluation ran in is
 removed once its predictions are scored or the run fails.

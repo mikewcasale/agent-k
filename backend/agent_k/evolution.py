@@ -96,6 +96,8 @@ class EvolutionSettings(BaseModel):
     """Wall-clock budget for the native search; unbounded when unset."""
     baseline_feedback: str | None = None
     """Training evidence the baseline candidate reported; advisory and unverified."""
+    feature_description: str | None = None
+    """Names, types, and aggregates of the feature columns, measured on training rows."""
     phase_seconds: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     """Hard deadline of the phase running the search, which revalidation must also fit."""
 
@@ -228,7 +230,8 @@ def build_system_message(
 
     Returns:
         Instructions naming the measured objective, the resource budget, the
-        accepted hyperparameters, and research recommendations labeled as unverified.
+        accepted hyperparameters, the feature columns, and research
+        recommendations labeled as unverified.
     """
     direction = "higher" if baseline.direction is MetricDirection.MAXIMIZE else "lower"
     sections = [
@@ -247,6 +250,12 @@ def build_system_message(
         "names outside the accepted set fail validation and score as invalid. "
         + hyperparameter_contract(spec.engine, spec.problem_type.modality),
     ]
+    if settings.feature_description:
+        sections.append(
+            "Feature columns passed to engineer_features, with the pandas dtype, distinct "
+            "count, and missing share of each on training rows; the prediction frame has "
+            "the same columns: " + settings.feature_description
+        )
     if spec.hyperparameters:
         sections.append(
             "The spec already sets these hyperparameters, which the baseline score reflects "

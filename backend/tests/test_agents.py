@@ -72,7 +72,7 @@ from agent_k.evolution import (
     verification_order,
 )
 from agent_k.exceptions import RateLimitError
-from agent_k.hints import profile_training_data, summarize_profile
+from agent_k.hints import describe_features, profile_training_data, summarize_profile
 from agent_k.kaggle import KaggleAdapter, KaggleSettings
 from agent_k.lobbyist import CompetitionSummary, _summarize, lobbyist_agent, lobbyist_toolset
 from agent_k.memory import MemoryDeps, memory_toolset
@@ -82,6 +82,7 @@ from agent_k.mission import (
     ArtifactPointer,
     CheckpointPayload,
     MissionState,
+    _feature_description,
     _tool_arguments,
     acceptance_key,
     challenger_affordable,
@@ -546,6 +547,61 @@ def test_evolution_prompt_states_objective_contract_and_labeled_guidance(tmp_pat
     )
     assert 'may override: {"folds":5,"n_estimators":1000}' in seeded
     assert "Baseline training evidence. Ran 12.0 of 600 seconds allowed" in seeded
+    assert "Feature columns" not in seeded
+    described = build_system_message(
+        spec,
+        baseline,
+        EvolutionSettings(
+            model_specs=("devstral:local",),
+            feature_description=describe_features(
+                profile_training_data(frame.iloc[:350]), spec.feature_columns
+            ),
+        ),
+    )
+    assert "Feature columns passed to engineer_features" in described
+    assert "'bmi' (float64, 150 distinct)" in described and "'row_id'" not in described
+
+
+def test_feature_description_names_each_column_within_a_budget(tmp_path: Path) -> None:
+    cancer = load_breast_cancer(as_frame=True).frame
+    features = tuple(column for column in cancer.columns if column != "target")
+    profile = profile_training_data(cancer)
+
+    whole = describe_features(profile, features)
+    short = describe_features(profile, features, max_characters=200)
+
+    assert whole.count(" distinct") == 30 and "more columns" not in whole
+    assert whole.startswith("'mean radius' (float64, 456 distinct); 'mean texture' (float64,")
+    assert "'target'" not in whole and "missing" not in whole
+    listed = short.count(" distinct")
+    assert 0 < listed < 30
+    assert short.endswith(f"and {30 - listed} more columns ({30 - listed} float64)")
+    assert describe_features(profile, ("absent",)) == ""
+    # Real observations: the first eight Titanic passengers, one of whom has no recorded age.
+    passengers = pd.DataFrame(
+        {
+            "Sex": ["male", "female", "female", "female", "male", "male", "male", "male"],
+            "Age": [22.0, 38.0, 26.0, 35.0, 35.0, None, 54.0, 2.0],
+        }
+    )
+    assert describe_features(profile_training_data(passengers), ("Sex", "Age")) == (
+        "'Sex' (object, 2 distinct); 'Age' (float64, 6 distinct, 12.5% missing)"
+    )
+
+    root = tmp_path / "dataset"
+    root.mkdir()
+    cancer.insert(0, "row_id", [f"row-{index}" for index in range(len(cancer))])
+    cancer.iloc[:450].to_csv(root / "train.csv", index=False)
+    cancer.iloc[450:].drop(columns="target").to_csv(root / "test.csv", index=False)
+    cancer.iloc[450:][["row_id", "target"]].to_csv(root / "sample_submission.csv", index=False)
+    splits = materialize_trusted_splits(
+        discover_dataset(root, metric_id="auc"), root, tmp_path / "inputs", tmp_path / "trusted"
+    )
+
+    split_description = _feature_description(splits.validation)
+
+    assert split_description is not None and split_description.count(" distinct") == 30
+    assert "'row_id'" not in split_description and "'target'" not in split_description
 
 
 def test_training_feedback_states_runtime_and_bounds_candidate_diagnostics() -> None:

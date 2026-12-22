@@ -49,6 +49,7 @@ from .evaluator import (
     CandidateSpec,
     CandidateStatus,
     EvaluationResult,
+    PreparedSplit,
     PreparedSplitSet,
     build_candidate_spec,
     build_submission_spec,
@@ -70,7 +71,7 @@ from .evolution import (
     write_seed_program,
 )
 from .exceptions import RateLimitError
-from .hints import TargetProfile, profile_training_data, summarize_profile
+from .hints import TargetProfile, describe_features, profile_training_data, summarize_profile
 from .kaggle import KaggleAdapter, KaggleSettings
 from .lobbyist import LobbyistDeps, lobbyist_agent, search_candidates
 from .metrics import MetricDirection, MetricId
@@ -443,6 +444,10 @@ class MissionContext:
 
         context = self._evaluation_context(state, state.baseline_spec)
         evaluation_seconds = math.ceil(context.limits.wall_seconds)
+        feature_description = None
+        if state.baseline_spec.engine is CandidateEngine.LIGHTGBM:
+            # Only LightGBM candidates take feature engineering, which needs the columns.
+            feature_description = await asyncio.to_thread(_feature_description, context.split)
         settings = EvolutionSettings(
             iterations=state.criteria.max_evolution_rounds,
             minimum_iterations=state.criteria.min_evolution_iterations,
@@ -450,6 +455,7 @@ class MissionContext:
             model_specs=state.criteria.evolution_models or (self.settings.model,),
             guidance=_evolution_guidance(state),
             baseline_feedback=state.baseline_feedback,
+            feature_description=feature_description,
             parallel_evaluations=self.settings.evaluation_parallelism,
             evaluation_timeout_seconds=evaluation_seconds,
             request_timeout_seconds=self.settings.agent_request_timeout_seconds,
@@ -1784,6 +1790,15 @@ def _dataset(state: MissionState) -> tuple[DatasetManifest, PreparedSplitSet]:
     if state.manifest is None or state.splits is None:
         raise ValueError("Mission has no discovered dataset and trusted splits")
     return state.manifest, state.splits
+
+
+def _feature_description(split: PreparedSplit) -> str | None:
+    """Describe the features of a split's training table, or nothing when it has none."""
+    manifest = split.manifest
+    training = read_table(
+        Path(split.candidate_input_root) / manifest.train.path, text_columns=manifest.id_columns
+    )
+    return describe_features(profile_training_data(training), manifest.feature_columns) or None
 
 
 def _evolution_guidance(state: MissionState) -> tuple[str, ...]:

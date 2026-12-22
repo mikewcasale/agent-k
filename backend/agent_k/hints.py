@@ -19,6 +19,7 @@ __all__ = (
     "ColumnProfile",
     "DatasetProfile",
     "TargetProfile",
+    "describe_features",
     "profile_training_data",
     "summarize_profile",
 )
@@ -32,6 +33,8 @@ _DISTINCT_TEXT_FRACTION: Final[float] = 0.5
 _DISTINCT_TEXT_ROWS: Final[int] = 20
 _NAMED_COLUMNS: Final[int] = 3
 _NAME_CHARACTERS: Final[int] = 30
+_DESCRIBED_NAME_CHARACTERS: Final[int] = 60
+_DESCRIPTION_CHARACTERS: Final[int] = 4000
 _CUTOFF_METRICS: Final[frozenset[str]] = frozenset({"accuracy", "balancedaccuracy", "f1", "mcc"})
 """Label metrics, in lowercase, for which a binary decision cutoff can be tuned."""
 
@@ -142,6 +145,56 @@ def profile_training_data(
     return DatasetProfile(
         rows=len(frame), columns=columns, recommendations=tuple(hints), targets=targets
     )
+
+
+def describe_features(
+    profile: DatasetProfile,
+    feature_columns: Sequence[str],
+    *,
+    max_characters: int = _DESCRIPTION_CHARACTERS,
+) -> str:
+    """List the feature columns a candidate receives, for the mutation prompt.
+
+    Args:
+        profile: Training-only profile of the candidate-visible table.
+        feature_columns: Feature names in the order the candidate receives them.
+        max_characters: Budget for the listed columns; a wide table is cut short.
+
+    Returns:
+        Each feature's name, pandas dtype, distinct count, and share of missing
+        values, then a count of the columns that did not fit. Empty when the
+        profile holds none of the named features.
+
+    Feature engineering is written against column names and types, so the model
+    that writes it has to be told them. Only aggregates are stated, never a
+    row's values.
+    """
+    profiles = {column.name: column for column in profile.columns}
+    described: list[str] = []
+    used = 0
+    known = [profiles[name] for name in map(str, feature_columns) if name in profiles]
+    for column in known:
+        missing = f", {column.missing_fraction:.1%} missing" if column.missing_fraction else ""
+        item = (
+            f"{column.name[:_DESCRIBED_NAME_CHARACTERS]!r} "
+            f"({column.dtype}, {column.unique_count} distinct{missing})"
+        )
+        if used + len(item) > max_characters:
+            break
+        described.append(item)
+        used += len(item) + 2
+    if not described:
+        return ""
+    omitted = known[len(described) :]
+    text = "; ".join(described)
+    if omitted:
+        kinds = Counter(column.dtype for column in omitted)
+        text += (
+            f"; and {len(omitted)} more columns ("
+            + ", ".join(f"{count} {dtype}" for dtype, count in sorted(kinds.items()))
+            + ")"
+        )
+    return text
 
 
 def summarize_profile(profile: DatasetProfile, *, max_columns: int = 60) -> dict[str, Any]:

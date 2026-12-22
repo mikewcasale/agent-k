@@ -195,11 +195,13 @@ def discover_dataset(root: Path, *, metric_id: str | None = None) -> DatasetMani
     if train.empty:
         raise ValueError("training data has no row with a value for every target")
     id_columns = _infer_ids(train, predict, sample, target_columns)
+    assigned = {*id_columns, *target_columns}
     feature_columns = tuple(
-        column for column in predict.columns if column not in {*id_columns, *target_columns}
+        column for column in predict.columns if column in train.columns and column not in assigned
     )
     if not feature_columns:
         raise ValueError("no feature columns remain after identifying IDs and targets")
+    untrained = [column for column in predict.columns if column not in train.columns]
 
     image_column, train_image_root, predict_image_root = _infer_image_layout(
         dataset_root,
@@ -227,6 +229,12 @@ def discover_dataset(root: Path, *, metric_id: str | None = None) -> DatasetMani
     )
     if len(train) != len(table):
         notes = (*notes, f"{len(table) - len(train)} training rows lack a target and are unused")
+    if untrained:
+        # A model cannot be fitted on a column the training table does not have.
+        notes = (
+            *notes,
+            f"prediction columns absent from training data are unused: {len(untrained)}",
+        )
     return DatasetManifest(
         problem_type=problem_type,
         train=_asset(dataset_root, train_path, table),

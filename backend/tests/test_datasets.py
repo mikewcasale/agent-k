@@ -198,3 +198,22 @@ def test_classes_too_small_to_stratify_stay_in_training_partitions(tmp_path: Pat
             tmp_path / "second-inputs",
             tmp_path / "second-labels",
         )
+
+
+def test_a_prediction_column_the_training_table_lacks_is_not_a_feature(tmp_path: Path) -> None:
+    dataset_root = tmp_path / "competition"
+    _write_competition(dataset_root, load_breast_cancer(as_frame=True).frame, "target")
+    train = pd.read_csv(dataset_root / "train.csv")
+    train.drop(columns="mean radius").to_csv(dataset_root / "train.csv", index=False)
+
+    manifest = discover_dataset(dataset_root, metric_id="auc")
+
+    assert "mean radius" not in manifest.feature_columns
+    assert len(manifest.feature_columns) == 29
+    assert manifest.discovery_notes[-1] == (
+        "prediction columns absent from training data are unused: 1"
+    )
+    splits = materialize_trusted_splits(
+        manifest, dataset_root, tmp_path / "candidate-inputs", tmp_path / "trusted-labels"
+    )
+    assert "mean radius" not in splits.validation.manifest.feature_columns

@@ -28,9 +28,13 @@ __all__ = (
     "TaskKind",
     "discover_dataset",
     "labeled_rows",
+    "read_table",
+    "table_format",
 )
 
-_TABLE_SUFFIXES: Final[frozenset[str]] = frozenset({".csv", ".parquet"})
+_SEPARATORS: Final[dict[str, str]] = {"csv": ",", "tsv": "\t"}
+"""Field separator of each delimited-text table format."""
+
 _IMAGE_SUFFIXES: Final[frozenset[str]] = frozenset(
     {".bmp", ".gif", ".jpeg", ".jpg", ".png", ".tif", ".tiff", ".webp"}
 )
@@ -190,7 +194,7 @@ def discover_dataset(root: Path, *, metric_id: str | None = None) -> DatasetMani
     table_paths = sorted(
         path
         for path in dataset_root.rglob("*")
-        if path.is_file() and path.suffix.lower() in _TABLE_SUFFIXES
+        if path.is_file() and table_format(path) is not None
     )
     if not table_paths:
         return _discover_image_directories(dataset_root, metric_id=metric_id)
@@ -312,10 +316,67 @@ def labeled_rows(frame: pd.DataFrame, target_columns: Sequence[str]) -> pd.DataF
     return labeled
 
 
-def _read_table(path: Path) -> pd.DataFrame:
-    if path.suffix.lower() == ".csv":
-        return pd.read_csv(path, low_memory=False)
-    return pd.read_parquet(path)
+def table_format(path: Path) -> Literal["csv", "tsv", "parquet"] | None:
+    """Name the table format a file's suffixes declare, or nothing for any other file.
+
+    Args:
+        path: File whose name ends in a format suffix, optionally followed by ``.gz``.
+
+    Returns:
+        ``csv`` or ``tsv`` for delimited text, compressed or not, ``parquet``
+        for an uncompressed Parquet file, and nothing otherwise.
+    """
+    name = path.name.lower()
+    suffix = Path(name.removesuffix(".gz")).suffix
+    if suffix == ".parquet":
+        return None if name.endswith(".gz") else "parquet"
+    if suffix == ".csv":
+        return "csv"
+    return "tsv" if suffix == ".tsv" else None
+
+
+def read_table(path: Path, *, text_columns: Sequence[str] = ()) -> pd.DataFrame:
+    """Read a supported tabular asset without guessing its format.
+
+    Args:
+        path: Table file whose suffix names its format.
+        text_columns: Delimited-text columns to keep exactly as written instead
+            of inferring a type; names the file lacks are ignored.
+
+    Returns:
+        The table, with the named delimited-text columns as text.
+
+    Raises:
+        ValueError: The suffix is not a supported table format.
+
+    Identifier columns are read as text. Type inference turns the identifier
+    ``00042`` into the number 42, which no longer matches the same row in a
+    sample submission. Parquet stores each column's type, so it is read unchanged.
+
+    Comma- and tab-separated files are read, gzip-compressed or not. A file
+    that is not UTF-8 is read as Latin-1, which gives every byte a character.
+    The same rule applies wherever the file is read, so a training value and
+    the same prediction value stay equal.
+    """
+    kind = table_format(path)
+    if kind is None:
+        raise ValueError(f"unsupported table format: {path.name}")
+    if kind == "parquet":
+        return pd.read_parquet(path)
+
+    def read(encoding: str) -> pd.DataFrame:
+        return pd.read_csv(
+            path,
+            sep=_SEPARATORS[kind],
+            low_memory=False,
+            dtype=dict.fromkeys(text_columns, str),
+            encoding=encoding,
+        )
+
+    try:
+        return read("utf-8")
+    except UnicodeDecodeError:
+        return read("latin-1")
 
 
 def _load_role_tables(
@@ -345,9 +406,9 @@ def _load_role_tables(
         roles = dict.fromkeys(
             path for path in (train_path, predict_path, sample_path) if path is not None
         )
-        return {path: _read_table(path) for path in roles}, train_path, predict_path, sample_path
+        return {path: read_table(path) for path in roles}, train_path, predict_path, sample_path
 
-    frames = {path: _read_table(path) for path in paths}
+    frames = {path: read_table(path) for path in paths}
     eligible = [path for path in frames if path != sample_path]
     pairs: list[tuple[int, int, Path, Path]] = []
     for left in eligible:
@@ -374,16 +435,23 @@ def _best_named_path(paths: list[Path], names: tuple[str, ...]) -> Path | None:
 
     A stem is compared as lowercase words joined by underscores, so
     ``sampleSubmission``, ``Sample-Submission``, and ``sample_submission`` all
-    name the same role.
+    name the same role. The stem excludes the format and compression suffixes,
+    so ``train.csv.gz`` names the training role as ``train.csv`` does.
     """
     ranked: list[tuple[int, int, Path]] = []
     for path in paths:
-        stem = _WORD_START.sub("_", path.stem).lower().replace("-", "_")
+        stem = _WORD_START.sub("_", _table_stem(path)).lower().replace("-", "_")
         for position, name in enumerate(names):
             if stem == name or stem.startswith(f"{name}_") or stem.endswith(f"_{name}"):
                 ranked.append((position, len(path.parts), path))
                 break
     return min(ranked)[2] if ranked else None
+
+
+def _table_stem(path: Path) -> str:
+    """Return a table's file name without its format and compression suffixes."""
+    name = path.name
+    return Path(name[:-3] if name.lower().endswith(".gz") else name).stem
 
 
 def _infer_targets(

@@ -13,7 +13,8 @@ import pandas as pd
 import pytest
 from sklearn.datasets import load_breast_cancer, load_diabetes, load_wine
 
-from agent_k.datasets import ProblemType, discover_dataset
+from agent_k.data import load_dataset
+from agent_k.datasets import ProblemType, discover_dataset, read_table, table_format
 from agent_k.evaluator import check_submission_template, materialize_trusted_splits
 from agent_k.metrics import MetricId
 from agent_k.mission import _extract_archives
@@ -217,3 +218,58 @@ def test_a_prediction_column_the_training_table_lacks_is_not_a_feature(tmp_path:
         manifest, dataset_root, tmp_path / "candidate-inputs", tmp_path / "trusted-labels"
     )
     assert "mean radius" not in splits.validation.manifest.feature_columns
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("train.csv", "csv"),
+        ("Train.CSV", "csv"),
+        ("train.csv.gz", "csv"),
+        ("train.tsv", "tsv"),
+        ("train.tsv.gz", "tsv"),
+        ("train.parquet", "parquet"),
+        ("train.parquet.gz", None),
+        ("train.csv.zip", None),
+        ("train.json", None),
+        ("train", None),
+    ],
+)
+def test_table_format_is_read_from_the_file_name(name: str, expected: str | None) -> None:
+    assert table_format(Path("data") / name) == expected
+
+
+def test_compressed_tab_separated_tables_in_a_legacy_encoding_are_discovered(
+    tmp_path: Path,
+) -> None:
+    # Real observations: the first eight Titanic passengers, whose fares are in pounds.
+    root = tmp_path / "competition"
+    root.mkdir()
+    passengers = pd.DataFrame(
+        {
+            "PassengerId": [1, 2, 3, 4, 5, 6, 7, 8],
+            "Survived": [0, 1, 1, 1, 0, 0, 0, 0],
+            "Sex": ["male", "female", "female", "female", "male", "male", "male", "male"],
+            "Age": [22.0, 38.0, 26.0, 35.0, 35.0, None, 54.0, 2.0],
+            "Fare (£)": [7.25, 71.2833, 7.925, 53.1, 8.05, 8.4583, 51.8625, 21.075],
+        }
+    )
+    written = {"sep": "\t", "index": False, "encoding": "latin-1"}
+    passengers.iloc[:6].to_csv(root / "train.tsv.gz", **written)
+    passengers.iloc[6:].drop(columns="Survived").to_csv(root / "test.tsv.gz", **written)
+    passengers.iloc[6:][["PassengerId", "Survived"]].to_csv(
+        root / "sampleSubmission.csv", index=False
+    )
+
+    manifest = discover_dataset(root, metric_id="accuracy")
+    bundle = load_dataset(manifest, root)
+
+    assert (manifest.train.path, manifest.predict.path) == ("train.tsv.gz", "test.tsv.gz")
+    assert manifest.id_columns == ("PassengerId",) and manifest.target_columns == ("Survived",)
+    assert manifest.feature_columns == ("Sex", "Age", "Fare (£)")
+    assert bundle.train["Fare (£)"].tolist() == passengers["Fare (£)"].iloc[:6].tolist()
+    assert bundle.predict["PassengerId"].tolist() == ["7", "8"]
+    # The pound sign is one byte in Latin-1, which is not valid UTF-8.
+    assert list(read_table(root / "test.tsv.gz").columns)[-1] == "Fare (£)"
+    with pytest.raises(ValueError, match="unsupported table format: train.json"):
+        read_table(root / "train.json")

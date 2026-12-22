@@ -20,7 +20,15 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
 from sklearn.model_selection import train_test_split
 
 from .data import DatasetBundle, load_dataset, read_identified_table
-from .datasets import DataAsset, DataModality, DatasetManifest, ProblemType, TaskKind, labeled_rows
+from .datasets import (
+    DataAsset,
+    DataModality,
+    DatasetManifest,
+    ProblemType,
+    TaskKind,
+    labeled_rows,
+    read_table,
+)
 from .metrics import (
     MetricDirection,
     MetricId,
@@ -677,10 +685,7 @@ def write_submission(
     sample_path = _safe_artifact_path(dataset_root, manifest.sample_submission.path)
     if _sha256(sample_path) != manifest.sample_submission.sha256:
         raise ValueError("sample submission digest does not match the dataset manifest")
-    sample = pd.read_csv(
-        sample_path,
-        dtype={column: str for column in manifest.id_columns},
-    )
+    sample = read_table(sample_path, text_columns=manifest.id_columns)
     sample_outputs = tuple(
         str(column) for column in sample.columns if column not in manifest.id_columns
     )

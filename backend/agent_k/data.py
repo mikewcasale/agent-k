@@ -7,13 +7,12 @@ Licensed under the MIT License.
 from __future__ import annotations as _annotations
 
 import hashlib
-from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 import pandas as pd
 
-from .datasets import DatasetManifest, labeled_rows
+from .datasets import DatasetManifest, labeled_rows, read_table
 
 __all__ = (
     "DatasetBundle",
@@ -89,32 +88,6 @@ def load_dataset(
         predict=predict,
         unlabeled_rows=len(table) - len(train),
     )
-
-
-def read_table(path: Path, *, text_columns: Sequence[str] = ()) -> pd.DataFrame:
-    """Read a supported tabular asset without guessing its format.
-
-    Args:
-        path: Table file whose suffix names its format.
-        text_columns: CSV columns to keep exactly as written instead of inferring
-            a type; names the file lacks are ignored.
-
-    Returns:
-        The table, with the named CSV columns as text.
-
-    Raises:
-        ValueError: The suffix is not a supported table format.
-
-    Identifier columns are read this way. Type inference turns the identifier
-    ``00042`` into the number 42, which no longer matches the same row in a
-    sample submission. Parquet stores each column's type, so it is read unchanged.
-    """
-    suffix = path.suffix.lower()
-    if suffix == ".csv":
-        return pd.read_csv(path, low_memory=False, dtype=dict.fromkeys(text_columns, str))
-    if suffix == ".parquet":
-        return pd.read_parquet(path)
-    raise ValueError(f"unsupported table format: {suffix}")
 
 
 def read_identified_table(path: Path, manifest: DatasetManifest) -> pd.DataFrame:

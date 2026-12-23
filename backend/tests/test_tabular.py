@@ -1154,3 +1154,58 @@ def test_a_sample_that_does_not_count_the_prediction_rows_identifies_nothing(
 
     with pytest.raises(ValueError, match="could not infer a stable ID column"):
         discover_dataset(root, metric_id="accuracy")
+
+
+def test_a_sample_submission_spelling_the_identifier_differently_is_filled_under_its_spelling(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "dataset"
+    root.mkdir()
+    data = load_breast_cancer(as_frame=True).frame
+    data.insert(0, "id", [f"{index:06d}" for index in range(len(data))])
+    train, held = data.iloc[:450], data.iloc[450:]
+    train.to_csv(root / "train.csv", index=False)
+    held.drop(columns="target").to_csv(root / "test.csv", index=False)
+    sample = held[["id", "target"]].rename(columns={"id": "ID"}).iloc[::-1]
+    sample.to_csv(root / "sample_submission.csv", index=False)
+
+    manifest = discover_dataset(root, metric_id="auc")
+    check_submission_template(manifest, metric_id=MetricId.AUC)
+    spec = build_submission_spec(
+        manifest,
+        candidate_id="spelled-submission",
+        engine=CandidateEngine.LIGHTGBM,
+        metric_id=MetricId.AUC,
+        hyperparameters={"n_estimators": 20},
+    )
+    run_candidate(spec, root, tmp_path / "final")
+    write_submission(
+        tmp_path / "final" / "predictions.csv",
+        manifest,
+        root,
+        tmp_path / "submission.csv",
+        metric_id=MetricId.AUC,
+    )
+
+    written = pd.read_csv(tmp_path / "submission.csv", dtype={"ID": str})
+    assert manifest.id_columns == ("id",)
+    assert list(written.columns) == ["ID", "target"]
+    assert written["ID"].tolist() == sample["ID"].tolist()
+    # Each row carries its own prediction although the sample lists the rows in reverse.
+    assert score_predictions(MetricId.AUC, sample["target"], written["target"]) > 0.95
+
+
+def test_a_sample_submission_without_any_spelling_of_the_identifier_is_rejected(
+    tmp_path: Path,
+) -> None:
+    manifest, _ = _write_data(tmp_path / "dataset", load_breast_cancer(as_frame=True).frame)
+    sample = manifest.sample_submission
+    assert sample is not None
+    renamed = manifest.model_copy(
+        update={"sample_submission": sample.model_copy(update={"columns": ("key", "target")})}
+    )
+
+    with pytest.raises(
+        ValueError, match=r"sample submission lacks identifier columns: \['row_id'\]"
+    ):
+        check_submission_template(renamed, metric_id=MetricId.AUC)

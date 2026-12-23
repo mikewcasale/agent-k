@@ -41,6 +41,9 @@ _IMAGE_SUFFIXES: Final[frozenset[str]] = frozenset(
 _TRAIN_NAMES: Final[tuple[str, ...]] = ("train", "training", "development", "dev")
 _PREDICT_NAMES: Final[tuple[str, ...]] = ("test", "testing", "predict", "inference")
 _SAMPLE_NAMES: Final[tuple[str, ...]] = ("sample_submission", "submission", "sample")
+_DECIMAL_COMMA: Final[str] = r"[+-]?\d+(?:,\d+)?(?:[eE][+-]?\d+)?"
+"""A number as a spreadsheet writes it where the comma is the decimal mark."""
+
 _WORD_START: Final[re.Pattern[str]] = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 """Position inside a camel-case name where a lowercase letter or digit meets a capital."""
 
@@ -357,26 +360,67 @@ def read_table(path: Path, *, text_columns: Sequence[str] = ()) -> pd.DataFrame:
     that is not UTF-8 is read as Latin-1, which gives every byte a character.
     The same rule applies wherever the file is read, so a training value and
     the same prediction value stay equal.
+
+    A ``.csv`` file whose header holds one name with a semicolon in it is
+    separated by semicolons, as spreadsheets write it where the comma is the
+    decimal mark. Its columns of numbers written that way, such as ``7,4``,
+    are read as numbers.
     """
     kind = table_format(path)
     if kind is None:
         raise ValueError(f"unsupported table format: {path.name}")
     if kind == "parquet":
         return pd.read_parquet(path)
-
-    def read(encoding: str) -> pd.DataFrame:
-        return pd.read_csv(
-            path,
-            sep=_SEPARATORS[kind],
-            low_memory=False,
-            dtype=dict.fromkeys(text_columns, str),
-            encoding=encoding,
-        )
-
     try:
-        return read("utf-8")
+        return _read_delimited(path, _SEPARATORS[kind], text_columns, "utf-8")
     except UnicodeDecodeError:
-        return read("latin-1")
+        return _read_delimited(path, _SEPARATORS[kind], text_columns, "latin-1")
+
+
+def _read_delimited(
+    path: Path, separator: str, text_columns: Sequence[str], encoding: str
+) -> pd.DataFrame:
+    """Read one delimited-text table, settling its separator from its header."""
+    header = pd.read_csv(path, sep=separator, nrows=0, encoding=encoding)
+    semicolons = separator == "," and header.shape[1] == 1 and ";" in str(header.columns[0])
+    if semicolons:
+        separator = ";"
+        header = pd.read_csv(path, sep=separator, nrows=0, encoding=encoding)
+    frame = pd.read_csv(
+        path,
+        sep=separator,
+        low_memory=False,
+        dtype=dict.fromkeys(text_columns, str),
+        encoding=encoding,
+    )
+    if semicolons:
+        _parse_decimal_commas(frame, exclude=set(text_columns))
+    return frame
+
+
+def _parse_decimal_commas(frame: pd.DataFrame, *, exclude: set[str]) -> None:
+    """Turn text columns of numbers written with a decimal comma into numbers, in place.
+
+    A column is converted only when every value it holds is a number, at least
+    one of them with a decimal comma, so text that merely contains a comma stays
+    text. Columns named in ``exclude`` are kept exactly as written.
+    """
+    for column in frame.columns:
+        values = frame[column]
+        if column in exclude or not (
+            pd.api.types.is_object_dtype(values) or pd.api.types.is_string_dtype(values)
+        ):
+            continue
+        observed = values.dropna().astype(str).str.strip()
+        if (
+            observed.empty
+            or not observed.str.fullmatch(_DECIMAL_COMMA).all()
+            or not observed.str.contains(",", regex=False).any()
+        ):
+            continue
+        frame[column] = pd.to_numeric(
+            values.astype("string").str.strip().str.replace(",", ".", regex=False)
+        ).astype("float64")
 
 
 def _load_role_tables(

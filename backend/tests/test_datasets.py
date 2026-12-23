@@ -335,3 +335,32 @@ def test_a_comma_separated_table_keeps_text_that_looks_like_a_decimal_comma(
     table.write_text('PassengerId,Fare\n001,"7,25"\n002,"71,2833"\n', encoding="utf-8")
 
     assert read_table(table)["Fare"].tolist() == ["7,25", "71,2833"]
+
+
+def test_spaces_around_a_column_name_do_not_separate_it_from_the_same_column(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "competition"
+    root.mkdir()
+    passengers = _first_passengers()
+    padded = passengers.rename(columns=lambda name: f" {name}")
+    padded.iloc[:6].to_csv(root / "train.csv", index=False)
+    padded.iloc[6:].drop(columns=" Survived").to_csv(root / "test.csv", index=False)
+    passengers.iloc[6:][["PassengerId", "Survived"]].to_csv(
+        root / "sample_submission.csv", index=False
+    )
+
+    manifest = discover_dataset(root, metric_id="accuracy")
+    bundle = load_dataset(manifest, root)
+
+    assert manifest.id_columns == ("PassengerId",) and manifest.target_columns == ("Survived",)
+    assert manifest.feature_columns == ("Name", "Age", "SibSp", "Fare")
+    # The identifier is still read as text although the file pads its name.
+    assert bundle.predict["PassengerId"].tolist() == ["007", "008"]
+
+
+def test_column_names_that_differ_only_by_spaces_are_kept_as_written(tmp_path: Path) -> None:
+    table = tmp_path / "train.csv"
+    _first_passengers()[["Age", "Fare"]].rename(columns={"Fare": " Age"}).to_csv(table, index=False)
+
+    assert list(read_table(table).columns) == ["Age", " Age"]

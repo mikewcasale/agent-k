@@ -45,6 +45,9 @@ _SAMPLE_NAMES: Final[tuple[str, ...]] = ("sample_submission", "submission", "sam
 _DECIMAL_COMMA: Final[str] = r"[+-]?\d+(?:,\d+)?(?:[eE][+-]?\d+)?"
 """A number as a spreadsheet writes it where the comma is the decimal mark."""
 
+_UNNAMED_COLUMN: Final[re.Pattern[str]] = re.compile(r"Unnamed: \d+")
+"""Name pandas gives a column whose header is blank."""
+
 _WORD_START: Final[re.Pattern[str]] = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 """Position inside a camel-case name where a lowercase letter or digit meets a capital."""
 
@@ -225,9 +228,11 @@ def discover_dataset(root: Path, *, metric_id: str | None = None) -> DatasetMani
     else:
         id_columns = _infer_ids(train, predict, sample, target_columns)
     assigned = {*id_columns, *target_columns}
-    feature_columns = tuple(
+    shared = [
         column for column in predict.columns if column in train.columns and column not in assigned
-    )
+    ]
+    counters = [column for column in shared if _counts_rows(str(column), table, predict)]
+    feature_columns = tuple(column for column in shared if column not in counters)
     if not feature_columns:
         raise ValueError("no feature columns remain after identifying IDs and targets")
     untrained = [
@@ -274,6 +279,8 @@ def discover_dataset(root: Path, *, metric_id: str | None = None) -> DatasetMani
             f"training rows are identified by position, because only the prediction table "
             f"holds {id_columns[0]!r}",
         )
+    if counters:
+        notes = (*notes, f"unnamed columns that count the rows are unused: {len(counters)}")
     if untrained:
         # A model cannot be fitted on a column the training table does not have.
         notes = (
@@ -685,6 +692,25 @@ def _row_numbering(
     ):
         return None
     return column, (0 if first == 0 else 1)
+
+
+def _counts_rows(column: str, train: pd.DataFrame, predict: pd.DataFrame) -> bool:
+    """Report whether a column with a blank header only counts the rows of each table.
+
+    A table saved with its row index has a first column with no name, which is
+    read as ``Unnamed: 0`` and rises by one from row to row. It records where a
+    row sits in its file, and it continues past every training value in the
+    prediction table, so it is not a measurement a model can learn from.
+    """
+    if _UNNAMED_COLUMN.fullmatch(column) is None:
+        return False
+    for frame in (train, predict):
+        values = frame[column]
+        if not pd.api.types.is_integer_dtype(values) or len(values) < 2:
+            return False
+        if not bool((np.diff(values.to_numpy()) == 1).all()):
+            return False
+    return True
 
 
 def _looks_like_id(column: str) -> bool:

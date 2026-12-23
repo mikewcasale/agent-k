@@ -27,7 +27,8 @@ Pydantic Graph defined in `agent_k.lycurgus`:
    trains. When neither table holds an identifier and the sample submission counts the prediction
    rows from zero or one, rows are identified by their position in each file. When only the
    prediction table and the sample hold an identifier, training rows are identified by position. A prediction column
-   the training table lacks is not a feature. A sample submission that spells an identifier
+   the training table lacks is not a feature, and neither is an unnamed column that only
+   counts the rows of each file. A sample submission that spells an identifier
    differently from the tables, such as `ID` for `id`, is filled under its own spelling. The research agent can read the pages the host
    wrote for the competition, such as its evaluation and data description, as bounded plain
    text. The agent is advisory: when its provider or tools

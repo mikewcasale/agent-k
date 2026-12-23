@@ -19,7 +19,8 @@ Pydantic Graph defined in `agent_k.lycurgus`:
    the paged competition listing before any model call; the discovery agent chooses only when more
    than one observed competition remains.
 2. Research downloads the actual competition files, discovers their structure, and creates trusted
-   validation and acceptance splits. Tables are read from comma- or tab-separated text,
+   validation and acceptance splits. A competition with more than a hundred files is downloaded
+   as the one archive Kaggle builds of them, and every archive is removed once it is expanded. Tables are read from comma- or tab-separated text,
    gzip-compressed or not, and from Parquet. A `.csv` file separated by semicolons is read as
    one, with its decimal commas as numbers. Spaces around a column name are removed. A
    competition whose sample submission is missing, or cannot

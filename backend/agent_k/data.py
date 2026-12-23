@@ -6,13 +6,12 @@ Licensed under the MIT License.
 
 from __future__ import annotations as _annotations
 
-import hashlib
 from dataclasses import dataclass
 from pathlib import Path
 
 import pandas as pd
 
-from .datasets import DatasetManifest, labeled_rows, read_table
+from .datasets import DatasetManifest, file_sha256, labeled_rows, read_table
 
 __all__ = (
     "DatasetBundle",
@@ -132,11 +131,7 @@ def resolve_input_path(root: Path, relative_path: str) -> Path:
 
 
 def _verify_hash(path: Path, expected: str) -> None:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        while chunk := stream.read(1024 * 1024):
-            digest.update(chunk)
-    actual = digest.hexdigest()
+    actual = file_sha256(path)
     if actual != expected:
         raise ValueError(
             f"asset digest mismatch for {path.name}: expected {expected}, got {actual}"

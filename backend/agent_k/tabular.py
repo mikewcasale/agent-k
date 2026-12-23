@@ -7,7 +7,6 @@ Licensed under the MIT License.
 from __future__ import annotations as _annotations
 
 import argparse
-import hashlib
 import json
 import os
 import re
@@ -25,7 +24,7 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue
 from sklearn.model_selection import KFold, StratifiedKFold, train_test_split
 
 from .data import DatasetBundle
-from .datasets import TaskKind
+from .datasets import TaskKind, file_sha256
 from .evaluator import (
     CandidateEngine,
     CandidateResult,
@@ -1392,7 +1391,7 @@ def _kumo_predictions(
         pd.DataFrame({columns[0]: point}),
         {
             "quantiles_path": quantile_path.relative_to(output_root).as_posix(),
-            "quantiles_sha256": _sha256(quantile_path),
+            "quantiles_sha256": file_sha256(quantile_path),
             "point_reduction": (
                 "median"
                 if spec.metric_id is MetricId.MAE
@@ -1402,14 +1401,6 @@ def _kumo_predictions(
             ),
         },
     )
-
-
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        while chunk := stream.read(1024 * 1024):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def provision_kumo_assets(output: Path, *, size: str = "small") -> KumoAssetManifest:
@@ -1444,7 +1435,7 @@ def provision_kumo_assets(output: Path, *, size: str = "small") -> KumoAssetMani
         files.append(
             KumoFile(
                 filename=filename,
-                sha256=_sha256(resolved),
+                sha256=file_sha256(resolved),
                 size_bytes=resolved.stat().st_size,
             )
         )
@@ -1477,7 +1468,10 @@ def _verify_kumo_files(cache: Path, manifest: KumoAssetManifest) -> None:
                 local_files_only=True,
             )
         ).resolve()
-        if resolved.stat().st_size != expected.size_bytes or _sha256(resolved) != expected.sha256:
+        if (
+            resolved.stat().st_size != expected.size_bytes
+            or file_sha256(resolved) != expected.sha256
+        ):
             raise ValueError(f"Kumo asset failed digest verification: {expected.filename}")
 
 

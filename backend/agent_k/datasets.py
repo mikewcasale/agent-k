@@ -27,6 +27,7 @@ __all__ = (
     "ProblemType",
     "TaskKind",
     "discover_dataset",
+    "file_sha256",
     "labeled_rows",
     "read_table",
     "sample_spelling",
@@ -308,6 +309,19 @@ def discover_dataset(root: Path, *, metric_id: str | None = None) -> DatasetMani
         discovery_notes=notes,
         row_identifier_start=row_identifier_start,
     )
+
+
+def file_sha256(path: Path) -> str:
+    """Return the SHA-256 digest of a file's bytes as lowercase hexadecimal.
+
+    Args:
+        path: File to read. It is read in pieces, so its size does not matter.
+
+    Returns:
+        The digest that manifests, candidate contracts, and results record.
+    """
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def labeled_rows(frame: pd.DataFrame, target_columns: Sequence[str]) -> pd.DataFrame:
@@ -813,19 +827,11 @@ def _class_labels(targets: pd.DataFrame) -> tuple[str, ...]:
 def _asset(root: Path, path: Path, frame: pd.DataFrame) -> DataAsset:
     return DataAsset(
         path=path.relative_to(root).as_posix(),
-        sha256=_sha256(path),
+        sha256=file_sha256(path),
         size_bytes=path.stat().st_size,
         row_count=len(frame),
         columns=tuple(str(column) for column in frame.columns),
     )
-
-
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        while chunk := stream.read(1024 * 1024):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def _discover_image_directories(root: Path, *, metric_id: str | None) -> DatasetManifest:

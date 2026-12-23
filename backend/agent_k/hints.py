@@ -86,6 +86,7 @@ def profile_training_data(
     feature_columns: Sequence[str] = (),
     classification: bool = False,
     metric_id: str | None = None,
+    text_column: str | None = None,
 ) -> DatasetProfile:
     """Summarize training data without examining validation or acceptance rows.
 
@@ -97,6 +98,8 @@ def profile_training_data(
             a category; none skips the check.
         classification: Whether the targets are class labels rather than values.
         metric_id: Trusted competition metric, used to match guidance to the objective.
+        text_column: Main text column of a text task. When set, the guidance
+            names the controls of the text engines instead of LightGBM's.
 
     Returns:
         Column and target aggregates with recommendations that name only controls
@@ -119,6 +122,21 @@ def profile_training_data(
         )
         for name in frame.columns
     )
+    if text_column is not None:
+        if text_column not in frame.columns:
+            raise ValueError(f"Training table lacks the text column: {text_column}")
+        targets = tuple(
+            _profile_target(frame[name], str(name), classification=classification)
+            for name in target_columns
+        )
+        return DatasetProfile(
+            rows=len(frame),
+            columns=columns,
+            recommendations=tuple(
+                _text_hints(frame, text_column, feature_columns, targets, metric_id)
+            ),
+            targets=targets,
+        )
     hints: list[str] = []
     if any(column.missing_fraction for column in columns):
         hints.append("Fit imputation using training rows; retain missingness indicators.")
@@ -251,6 +269,65 @@ def _distinct_text(columns: Sequence[str], frame: pd.DataFrame) -> list[str]:
         label = str(name)[:_NAME_CHARACTERS]
         described.append(f"{label!r} ({unique} distinct in {len(observed)} rows)")
     return described
+
+
+def _text_hints(
+    frame: pd.DataFrame,
+    text_column: str,
+    feature_columns: Sequence[str],
+    targets: tuple[TargetProfile, ...],
+    metric_id: str | None,
+) -> list[str]:
+    """Match guidance for a text task to its measured lengths, columns, and classes.
+
+    Each hint names the engine whose control it describes, because a setting
+    the configured engine does not accept fails the candidate.
+    """
+    import pandas as pd
+
+    words = frame[text_column].dropna().astype(str).str.split().str.len()
+    typical, long = (int(value) for value in words.quantile([0.5, 0.95])) if len(words) else (0, 0)
+    label = text_column[:_NAME_CHARACTERS]
+    hints = [
+        f"Texts in {label!r} have a median of {typical} words and 95% have at most {long}. "
+        "For the tfidf_linear engine, test char_ngram_max between 3 and 5: character n-grams "
+        "match misspellings, inflections, and tags that whole words miss, at several times "
+        "the fitting cost. For the transformer engine, a text is cut at max_length tokens, "
+        "and a word is usually one to two tokens."
+    ]
+    others = [
+        str(name)[:_NAME_CHARACTERS]
+        for name in feature_columns
+        if name != text_column
+        and name in frame.columns
+        and (pd.api.types.is_object_dtype(frame[name]) or pd.api.types.is_string_dtype(frame[name]))
+    ]
+    if others:
+        hints.append(
+            "Other feature columns also hold text: "
+            + ", ".join(repr(name) for name in others[:_NAMED_COLUMNS])
+            + (f", and {len(others) - _NAMED_COLUMNS} more" if others[_NAMED_COLUMNS:] else "")
+            + ". The engines read the main text column alone unless told otherwise; for the "
+            "tfidf_linear engine, test text_columns='all'."
+        )
+    metric = (metric_id or "").lower()
+    for target in targets:
+        share = target.minority_fraction
+        if target.kind != "classification" or share is None or share >= _IMBALANCE_FRACTION:
+            continue
+        hints.append(
+            f"Target {target.name!r} is imbalanced: its smallest of {target.class_count} classes "
+            f"holds {share:.1%} of training rows. For the tfidf_linear engine, test "
+            "class_weight='balanced' for ranking and label metrics; it distorts probabilities, "
+            "so expect it to hurt log loss."
+        )
+        if target.class_count == 2 and metric in _CUTOFF_METRICS:
+            hints.append(
+                f"The metric scores hard labels and target {target.name!r} is imbalanced: for "
+                "the tfidf_linear engine, test decision_threshold='tuned', which moves the 0.5 "
+                "cutoff when out-of-fold training rows clearly favor another one."
+            )
+    return hints
 
 
 def _profile_target(series: pd.Series, name: str, *, classification: bool) -> TargetProfile:

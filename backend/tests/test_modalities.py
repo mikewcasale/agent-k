@@ -28,6 +28,7 @@ from agent_k.evaluator import (
     build_submission_spec,
     evaluate_candidate,
 )
+from agent_k.hints import profile_training_data
 from agent_k.metrics import MetricId, score_predictions
 from agent_k.mission import text_challenger_parameters
 from agent_k.text import (
@@ -565,3 +566,29 @@ def test_character_challenger_beats_the_plain_text_baseline_on_real_documentatio
     assert settings == {"char_ngram_max": 5, "decision_threshold": "tuned"}
     assert evidence["decision_threshold"] is not None
     assert challenger > plain + 0.05
+
+
+def test_text_profile_matches_guidance_to_measured_lengths_columns_and_classes() -> None:
+    table = _documentation(np, pd)
+    table.insert(1, "member", table["name"].str.split(".").str[1])
+    described = {
+        "target_columns": ("library",),
+        "feature_columns": ("member", "summary"),
+        "classification": True,
+        "text_column": "summary",
+    }
+
+    scored_on_labels = profile_training_data(table, metric_id="f1", **described)
+    scored_on_ranking = profile_training_data(table, metric_id="auc", **described)
+    words = table["summary"].str.split().str.len()
+
+    lengths, columns, balance, cutoff = scored_on_labels.recommendations
+    assert f"median of {int(words.median())} words" in lengths and "char_ngram_max" in lengths
+    assert "'member'" in columns and "text_columns='all'" in columns
+    assert "class_weight='balanced'" in balance and "decision_threshold='tuned'" in cutoff
+    assert scored_on_labels.targets[0].class_count == 2
+    # A ranking metric has no cutoff to tune, and nothing here names a LightGBM control.
+    assert scored_on_ranking.recommendations == (lengths, columns, balance)
+    assert not any("LightGBM" in hint for hint in scored_on_labels.recommendations)
+    with pytest.raises(ValueError, match="lacks the text column: body"):
+        profile_training_data(table, text_column="body")

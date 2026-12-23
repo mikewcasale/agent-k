@@ -176,7 +176,7 @@ candidate:
   identify the supported `nvidia/Kumo-Tabular` revision and model size.
 - `AGENT_K_TRANSFORMER_CACHE` is a complete local Hugging Face model/tokenizer directory. With
   it and `AGENT_K_GPU_DEVICES` set, a text mission fine-tunes the model as a challenger to its
-  TF-IDF baseline; without either, text missions use the TF-IDF baseline alone.
+  TF-IDF baseline; without either, text missions measure only TF-IDF models.
 - `AGENT_K_VISION_WEIGHTS` is a local ResNet18 state-dictionary file.
 
 Worker startup rejects configured asset paths that do not exist.

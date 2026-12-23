@@ -93,6 +93,7 @@ from agent_k.mission import (
     run_agent,
     submission_refused,
     summarize_tool_result,
+    text_challenger_parameters,
     transformer_challenger_blocker,
 )
 from agent_k.models import (
@@ -1166,6 +1167,21 @@ def test_resampled_challenger_runs_only_when_evaluation_and_phase_can_absorb_it(
     assert challenger_affordable(120.0, remaining_seconds=3480.0, **limits)
     assert not challenger_affordable(121.0, remaining_seconds=3479.0, **limits)
     assert not challenger_affordable(20.0, remaining_seconds=2399.0, **limits)
+    # A costlier challenger is projected from the same measured baseline.
+    assert challenger_affordable(60.0, remaining_seconds=3540.0, cost=20.0, **limits)
+    assert not challenger_affordable(61.0, remaining_seconds=3539.0, cost=20.0, **limits)
+
+
+def test_text_challenger_tunes_a_cutoff_only_where_one_decides() -> None:
+    characters = {"char_ngram_max": 5}
+
+    assert text_challenger_parameters(MetricId.F1, ("0", "1")) == {
+        **characters,
+        "decision_threshold": "tuned",
+    }
+    assert text_challenger_parameters(MetricId.ACCURACY, ("0", "1", "2")) == characters
+    assert text_challenger_parameters(MetricId.AUC, ("0", "1")) == characters
+    assert text_challenger_parameters(MetricId.RMSE, ()) == characters
 
 
 def test_split_evaluations_get_their_share_of_the_final_run_limit() -> None:

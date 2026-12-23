@@ -30,10 +30,13 @@ Pydantic Graph defined in `agent_k.lycurgus`:
    prediction table and the sample hold an identifier, training rows are identified by position. A prediction column
    the training table lacks is not a feature, and neither is an unnamed column that only
    counts the rows of each file. A sample submission that spells an identifier
-   differently from the tables, such as `ID` for `id`, is filled under its own spelling. The research agent can read the pages the host
-   wrote for the competition, such as its evaluation and data description, as bounded plain
-   text. The agent is advisory: when its provider or tools
-   fail, the mission continues with guidance derived from the training profile and records why.
+   differently from the tables, such as `ID` for `id`, is filled under its own spelling. The
+   training rows are profiled, and the profile's guidance names the controls of the engine
+   that will run: LightGBM's for a tabular task, the text engines' for a text task. The
+   research agent can read the pages the host wrote for the competition, such as its
+   evaluation and data description, as bounded plain text. The agent is advisory: when its
+   provider or tools fail, the mission continues with guidance derived from the training
+   profile and records why.
 3. Prototype evaluates a generic baseline, preferring LightGBM for tabular problems. A
    fold-averaged, early-stopped LightGBM is measured on the same validation rows when the
    baseline's duration shows it fits the budget, and evolution starts from whichever scores

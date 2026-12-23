@@ -85,6 +85,13 @@ class _TfidfConfig(BaseModel):
     max_iter: int = Field(default=1_000, ge=1, le=100_000)
     min_df: int = Field(default=2, ge=1, le=1_000)
     ngram_max: int = Field(default=2, ge=1, le=5)
+    text_columns: Literal["primary", "all"] = Field(
+        default="primary",
+        description=(
+            "all reads every text feature column as one document, such as a title beside "
+            "its body, instead of the main text column alone"
+        ),
+    )
 
 
 class _TransformerConfig(BaseModel):
@@ -159,8 +166,11 @@ def run_tfidf_candidate(
             "decision_threshold='tuned' requires two classes scored on one of "
             f"{sorted(metric.value for metric in CUTOFF_METRICS)}"
         )
-    train_text = bundle.train[spec.text_column].fillna("").astype(str)
-    predict_text = bundle.predict[spec.text_column].fillna("").astype(str)
+    read = [spec.text_column]
+    if config.text_columns == "all":
+        read = [*_other_text_columns(spec, bundle.train), spec.text_column]
+    train_text = _documents(bundle.train, read)
+    predict_text = _documents(bundle.predict, read)
     train_matrix, predict_matrix, vocabulary = _tfidf_features(config, train_text, predict_text)
     target = bundle.train_targets.iloc[:, 0]
     columns = prediction_columns(spec.metric_id, spec.target_columns, spec.class_labels)
@@ -208,6 +218,7 @@ def run_tfidf_candidate(
         diagnostics={
             "engine": CandidateEngine.TFIDF_LINEAR.value,
             **vocabulary,
+            "text_columns_read": len(read),
             "decision_threshold": cutoff,
         },
     )
@@ -382,6 +393,28 @@ def learning_rate_factor(
     if schedule == "constant":
         return 1.0
     return max(steps - step, 1) / max(steps - warmup, 1)
+
+
+def _other_text_columns(spec: CandidateSpec, train: pd.DataFrame) -> list[str]:
+    """Name the feature columns, besides the main text column, that hold text in training."""
+    return [
+        column
+        for column in spec.feature_columns
+        if column != spec.text_column
+        and (
+            pd.api.types.is_object_dtype(train[column])
+            or pd.api.types.is_string_dtype(train[column])
+        )
+    ]
+
+
+def _documents(frame: pd.DataFrame, columns: Sequence[str]) -> pd.Series:
+    """Join the named columns of each row into one document, a line per column."""
+    parts = [frame[column].fillna("").astype(str) for column in columns]
+    documents = parts[0]
+    for part in parts[1:]:
+        documents = documents + "\n" + part
+    return documents
 
 
 def _tuned_cutoff(

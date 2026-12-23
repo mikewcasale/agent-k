@@ -98,23 +98,22 @@ def read_identified_table(path: Path, manifest: DatasetManifest) -> pd.DataFrame
         manifest: Dataset contract naming the identifier columns.
 
     Returns:
-        The table as ``read_table`` returns it. When the manifest identifies
-        rows by position, the identifier column is added first: the row's
-        number in the file, counted from ``row_identifier_start`` and written
-        as text like every other identifier.
-
-    Raises:
-        ValueError: The file already holds the column that positions would fill.
+        The table as ``read_table`` returns it. When the manifest numbers rows
+        and the table holds no identifier column, the column is added first:
+        the row's number in the file, counted from ``row_identifier_start``
+        and written as text like every other identifier.
 
     Rows are numbered as the file lists them, before any are left out, so a
-    prediction row's number is the one the sample submission gives it.
+    prediction row's number is the one the sample submission gives it. A table
+    that holds the identifier column keeps it, which is how a prediction table
+    is read when only the training table lacks an identifier.
     """
     frame = read_table(path, text_columns=manifest.id_columns)
     if manifest.row_identifier_start is None:
         return frame
     column = manifest.id_columns[0]
     if column in frame.columns:
-        raise ValueError(f"table already holds the positional identifier column: {column}")
+        return frame
     start = manifest.row_identifier_start
     frame.insert(0, column, pd.RangeIndex(start, start + len(frame)).astype(str))
     return frame

@@ -1209,3 +1209,81 @@ def test_a_sample_submission_without_any_spelling_of_the_identifier_is_rejected(
         ValueError, match=r"sample submission lacks identifier columns: \['row_id'\]"
     ):
         check_submission_template(renamed, metric_id=MetricId.AUC)
+
+
+def test_a_training_table_without_the_prediction_identifier_is_scored_and_submitted(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "dataset"
+    root.mkdir()
+    data = load_breast_cancer(as_frame=True).frame
+    train, held = data.iloc[:450], data.iloc[450:].copy()
+    held.insert(0, "Id", [f"case-{index}" for index in range(len(held))])
+    train.to_csv(root / "train.csv", index=False)
+    held.drop(columns="target").to_csv(root / "test.csv", index=False)
+    held[["Id", "target"]].to_csv(root / "sample_submission.csv", index=False)
+
+    manifest = discover_dataset(root, metric_id="auc")
+    check_submission_template(manifest, metric_id=MetricId.AUC)
+    splits = materialize_trusted_splits(manifest, root, tmp_path / "inputs", tmp_path / "trusted")
+    validation_root = Path(splits.validation.candidate_input_root)
+    validation = build_candidate_spec(
+        splits.validation,
+        candidate_id="unidentified-validation",
+        engine=CandidateEngine.LIGHTGBM,
+        metric_id=MetricId.AUC,
+        hyperparameters={"n_estimators": 20},
+    )
+    scored = evaluate_candidate(
+        EvaluationRequest(
+            candidate_result=run_candidate(validation, validation_root, tmp_path / "validation"),
+            metric_id=MetricId.AUC,
+            prediction_root=str(tmp_path / "validation"),
+            trusted_labels_path=splits.validation.trusted_labels_path,
+            id_columns=manifest.id_columns,
+            target_columns=manifest.target_columns,
+            class_labels=manifest.class_labels,
+        )
+    )
+    submission = build_submission_spec(
+        manifest,
+        candidate_id="unidentified-submission",
+        engine=CandidateEngine.LIGHTGBM,
+        metric_id=MetricId.AUC,
+        hyperparameters={"n_estimators": 20},
+    )
+    run_candidate(submission, root, tmp_path / "final")
+    write_submission(
+        tmp_path / "final" / "predictions.csv",
+        manifest,
+        root,
+        tmp_path / "submission.csv",
+        metric_id=MetricId.AUC,
+    )
+
+    assert manifest.id_columns == ("Id",) and manifest.row_identifier_start == 0
+    assert len(manifest.feature_columns) == 30 and "Id" not in manifest.train.columns
+    assert manifest.discovery_notes[-1] == (
+        "training rows are identified by position, because only the prediction table holds 'Id'"
+    )
+    # Training rows carry their position in the file; prediction rows keep their own identifier.
+    split_ids = pd.read_csv(validation_root / "train.csv", dtype=str)["Id"]
+    assert split_ids.str.fullmatch(r"\d+").all() and split_ids.is_unique
+    assert scored.score > 0.95
+    written = pd.read_csv(tmp_path / "submission.csv")
+    assert written["Id"].tolist() == held["Id"].tolist()
+    assert score_predictions(MetricId.AUC, held["target"], written["target"]) > 0.95
+
+
+def test_a_prediction_identifier_that_repeats_is_not_taken_for_one(tmp_path: Path) -> None:
+    root = tmp_path / "dataset"
+    root.mkdir()
+    data = load_breast_cancer(as_frame=True).frame
+    train, held = data.iloc[:450], data.iloc[450:].copy()
+    held.insert(0, "Id", ["case"] * len(held))
+    train.to_csv(root / "train.csv", index=False)
+    held.drop(columns="target").to_csv(root / "test.csv", index=False)
+    held[["Id", "target"]].to_csv(root / "sample_submission.csv", index=False)
+
+    with pytest.raises(ValueError, match="could not infer a stable ID column"):
+        discover_dataset(root, metric_id="auc")

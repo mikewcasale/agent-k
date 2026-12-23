@@ -63,7 +63,9 @@ __all__ = (
 _TITLE_LIMIT: Final[int] = 500
 _DESCRIPTION_LIMIT: Final[int] = 10_000
 _RETRYABLE_STATUSES: Final[frozenset[int]] = frozenset({429, 500, 502, 503, 504})
-_MAX_FILE_PAGES: Final[int] = 50
+_LISTED_FILE_PAGES: Final[int] = 5
+"""Pages of a data-file listing read before the files are downloaded as one archive."""
+
 _PAGE_TEXT_LIMIT: Final[int] = 50_000
 _BLOCK_TAGS: Final[frozenset[str]] = frozenset(
     {"br", "div", "h1", "h2", "h3", "h4", "h5", "h6", "li", "p", "pre", "table", "tr"}
@@ -501,14 +503,40 @@ class KaggleAdapter:
         return pages
 
     async def download_data(self, competition_id: str, destination: str) -> list[str]:
-        """Download files beneath a private destination using atomic replacement."""
+        """Download a competition's data beneath a private destination.
+
+        Args:
+            competition_id: Competition slug or canonical Kaggle competition URL.
+            destination: Private directory that receives the files.
+
+        Returns:
+            Paths of the files written.
+
+        Raises:
+            CompetitionRulesNotAcceptedError: The competition rules are not accepted.
+            ValueError: A file name escapes the destination, or the data exceeds
+                the configured byte limit.
+            httpx.HTTPError: A request fails after its retries.
+
+        A competition with up to a hundred files is downloaded file by file.
+        One with more, as image competitions have, is downloaded as the single
+        archive Kaggle builds of all of them, named ``<slug>.zip``, because one
+        request per file would take thousands of requests. Each file replaces
+        its destination only after a complete transfer.
+        """
         slug = validate_slug(competition_id)
         root = Path(destination).resolve()
         root.mkdir(parents=True, exist_ok=True, mode=0o700)
         downloaded: list[str] = []
         total_bytes = 0
         limit = self.config.max_download_bytes
-        for name in await self._list_data_files(slug):
+        names = await self._list_data_files(slug)
+        if names is None:
+            archive = root / f"{slug}.zip"
+            url = f"{self.config.base_url}/competitions/data/download-all/{slug}"
+            await self._download(url, archive, budget=limit)
+            return [str(archive)]
+        for name in names:
             path = (root / name).resolve()
             if not path.is_relative_to(root) or path == root or Path(name).is_absolute():
                 raise ValueError("Download name escapes dataset directory")
@@ -664,19 +692,19 @@ class KaggleAdapter:
                 break
         raise SubmissionError(slug, "Submission receipt not found", submission_id=submission_id)
 
-    async def _list_data_files(self, slug: str) -> list[str]:
-        """List every competition data file, following Kaggle's page tokens.
+    async def _list_data_files(self, slug: str) -> list[str] | None:
+        """List a competition's data files, following Kaggle's page tokens.
 
         Args:
             slug: Validated competition slug.
 
         Returns:
-            Distinct file names in listing order.
+            Distinct file names in listing order, or nothing when the listing
+            continues past the pages read, so the files are too many to
+            download one request at a time.
 
         Raises:
             CompetitionRulesNotAcceptedError: The competition rules are not accepted.
-            ValueError: The listing continues past the page limit, so the dataset
-                would be incomplete.
             httpx.HTTPError: A listing request fails.
 
         Kaggle returns twenty files per page. The first request is unchanged from
@@ -684,7 +712,7 @@ class KaggleAdapter:
         """
         names: dict[str, None] = {}
         token: str | None = None
-        for _ in range(_MAX_FILE_PAGES):
+        for _ in range(_LISTED_FILE_PAGES):
             response = await self._request(
                 "GET",
                 f"/competitions/data/list/{slug}",
@@ -699,9 +727,7 @@ class KaggleAdapter:
             # A page that adds nothing means the token is not advancing the listing.
             if not token or len(names) == before:
                 return list(names)
-        raise ValueError(
-            f"Competition {slug} lists more than {_MAX_FILE_PAGES} pages of data files"
-        )
+        return None
 
     async def _download(self, url: str, path: Path, *, budget: int) -> int:
         """Stream one file to ``path`` atomically, retrying interrupted transfers.

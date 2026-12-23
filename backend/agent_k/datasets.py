@@ -29,6 +29,7 @@ __all__ = (
     "discover_dataset",
     "labeled_rows",
     "read_table",
+    "sample_spelling",
     "table_format",
 )
 
@@ -543,13 +544,14 @@ def _infer_ids(
         column for column in predict.columns if column in train.columns and column not in targets
     ]
     if sample is not None:
-        sample_ids = [
-            column for column in common if column in sample.columns and column not in targets
-        ]
+        spelled = [str(column) for column in sample.columns]
+        sample_ids = [column for column in common if sample_spelling(column, spelled) is not None]
         named_sample_ids = [column for column in sample_ids if _looks_like_id(column)]
         if named_sample_ids:
             return tuple(named_sample_ids)
-        unique_sample_ids = [column for column in sample_ids if sample[column].is_unique]
+        unique_sample_ids = [
+            column for column in sample_ids if sample[sample_spelling(column, spelled)].is_unique
+        ]
         if len(unique_sample_ids) == 1:
             return (unique_sample_ids[0],)
     named = [column for column in common if _looks_like_id(column)]
@@ -559,6 +561,31 @@ def _infer_ids(
     if len(unique) == 1:
         return (unique[0],)
     raise ValueError("could not infer a stable ID column")
+
+
+def sample_spelling(column: str, sample_columns: Sequence[str]) -> str | None:
+    """Find the sample submission's name for a column of the competition's tables.
+
+    Args:
+        column: Column name as the training and prediction tables write it.
+        sample_columns: Column names of the sample submission.
+
+    Returns:
+        The same name when the sample holds it. Otherwise the one sample
+        column that differs only in letter case or punctuation, such as ``ID``
+        for ``id`` or ``passenger_id`` for ``PassengerId``. Nothing when no
+        sample column, or more than one, is spelled that way.
+    """
+    if column in sample_columns:
+        return column
+    key = _name_key(column)
+    matches = [name for name in sample_columns if key and _name_key(name) == key]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _name_key(column: str) -> str:
+    """Reduce a column name to its letters and digits in one case."""
+    return "".join(character for character in column.casefold() if character.isalnum())
 
 
 def _row_numbering(

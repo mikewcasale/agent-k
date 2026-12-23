@@ -10,6 +10,7 @@ import hashlib
 import json
 import shutil
 import time
+from collections.abc import Sequence
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, Final, Literal, Self
@@ -28,6 +29,7 @@ from .datasets import (
     TaskKind,
     labeled_rows,
     read_table,
+    sample_spelling,
 )
 from .metrics import (
     MetricDirection,
@@ -617,15 +619,13 @@ def check_submission_template(manifest: DatasetManifest, *, metric_id: MetricId)
     if manifest.sample_submission is None:
         raise ValueError("a sample submission is required for unambiguous final mapping")
     sample = manifest.sample_submission
-    missing = [column for column in manifest.id_columns if column not in sample.columns]
-    if missing:
-        raise ValueError(f"sample submission lacks identifier columns: {missing}")
+    identifiers = _sample_identifiers(manifest, sample.columns)
     if sample.row_count != manifest.predict.row_count:
         raise ValueError(
             f"sample submission has {sample.row_count} rows but the prediction table has "
             f"{manifest.predict.row_count}"
         )
-    outputs = tuple(column for column in sample.columns if column not in manifest.id_columns)
+    outputs = tuple(column for column in sample.columns if column not in identifiers)
     if not outputs:
         raise ValueError("sample submission has no output columns")
     _submission_column_map(
@@ -685,15 +685,17 @@ def write_submission(
     sample_path = _safe_artifact_path(dataset_root, manifest.sample_submission.path)
     if _sha256(sample_path) != manifest.sample_submission.sha256:
         raise ValueError("sample submission digest does not match the dataset manifest")
-    sample = read_table(sample_path, text_columns=manifest.id_columns)
-    sample_outputs = tuple(
-        str(column) for column in sample.columns if column not in manifest.id_columns
-    )
+    identifiers = _sample_identifiers(manifest, manifest.sample_submission.columns)
+    sample = read_table(sample_path, text_columns=tuple(identifiers))
+    sample_columns = tuple(str(column) for column in sample.columns)
+    sample_outputs = tuple(column for column in sample_columns if column not in identifiers)
     if not sample_outputs:
         raise ValueError("sample submission has no output columns")
-    _validate_evaluation_ids(predictions, sample, manifest.id_columns)
+    # Rows are matched under the tables' identifier names and written under the sample's.
+    template = sample.rename(columns=identifiers)
+    _validate_evaluation_ids(predictions, template, manifest.id_columns)
     aligned = predictions.set_index(list(manifest.id_columns)).loc[
-        sample.set_index(list(manifest.id_columns)).index
+        template.set_index(list(manifest.id_columns)).index
     ]
     mapped = _map_submission_outputs(
         aligned,
@@ -703,10 +705,10 @@ def write_submission(
         resolved_metric,
     )
     submission = pd.concat(
-        (sample.loc[:, list(manifest.id_columns)].reset_index(drop=True), mapped),
+        (sample.loc[:, list(identifiers)].reset_index(drop=True), mapped),
         axis=1,
     )
-    _require_exact_columns(submission, tuple(map(str, sample.columns)), "submission")
+    _require_exact_columns(submission, sample_columns, "submission")
     destination.parent.mkdir(parents=True, exist_ok=True)
     temporary = destination.with_name(f".{destination.name}.tmp")
     submission.to_csv(temporary, index=False)
@@ -858,6 +860,23 @@ def _submission_column_map(
     if len(set(mapping.values())) != len(mapping) or set(mapping.values()) != set(sample_outputs):
         raise ValueError("sample probability columns contain unmapped outputs")
     return mapping
+
+
+def _sample_identifiers(manifest: DatasetManifest, sample_columns: Sequence[str]) -> dict[str, str]:
+    """Map the sample submission's name for each identifier column to the tables' name.
+
+    A sample can spell an identifier differently from the tables, such as ``ID``
+    for ``id``. The submission keeps the sample's spelling, which is the one
+    the competition scores.
+
+    Raises:
+        ValueError: The sample has no column, or more than one, for an identifier.
+    """
+    spelled = {column: sample_spelling(column, sample_columns) for column in manifest.id_columns}
+    missing = [column for column, name in spelled.items() if name is None]
+    if missing or len(set(spelled.values())) != len(spelled):
+        raise ValueError(f"sample submission lacks identifier columns: {missing}")
+    return {name: column for column, name in spelled.items() if name is not None}
 
 
 def _require_exact_columns(

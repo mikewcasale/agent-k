@@ -134,6 +134,9 @@ AGENT_TOOL_TASKS: Final[dict[str, tuple[str, str]]] = {
 
 _EVENT_TEXT_LIMIT: Final[int] = 300
 _EXTRACTION_LIMIT_BYTES: Final[int] = 50_000_000_000
+_ARCHIVE_DEPTH: Final[int] = 3
+"""Levels of archives inside archives that are expanded; deeper ones are left as files."""
+
 _AGENT_FAILURES: Final = (AgentRunError, FallbackExceptionGroup, httpx.HTTPError)
 _BASELINE_ENGINES: Final[dict[DataModality, CandidateEngine]] = {
     DataModality.TABULAR: CandidateEngine.LIGHTGBM,
@@ -1855,35 +1858,48 @@ def _extract_archives(root: Path) -> None:
     repeat a shared file. An entry whose size and checksum match the existing file
     is skipped; a differing one is ambiguous and fails. Archiver metadata entries
     are ignored.
+
+    An archive is removed once every entry of it is in place, so the dataset is
+    stored, checkpointed, and mounted once instead of twice. An archive found
+    inside another is expanded in turn, to a fixed depth and under the same
+    total size limit.
     """
     total = 0
     resolved_root = root.resolve()
-    for path in sorted(root.rglob("*.zip")):
-        with zipfile.ZipFile(path) as archive:
-            for item in archive.infolist():
-                parts = Path(item.filename).parts
-                if "__MACOSX" in parts or parts[-1:] == (".DS_Store",):
+    for _ in range(_ARCHIVE_DEPTH):
+        for path in sorted(root.rglob("*.zip")):
+            total = _extract_archive(path, root, resolved_root, total)
+            path.unlink()
+
+
+def _extract_archive(path: Path, root: Path, resolved_root: Path, total: int) -> int:
+    """Expand one archive beneath ``root`` and return the bytes expanded so far."""
+    with zipfile.ZipFile(path) as archive:
+        for item in archive.infolist():
+            parts = Path(item.filename).parts
+            if "__MACOSX" in parts or parts[-1:] == (".DS_Store",):
+                continue
+            destination = (root / item.filename).resolve()
+            if not destination.is_relative_to(resolved_root) or stat.S_ISLNK(
+                item.external_attr >> 16
+            ):
+                raise ValueError("Dataset archive contains an unsafe path")
+            total += item.file_size
+            if total > _EXTRACTION_LIMIT_BYTES:
+                raise ValueError("Expanded dataset exceeds the configured extraction limit")
+            if item.is_dir():
+                destination.mkdir(parents=True, exist_ok=True)
+                continue
+            if destination.exists():
+                if _matches_entry(destination, item):
                     continue
-                destination = (root / item.filename).resolve()
-                if not destination.is_relative_to(resolved_root) or stat.S_ISLNK(
-                    item.external_attr >> 16
-                ):
-                    raise ValueError("Dataset archive contains an unsafe path")
-                total += item.file_size
-                if total > _EXTRACTION_LIMIT_BYTES:
-                    raise ValueError("Expanded dataset exceeds the configured extraction limit")
-                if item.is_dir():
-                    destination.mkdir(parents=True, exist_ok=True)
-                    continue
-                if destination.exists():
-                    if _matches_entry(destination, item):
-                        continue
-                    raise ValueError(
-                        f"Dataset archive {path.name} conflicts with existing file {item.filename}"
-                    )
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                with archive.open(item) as source, destination.open("xb") as output:
-                    shutil.copyfileobj(source, output)
+                raise ValueError(
+                    f"Dataset archive {path.name} conflicts with existing file {item.filename}"
+                )
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            with archive.open(item) as source, destination.open("xb") as output:
+                shutil.copyfileobj(source, output)
+    return total
 
 
 def _matches_entry(path: Path, item: zipfile.ZipInfo) -> bool:

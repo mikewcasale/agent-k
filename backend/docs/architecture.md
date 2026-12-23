@@ -25,7 +25,8 @@ Pydantic Graph defined in `agent_k.lycurgus`:
    competition whose sample submission is missing, or cannot
    be matched to the prediction rows and columns, is rejected here, before any candidate
    trains. When neither table holds an identifier and the sample submission counts the prediction
-   rows from zero or one, rows are identified by their position in each file. A prediction column
+   rows from zero or one, rows are identified by their position in each file. When only the
+   prediction table and the sample hold an identifier, training rows are identified by position. A prediction column
    the training table lacks is not a feature. A sample submission that spells an identifier
    differently from the tables, such as `ID` for `id`, is filled under its own spelling. The research agent can read the pages the host
    wrote for the competition, such as its evaluation and data description, as bounded plain

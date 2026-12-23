@@ -144,11 +144,13 @@ class DatasetManifest(BaseModel):
     metric_id: str | None = None
     discovery_notes: tuple[str, ...] = ()
     row_identifier_start: Literal[0, 1] | None = None
-    """Number of the first row when the tables hold no identifier column.
+    """Number of the first row of a table that holds no identifier column.
 
-    The single identifier column then exists only in the sample submission, which
-    numbers its rows in prediction-table order. Each table is given that column
-    when it is loaded, counting from this number.
+    When neither table holds one, the single identifier column exists only in
+    the sample submission, which numbers its rows in prediction-table order.
+    When only the training table lacks it, the prediction table's own column
+    identifies its rows. A table without the column is given it when it is
+    loaded, counting from this number.
     """
 
     @model_validator(mode="after")
@@ -215,8 +217,11 @@ def discover_dataset(root: Path, *, metric_id: str | None = None) -> DatasetMani
     numbering = _row_numbering(train, predict, sample, target_columns)
     row_identifier_start: Literal[0, 1] | None = None
     id_columns: tuple[str, ...]
+    prediction_identifier = _prediction_identifier(train, predict, sample, target_columns)
     if numbering is not None:
         id_columns, row_identifier_start = (numbering[0],), numbering[1]
+    elif prediction_identifier is not None:
+        id_columns, row_identifier_start = (prediction_identifier,), 0
     else:
         id_columns = _infer_ids(train, predict, sample, target_columns)
     assigned = {*id_columns, *target_columns}
@@ -225,7 +230,11 @@ def discover_dataset(root: Path, *, metric_id: str | None = None) -> DatasetMani
     )
     if not feature_columns:
         raise ValueError("no feature columns remain after identifying IDs and targets")
-    untrained = [column for column in predict.columns if column not in train.columns]
+    untrained = [
+        column
+        for column in predict.columns
+        if column not in train.columns and column not in assigned
+    ]
 
     image_column, train_image_root, predict_image_root = _infer_image_layout(
         dataset_root,
@@ -253,11 +262,17 @@ def discover_dataset(root: Path, *, metric_id: str | None = None) -> DatasetMani
     )
     if len(train) != len(table):
         notes = (*notes, f"{len(table) - len(train)} training rows lack a target and are unused")
-    if row_identifier_start is not None:
+    if numbering is not None:
         notes = (
             *notes,
             f"rows are identified by position, as the sample submission numbers them in "
             f"{id_columns[0]!r} from {row_identifier_start}",
+        )
+    elif row_identifier_start is not None:
+        notes = (
+            *notes,
+            f"training rows are identified by position, because only the prediction table "
+            f"holds {id_columns[0]!r}",
         )
     if untrained:
         # A model cannot be fitted on a column the training table does not have.
@@ -561,6 +576,46 @@ def _infer_ids(
     if len(unique) == 1:
         return (unique[0],)
     raise ValueError("could not infer a stable ID column")
+
+
+def _prediction_identifier(
+    train: pd.DataFrame,
+    predict: pd.DataFrame,
+    sample: pd.DataFrame | None,
+    targets: tuple[str, ...],
+) -> str | None:
+    """Recognize an identifier the prediction table and sample hold but training rows lack.
+
+    Args:
+        train: Labeled training rows.
+        predict: Prediction table.
+        sample: Sample submission, when the competition ships one.
+        targets: Inferred target columns.
+
+    Returns:
+        The prediction table's identifier column, or nothing when the training
+        table shares an identifier with the sample.
+
+    Some competitions number only the rows to be predicted. The layout is
+    accepted when exactly one prediction column is named by the sample, the
+    training table lacks it, and it gives every prediction row a distinct
+    value. Training rows are then identified by their position in the file,
+    which no submission ever reports.
+    """
+    if sample is None:
+        return None
+    spelled = [str(column) for column in sample.columns]
+    named = [
+        column
+        for column in predict.columns
+        if column not in targets and sample_spelling(column, spelled) is not None
+    ]
+    if len(named) != 1 or named[0] in train.columns:
+        return None
+    values = predict[named[0]]
+    if values.isna().any() or not values.is_unique:
+        return None
+    return str(named[0])
 
 
 def sample_spelling(column: str, sample_columns: Sequence[str]) -> str | None:

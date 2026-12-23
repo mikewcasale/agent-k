@@ -152,6 +152,28 @@ def test_archives_repeating_an_extracted_file_expand_once(tmp_path: Path) -> Non
     assert (root / "train.csv").read_text(encoding="utf-8") == table
     assert (root / "nested" / "test.csv").read_text(encoding="utf-8") == table
     assert not (root / "__MACOSX").exists() and not (root / ".DS_Store").exists()
+    # Each archive is removed once expanded, so the dataset is stored once.
+    assert sorted(path.name for path in root.rglob("*") if path.is_file()) == [
+        "test.csv",
+        "train.csv",
+    ]
+
+
+def test_an_archive_inside_the_competition_archive_is_expanded_in_turn(tmp_path: Path) -> None:
+    root = tmp_path / "dataset"
+    root.mkdir()
+    frame = load_diabetes(as_frame=True).frame
+    inner = tmp_path / "train.csv.zip"
+    with zipfile.ZipFile(inner, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("train.csv", frame.iloc[:300].to_csv(index=False))
+    with zipfile.ZipFile(root / "competition.zip", "w") as archive:
+        archive.write(inner, "train.csv.zip")
+        archive.writestr("test.csv", frame.iloc[300:].to_csv(index=False))
+
+    _extract_archives(root)
+
+    assert sorted(path.name for path in root.iterdir()) == ["test.csv", "train.csv"]
+    assert len(pd.read_csv(root / "train.csv")) == 300
 
 
 def test_archive_entry_conflicting_with_an_existing_file_is_rejected(tmp_path: Path) -> None:

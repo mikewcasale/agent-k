@@ -7,7 +7,7 @@ Licensed under the MIT License.
 from __future__ import annotations as _annotations
 
 from enum import StrEnum
-from typing import Final
+from typing import Any, Final, cast
 from urllib.parse import quote
 
 import numpy as np
@@ -32,6 +32,7 @@ from sklearn.metrics import (
 from sklearn.preprocessing import label_binarize
 
 __all__ = (
+    "CUTOFF_METRICS",
     "MetricDirection",
     "MetricId",
     "MetricSpec",
@@ -39,6 +40,7 @@ __all__ = (
     "metric_spec",
     "prediction_columns",
     "score_predictions",
+    "tune_cutoff",
     "validate_prediction_values",
 )
 
@@ -62,6 +64,18 @@ class MetricId(StrEnum):
     QWK = "qwk"
     MAP = "map"
     NDCG = "ndcg"
+
+
+CUTOFF_METRICS: Final[frozenset[MetricId]] = frozenset(
+    {MetricId.ACCURACY, MetricId.BALANCED_ACCURACY, MetricId.F1, MetricId.MCC}
+)
+"""Label metrics a binary decision cutoff can be tuned for from confusion counts."""
+
+_CUTOFF_GRID: Final[int] = 99
+_CUTOFF_WINDOW: Final[int] = 9
+_CUTOFF_NOISE: Final[float] = 0.5
+"""Trial cutoffs, how many neighbors a score is averaged over, and the gain over 0.5,
+in units of ``1 / sqrt(rows)``, that a tuned cutoff must exceed."""
 
 
 class MetricDirection(StrEnum):
@@ -212,6 +226,53 @@ def score_predictions(
     if kind is PredictionKind.PROBABILITY:
         return _score_probabilities(metric_id, truth, numeric, class_labels)
     return _score_values(metric_id, np.asarray(truth, dtype=np.float64), numeric)
+
+
+def tune_cutoff(
+    metric_id: MetricId,
+    positive: npt.NDArray[Any],
+    probability: npt.NDArray[Any],
+) -> float:
+    """Choose the positive-class cutoff that scores best on held-out training rows.
+
+    Args:
+        metric_id: Label metric the candidate is scored on.
+        positive: Whether each training row belongs to the positive class.
+        probability: Each row's positive-class probability from models that did
+            not fit it.
+
+    Returns:
+        The best of ninety-nine evenly spaced cutoffs, or 0.5 when no cutoff
+        clearly beats it.
+
+    A label metric moves in steps as the cutoff crosses single rows, so the score
+    is averaged over neighboring cutoffs before the best is chosen. The default is
+    kept unless the best averaged score exceeds the score at 0.5 by more than
+    ``0.5 / sqrt(rows)``, the scale of the metric's sampling noise.
+    """
+    grid = np.linspace(0.0, 1.0, _CUTOFF_GRID + 2)[1:-1]
+    ranked_positive = np.sort(probability[positive])
+    ranked_negative = np.sort(probability[~positive])
+    true_positive = len(ranked_positive) - np.searchsorted(ranked_positive, grid)
+    false_positive = len(ranked_negative) - np.searchsorted(ranked_negative, grid)
+    scores = _confusion_score(
+        metric_id,
+        true_positive.astype(np.float64),
+        false_positive.astype(np.float64),
+        (len(ranked_positive) - true_positive).astype(np.float64),
+        (len(ranked_negative) - false_positive).astype(np.float64),
+    )
+    margin = _CUTOFF_WINDOW // 2
+    smoothed = np.convolve(
+        np.pad(scores, margin, mode="edge"),
+        np.full(_CUTOFF_WINDOW, 1.0 / _CUTOFF_WINDOW),
+        mode="valid",
+    )
+    default = smoothed[_CUTOFF_GRID // 2]
+    if smoothed.max() - default <= _CUTOFF_NOISE / np.sqrt(len(probability)):
+        return 0.5
+    best = grid[smoothed >= smoothed.max() - 1e-12]
+    return float(best[np.argmin(np.abs(best - 0.5))])
 
 
 def _score_labels(
@@ -370,3 +431,43 @@ def _score_average_precision(
         return float(average_precision_score(truth_strings == labels[-1], predictions.reshape(-1)))
     binary = label_binarize(truth_strings, classes=list(labels))
     return float(average_precision_score(binary, predictions, average="macro"))
+
+
+def _confusion_score(
+    metric_id: MetricId,
+    true_positive: npt.NDArray[Any],
+    false_positive: npt.NDArray[Any],
+    false_negative: npt.NDArray[Any],
+    true_negative: npt.NDArray[Any],
+) -> npt.NDArray[Any]:
+    """Score binary confusion counts; an undefined ratio scores zero, as scikit-learn does."""
+
+    def ratio(numerator: npt.NDArray[Any], denominator: npt.NDArray[Any]) -> Any:
+        return np.divide(
+            numerator, denominator, out=np.zeros_like(numerator), where=denominator > 0.0
+        )
+
+    if metric_id is MetricId.ACCURACY:
+        total = true_positive + false_positive + false_negative + true_negative
+        return cast("npt.NDArray[np.float64]", ratio(true_positive + true_negative, total))
+    if metric_id is MetricId.F1:
+        return cast(
+            "npt.NDArray[Any]",
+            ratio(2.0 * true_positive, 2.0 * true_positive + false_positive + false_negative),
+        )
+    if metric_id is MetricId.BALANCED_ACCURACY:
+        recall = ratio(true_positive, true_positive + false_negative)
+        specificity = ratio(true_negative, true_negative + false_positive)
+        return cast("npt.NDArray[np.float64]", (recall + specificity) / 2.0)
+    if metric_id is MetricId.MCC:
+        spread = np.sqrt(
+            (true_positive + false_positive)
+            * (true_positive + false_negative)
+            * (true_negative + false_positive)
+            * (true_negative + false_negative)
+        )
+        return cast(
+            "npt.NDArray[Any]",
+            ratio(true_positive * true_negative - false_positive * false_negative, spread),
+        )
+    raise ValueError(f"no decision threshold can be tuned for {metric_id.value}")

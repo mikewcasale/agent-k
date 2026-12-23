@@ -28,18 +28,16 @@ from agent_k.evaluator import (
     write_submission,
 )
 from agent_k.evolution import write_seed_program
-from agent_k.metrics import MetricId, score_predictions
+from agent_k.metrics import MetricId, _confusion_score, score_predictions, tune_cutoff
 from agent_k.mission import _RESAMPLED_LIGHTGBM
 from agent_k.tabular import (
     FeatureTransform,
-    _confusion_score,
     _model_feature_names,
     _partitions,
     _prepare_lightgbm_features,
     _rate,
     _TrainingPlan,
     _tune_rating_cutoffs,
-    _tune_threshold,
     describe_hyperparameters,
     run_candidate,
     tuned_decision_supported,
@@ -349,9 +347,9 @@ def test_cutoff_stays_at_one_half_without_clear_held_out_evidence() -> None:
     informative = 1.0 - feature / feature.max()
 
     # Probabilities that already separate the classes at 0.5 leave nothing to gain.
-    assert _tune_threshold(MetricId.F1, positive, np.where(positive, 0.9, 0.1)) == 0.5
+    assert tune_cutoff(MetricId.F1, positive, np.where(positive, 0.9, 0.1)) == 0.5
     # This feature separates the classes far above 0.5, so the cutoff has to move.
-    assert _tune_threshold(MetricId.F1, positive, informative) > 0.5
+    assert tune_cutoff(MetricId.F1, positive, informative) > 0.5
 
 
 @pytest.mark.parametrize(

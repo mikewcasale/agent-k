@@ -35,7 +35,14 @@ from .evaluator import (
     write_candidate_predictions,
 )
 from .losses import LightGBMObjective, LossId, LossSpec, build_lightgbm_objective
-from .metrics import MetricId, PredictionKind, metric_spec, prediction_columns
+from .metrics import (
+    CUTOFF_METRICS,
+    MetricId,
+    PredictionKind,
+    metric_spec,
+    prediction_columns,
+    tune_cutoff,
+)
 
 __all__ = (
     "FeatureTransform",
@@ -58,13 +65,8 @@ _HOLDOUT_FRACTION: Final[float] = 0.15
 _REPORTED_FEATURES: Final[int] = 20
 """Most features, by share of split gain, a candidate reports back to the search."""
 
-_THRESHOLD_GRID: Final[int] = 99
-_THRESHOLD_WINDOW: Final[int] = 9
 _THRESHOLD_NOISE: Final[float] = 0.5
-_THRESHOLD_METRICS: Final[frozenset[MetricId]] = frozenset(
-    {MetricId.ACCURACY, MetricId.BALANCED_ACCURACY, MetricId.F1, MetricId.MCC}
-)
-"""Label metrics a binary cutoff can be tuned for from confusion counts."""
+"""Held-out gain, in units of ``1 / sqrt(rows)``, that tuned rating cutoffs must exceed."""
 
 _RATING_GRID: Final[int] = 39
 _RATING_ROUNDS: Final[int] = 3
@@ -859,7 +861,7 @@ def _fit_lightgbm_classifier(
     if tuned and (plan.folds < 2 or not tuned_decision_supported(spec.metric_id, labels)):
         raise ValueError(
             "decision_threshold='tuned' requires folds >= 2 and either binary classification "
-            f"scored on one of {sorted(metric.value for metric in _THRESHOLD_METRICS)} or "
+            f"scored on one of {sorted(metric.value for metric in CUTOFF_METRICS)} or "
             f"integer ratings scored on {MetricId.QWK.value}"
         )
     observed = set(target)
@@ -933,7 +935,7 @@ def _fit_lightgbm_classifier(
             hard = _rate(probabilities, ratings, cutoffs)
     elif held_out is not None:
         scored = np.isfinite(held_out[:, 1])
-        threshold = _tune_threshold(spec.metric_id, (encoded == 1)[scored], held_out[scored, 1])
+        threshold = tune_cutoff(spec.metric_id, (encoded == 1)[scored], held_out[scored, 1])
         decision["decision_threshold"] = threshold
         hard = (probabilities[:, 1] >= threshold).astype(np.int64)
     return {columns[0]: np.asarray([labels[index] for index in hard], dtype=object)}, decision
@@ -952,7 +954,7 @@ def tuned_decision_supported(metric_id: MetricId, class_labels: tuple[str, ...])
     """
     if metric_id is MetricId.QWK:
         return len(class_labels) >= 2 and _ratings(class_labels) is not None
-    return len(class_labels) == 2 and metric_id in _THRESHOLD_METRICS
+    return len(class_labels) == 2 and metric_id in CUTOFF_METRICS
 
 
 def _ratings(labels: tuple[str, ...]) -> np.ndarray[Any, Any] | None:
@@ -1207,93 +1209,6 @@ def _fit_lightgbm_ensemble(
     if held_out is not None:
         held_out[~covered] = np.nan
     return np.mean(predictions, axis=0), held_out
-
-
-def _tune_threshold(
-    metric_id: MetricId,
-    positive: np.ndarray[Any, Any],
-    probability: np.ndarray[Any, Any],
-) -> float:
-    """Choose the positive-class cutoff that scores best on held-out training rows.
-
-    Args:
-        metric_id: Label metric the candidate is scored on.
-        positive: Whether each training row belongs to the positive class.
-        probability: Each row's positive-class probability from models that did
-            not fit it.
-
-    Returns:
-        The best of ninety-nine evenly spaced cutoffs, or 0.5 when no cutoff
-        clearly beats it.
-
-    A label metric moves in steps as the cutoff crosses single rows, so the score
-    is averaged over neighboring cutoffs before the best is chosen. The default is
-    kept unless the best averaged score exceeds the score at 0.5 by more than
-    ``0.5 / sqrt(rows)``, the scale of the metric's sampling noise.
-    """
-    grid = np.linspace(0.0, 1.0, _THRESHOLD_GRID + 2)[1:-1]
-    ranked_positive = np.sort(probability[positive])
-    ranked_negative = np.sort(probability[~positive])
-    true_positive = len(ranked_positive) - np.searchsorted(ranked_positive, grid)
-    false_positive = len(ranked_negative) - np.searchsorted(ranked_negative, grid)
-    scores = _confusion_score(
-        metric_id,
-        true_positive.astype(np.float64),
-        false_positive.astype(np.float64),
-        (len(ranked_positive) - true_positive).astype(np.float64),
-        (len(ranked_negative) - false_positive).astype(np.float64),
-    )
-    margin = _THRESHOLD_WINDOW // 2
-    smoothed = np.convolve(
-        np.pad(scores, margin, mode="edge"),
-        np.full(_THRESHOLD_WINDOW, 1.0 / _THRESHOLD_WINDOW),
-        mode="valid",
-    )
-    default = smoothed[_THRESHOLD_GRID // 2]
-    if smoothed.max() - default <= _THRESHOLD_NOISE / np.sqrt(len(probability)):
-        return 0.5
-    best = grid[smoothed >= smoothed.max() - 1e-12]
-    return float(best[np.argmin(np.abs(best - 0.5))])
-
-
-def _confusion_score(
-    metric_id: MetricId,
-    true_positive: np.ndarray[Any, Any],
-    false_positive: np.ndarray[Any, Any],
-    false_negative: np.ndarray[Any, Any],
-    true_negative: np.ndarray[Any, Any],
-) -> np.ndarray[Any, Any]:
-    """Score binary confusion counts; an undefined ratio scores zero, as scikit-learn does."""
-
-    def ratio(numerator: np.ndarray[Any, Any], denominator: np.ndarray[Any, Any]) -> Any:
-        return np.divide(
-            numerator, denominator, out=np.zeros_like(numerator), where=denominator > 0.0
-        )
-
-    if metric_id is MetricId.ACCURACY:
-        total = true_positive + false_positive + false_negative + true_negative
-        return cast("np.ndarray[Any, Any]", ratio(true_positive + true_negative, total))
-    if metric_id is MetricId.F1:
-        return cast(
-            "np.ndarray[Any, Any]",
-            ratio(2.0 * true_positive, 2.0 * true_positive + false_positive + false_negative),
-        )
-    if metric_id is MetricId.BALANCED_ACCURACY:
-        recall = ratio(true_positive, true_positive + false_negative)
-        specificity = ratio(true_negative, true_negative + false_positive)
-        return cast("np.ndarray[Any, Any]", (recall + specificity) / 2.0)
-    if metric_id is MetricId.MCC:
-        spread = np.sqrt(
-            (true_positive + false_positive)
-            * (true_positive + false_negative)
-            * (true_negative + false_positive)
-            * (true_negative + false_negative)
-        )
-        return cast(
-            "np.ndarray[Any, Any]",
-            ratio(true_positive * true_negative - false_positive * false_negative, spread),
-        )
-    raise ValueError(f"no decision threshold can be tuned for {metric_id.value}")
 
 
 def _repeat(offset: _Offset, rows: int) -> np.ndarray[Any, Any]:

@@ -364,7 +364,8 @@ def read_table(path: Path, *, text_columns: Sequence[str] = ()) -> pd.DataFrame:
     A ``.csv`` file whose header holds one name with a semicolon in it is
     separated by semicolons, as spreadsheets write it where the comma is the
     decimal mark. Its columns of numbers written that way, such as ``7,4``,
-    are read as numbers.
+    are read as numbers. Spaces around a column name are removed when the
+    names stay distinct, so ``" Age"`` in one file is ``Age`` in another.
     """
     kind = table_format(path)
     if kind is None:
@@ -380,21 +381,27 @@ def read_table(path: Path, *, text_columns: Sequence[str] = ()) -> pd.DataFrame:
 def _read_delimited(
     path: Path, separator: str, text_columns: Sequence[str], encoding: str
 ) -> pd.DataFrame:
-    """Read one delimited-text table, settling its separator from its header."""
+    """Read one delimited-text table, settling its separator and names from its header."""
     header = pd.read_csv(path, sep=separator, nrows=0, encoding=encoding)
     semicolons = separator == "," and header.shape[1] == 1 and ";" in str(header.columns[0])
     if semicolons:
         separator = ";"
         header = pd.read_csv(path, sep=separator, nrows=0, encoding=encoding)
+    written = [str(column) for column in header.columns]
+    names = [name.strip() for name in written]
+    if len(set(names)) != len(names):
+        names = written
+    kept = set(text_columns)
     frame = pd.read_csv(
         path,
         sep=separator,
         low_memory=False,
-        dtype=dict.fromkeys(text_columns, str),
+        dtype={column: str for column, name in zip(written, names, strict=True) if name in kept},
         encoding=encoding,
     )
+    frame.columns = pd.Index(names)
     if semicolons:
-        _parse_decimal_commas(frame, exclude=set(text_columns))
+        _parse_decimal_commas(frame, exclude=kept)
     return frame
 
 

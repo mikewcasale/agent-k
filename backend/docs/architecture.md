@@ -21,7 +21,8 @@ Pydantic Graph defined in `agent_k.lycurgus`:
 2. Research downloads the actual competition files, discovers their structure, and creates trusted
    validation and acceptance splits. Tables are read from comma- or tab-separated text,
    gzip-compressed or not, and from Parquet. A `.csv` file separated by semicolons is read as
-   one, with its decimal commas as numbers. A competition whose sample submission is missing, or cannot
+   one, with its decimal commas as numbers. Spaces around a column name are removed. A
+   competition whose sample submission is missing, or cannot
    be matched to the prediction rows and columns, is rejected here, before any candidate
    trains. When neither table holds an identifier and the sample submission counts the prediction
    rows from zero or one, rows are identified by their position in each file. A prediction column

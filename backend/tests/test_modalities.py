@@ -29,6 +29,7 @@ from agent_k.evaluator import (
     evaluate_candidate,
 )
 from agent_k.metrics import MetricId, score_predictions
+from agent_k.mission import text_challenger_parameters
 from agent_k.text import (
     batches_by_length,
     describe_hyperparameters as describe_text_hyperparameters,
@@ -548,3 +549,19 @@ def test_tfidf_contract_describes_every_accepted_hyperparameter() -> None:
 
     for name in ("char_ngram_max", "decision_threshold", "folds", "text_columns", "ngram_max"):
         assert f'"{name}"' in contract
+
+
+def test_character_challenger_beats_the_plain_text_baseline_on_real_documentation(
+    tmp_path: Path,
+) -> None:
+    table = _documentation(np, pd)
+    root = tmp_path / "documentation"
+    manifest = _write_documentation(root, table, MetricId.F1)
+    settings = text_challenger_parameters(MetricId.F1, manifest.class_labels)
+
+    plain, _ = _documentation_score(root, manifest, table, MetricId.F1, {})
+    challenger, evidence = _documentation_score(root, manifest, table, MetricId.F1, dict(settings))
+
+    assert settings == {"char_ngram_max": 5, "decision_threshold": "tuned"}
+    assert evidence["decision_threshold"] is not None
+    assert challenger > plain + 0.05

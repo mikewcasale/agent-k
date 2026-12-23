@@ -74,7 +74,7 @@ from .exceptions import RateLimitError
 from .hints import TargetProfile, describe_features, profile_training_data, summarize_profile
 from .kaggle import KaggleAdapter, KaggleSettings
 from .lobbyist import LobbyistDeps, lobbyist_agent, search_candidates
-from .metrics import MetricDirection, MetricId
+from .metrics import CUTOFF_METRICS, MetricDirection, MetricId
 from .models import Competition, MissionCriteria, Submission
 from .providers import resolve_model
 from .sandbox import SandboxLimits, SandboxRequest, run_candidate_sandbox
@@ -121,6 +121,7 @@ __all__ = (
     "run_mission",
     "submission_refused",
     "summarize_tool_result",
+    "text_challenger_parameters",
     "transformer_challenger_blocker",
 )
 
@@ -154,6 +155,13 @@ _RESAMPLED_LIGHTGBM: Final[dict[str, JsonValue]] = {
 
 _LOGARITHMIC_METRICS: Final[frozenset[MetricId]] = frozenset({MetricId.RMSLE, MetricId.MAPE})
 """Metrics of relative error, which a challenger fits in log space when targets allow."""
+
+_CHARACTER_TFIDF: Final[dict[str, JsonValue]] = {"char_ngram_max": 5}
+"""Settings for the stronger TF-IDF challenger: character n-grams beside the words."""
+
+_CHARACTER_COST: Final[float] = 20.0
+"""Most the character challenger was measured to cost relative to the plain text
+baseline, with its decision cutoff tuned on five folds."""
 
 _TRANSFORMER_CHALLENGER: Final[dict[str, JsonValue]] = {"device_policy": "cuda_required"}
 """Settings for the fine-tuned text challenger, which fails at once without its GPU."""
@@ -419,6 +427,7 @@ class MissionContext:
         if state.criteria.enable_kumo and manifest.problem_type.modality is DataModality.TABULAR:
             await self._kumo_challenger(state, program)
         if engine is CandidateEngine.TFIDF_LINEAR:
+            await self._character_challenger(state, program, elapsed)
             await self._transformer_challenger(state, program, time.monotonic() - phase_started)
         if state.legacy_program_code:
             await self._legacy_challenger(state)
@@ -739,17 +748,100 @@ class MissionContext:
                 ),
             },
         )
+        await self._measure_challenger(
+            state,
+            program,
+            lambda: spec,
+            name="Cross-validated LightGBM",
+            reference="plain baseline",
+            failure="Cross-validated LightGBM failed",
+        )
+
+    async def _character_challenger(
+        self, state: MissionState, program: Path, baseline_seconds: float
+    ) -> None:
+        """Measure a TF-IDF model that also reads character n-grams against the text baseline.
+
+        The plain baseline weighs whole words and always chooses the more
+        probable class. The challenger adds character n-grams, which match a
+        word to its misspellings and inflections, and tunes the decision cutoff
+        where the metric and classes allow one. It needs no GPU or model files.
+        It becomes the starting point for evolution only when it scores better
+        on the same trusted validation rows; the plain baseline stays the
+        acceptance reference either way. It is skipped when the baseline's
+        measured duration shows it cannot finish inside the evaluation limit
+        and the phase.
+        """
+        manifest, splits = _dataset(state)
+        if not challenger_affordable(
+            baseline_seconds,
+            evaluation_seconds=self._wall_seconds(state),
+            remaining_seconds=self.settings.phase_timeout_seconds - baseline_seconds,
+            cost=_CHARACTER_COST,
+        ):
+            await self.emitter.emit(
+                "task-progress",
+                {
+                    "taskId": "prototype-baseline",
+                    "progress": 100,
+                    "message": "Character n-gram TF-IDF skipped: the plain baseline took "
+                    f"{baseline_seconds:.0f} seconds, so it would not fit the budget",
+                },
+            )
+            return
+        metric = _metric(_competition(state))
+        await self._measure_challenger(
+            state,
+            program,
+            lambda: build_candidate_spec(
+                splits.validation,
+                candidate_id="baseline-characters",
+                engine=CandidateEngine.TFIDF_LINEAR,
+                metric_id=metric,
+                hyperparameters=text_challenger_parameters(metric, manifest.class_labels),
+            ),
+            name="Character n-gram TF-IDF",
+            reference="plain baseline",
+            failure="Character n-gram TF-IDF failed",
+        )
+
+    async def _measure_challenger(
+        self,
+        state: MissionState,
+        program: Path,
+        build: Callable[[], CandidateSpec],
+        *,
+        name: str,
+        reference: str,
+        failure: str,
+    ) -> None:
+        """Score one challenger on validation rows and start evolution from it when it wins.
+
+        Args:
+            state: Mission state holding the candidate evolution would start from.
+            program: Seed program the challenger runs under its own settings.
+            build: Builds the challenger's contract; a missing asset fails here.
+            name: What the challenger is called at the start of a report.
+            reference: What the candidate it is measured against is called.
+            failure: Start of the report when the challenger cannot be measured.
+
+        A challenger that fails is reported and leaves the state unchanged, so
+        the mission continues from the candidate it already measured.
+        """
+        if state.baseline is None:
+            raise ValueError("A measured baseline is required before a challenger")
         try:
+            spec = build()
             result, feedback = await asyncio.to_thread(
                 evaluate_with_feedback, program, self._evaluation_context(state, spec)
             )
-        except (ValueError, OSError) as exc:
+        except (ValueError, OSError, RuntimeError) as exc:
             await self.emitter.emit(
                 "task-error",
                 {
                     "taskId": "prototype-baseline",
                     "error": _bounded(str(exc)),
-                    "message": "Cross-validated LightGBM failed; retaining the plain baseline",
+                    "message": f"{failure}; retaining the {reference}",
                 },
             )
             return
@@ -760,9 +852,9 @@ class MissionContext:
             {
                 "taskId": "prototype-baseline",
                 "progress": 100,
-                "message": f"Cross-validated LightGBM scored {result.score:.6g} against the "
-                f"plain baseline's {state.baseline.score:.6g} on validation; "
-                + ("evolution starts from it" if selected else "the plain baseline is kept"),
+                "message": f"{name} scored {result.score:.6g} against the "
+                f"{reference}'s {state.baseline.score:.6g} on validation; "
+                + ("evolution starts from it" if selected else f"the {reference} is kept"),
             },
         )
         if selected:
@@ -846,8 +938,10 @@ class MissionContext:
                 {"taskId": "prototype-baseline", "progress": 100, "message": blocker},
             )
             return
-        try:
-            spec = build_candidate_spec(
+        await self._measure_challenger(
+            state,
+            program,
+            lambda: build_candidate_spec(
                 splits.validation,
                 candidate_id="transformer",
                 engine=CandidateEngine.TRANSFORMER,
@@ -856,34 +950,11 @@ class MissionContext:
                 offline_assets=self._offline_assets(
                     CandidateEngine.TRANSFORMER, Path(splits.validation.candidate_input_root)
                 ),
-            )
-            result, feedback = await asyncio.to_thread(
-                evaluate_with_feedback, program, self._evaluation_context(state, spec)
-            )
-        except (ValueError, OSError, RuntimeError) as exc:
-            await self.emitter.emit(
-                "task-error",
-                {
-                    "taskId": "prototype-baseline",
-                    "error": _bounded(str(exc)),
-                    "message": "Transformer fine-tuning failed; retaining the TF-IDF baseline",
-                },
-            )
-            return
-        state.baselines.append(result)
-        selected = _better(result, state.baseline)
-        await self.emitter.emit(
-            "task-progress",
-            {
-                "taskId": "prototype-baseline",
-                "progress": 100,
-                "message": f"The fine-tuned transformer scored {result.score:.6g} against the "
-                f"TF-IDF baseline's {state.baseline.score:.6g} on validation; "
-                + ("evolution starts from it" if selected else "the TF-IDF baseline is kept"),
-            },
+            ),
+            name="The fine-tuned transformer",
+            reference="TF-IDF baseline",
+            failure="Transformer fine-tuning failed",
         )
-        if selected:
-            state.baseline, state.baseline_spec, state.baseline_feedback = result, spec, feedback
 
     def _offline_assets(self, engine: CandidateEngine, input_root: Path) -> dict[str, str]:
         sources = {
@@ -1388,13 +1459,16 @@ def challenger_affordable(
     *,
     evaluation_seconds: float,
     remaining_seconds: float,
+    cost: float = _RESAMPLING_COST,
 ) -> bool:
-    """Decide whether a resampled LightGBM challenger fits the prototype budget.
+    """Decide whether a costlier challenger of the plain baseline fits the prototype budget.
 
     Args:
         baseline_seconds: Measured duration of the plain baseline evaluation.
         evaluation_seconds: Longest a single candidate evaluation may run.
         remaining_seconds: Time left before the phase deadline.
+        cost: How many times the baseline's duration the challenger is projected
+            to take; the resampled LightGBM challenger's by default.
 
     Returns:
         Whether the challenger is expected to finish inside one evaluation and
@@ -1404,7 +1478,7 @@ def challenger_affordable(
     can still reach the evaluation limit; it is then reported and the plain
     baseline is kept. The remaining-time check is what protects the phase.
     """
-    projected = baseline_seconds * _RESAMPLING_COST
+    projected = baseline_seconds * cost
     return projected <= evaluation_seconds and remaining_seconds >= 2 * evaluation_seconds
 
 
@@ -1444,6 +1518,28 @@ def challenger_parameters(
         )
     ):
         parameters["target_transform"] = "log1p"
+    return parameters
+
+
+def text_challenger_parameters(
+    metric: MetricId, class_labels: tuple[str, ...]
+) -> dict[str, JsonValue]:
+    """Choose the character n-gram TF-IDF challenger's settings for one competition.
+
+    Args:
+        metric: Trusted competition metric.
+        class_labels: Classes of a classification target; empty for regression.
+
+    Returns:
+        Character n-grams up to five long beside the words, with a tuned
+        decision cutoff for two classes scored on a label metric.
+
+    The challenger replaces the plain baseline only when it scores better on
+    trusted validation rows, so a setting that hurts leaves the baseline in place.
+    """
+    parameters = dict(_CHARACTER_TFIDF)
+    if len(class_labels) == 2 and metric in CUTOFF_METRICS:
+        parameters["decision_threshold"] = "tuned"
     return parameters
 
 

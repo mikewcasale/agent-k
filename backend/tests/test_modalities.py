@@ -8,6 +8,7 @@ from __future__ import annotations as _annotations
 
 import csv
 import hashlib
+import inspect
 import json
 import os
 import shutil
@@ -16,6 +17,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pytest
+import scipy.stats
 from PIL import Image
 from sklearn.datasets import load_digits, load_wine
 
@@ -26,9 +28,10 @@ from agent_k.evaluator import (
     build_submission_spec,
     evaluate_candidate,
 )
-from agent_k.metrics import MetricId
+from agent_k.metrics import MetricId, score_predictions
 from agent_k.text import (
     batches_by_length,
+    describe_hyperparameters as describe_text_hyperparameters,
     learning_rate_factor,
     run_candidate as run_text_candidate,
 )
@@ -416,3 +419,87 @@ def test_learning_rate_rises_over_warmup_then_holds_or_falls_to_the_last_step() 
     assert constant[:4] == linear[:4]
     assert constant[4:] == [1.0] * 16
     assert learning_rate_factor(0, 20, schedule="constant", warmup_fraction=0.0) == 1.0
+
+
+def _documentation(*libraries: object) -> pd.DataFrame:
+    """Return real text: the summary line of each public callable a library documents.
+
+    Each row names the callable, the library that documents it, and the first
+    paragraph of its documentation as the installed library ships it.
+    """
+    rows: list[dict[str, str]] = []
+    for library in libraries:
+        label = str(getattr(library, "__name__", "")).split(".")[0]
+        for member in sorted(dir(library)):
+            documented = getattr(library, member)
+            if member.startswith("_") or not callable(documented):
+                continue
+            summary = " ".join((inspect.getdoc(documented) or "").split("\n\n")[0].split())
+            if len(summary) >= 20:
+                rows.append({"name": f"{label}.{member}", "library": label, "summary": summary})
+    table = pd.DataFrame(rows).drop_duplicates("summary")
+    return table.sample(frac=1.0, random_state=0).reset_index(drop=True)
+
+
+def _write_documentation(root: Path, table: pd.DataFrame, metric: MetricId) -> DatasetManifest:
+    root.mkdir()
+    cut = int(len(table) * 0.75)
+    table.iloc[:cut].to_csv(root / "train.csv", index=False)
+    table.iloc[cut:].drop(columns="library").to_csv(root / "test.csv", index=False)
+    table.iloc[cut:][["name", "library"]].to_csv(root / "sample_submission.csv", index=False)
+    return discover_dataset(root, metric_id=metric.value)
+
+
+def _documentation_score(
+    root: Path,
+    manifest: DatasetManifest,
+    table: pd.DataFrame,
+    metric: MetricId,
+    hyperparameters: dict[str, object],
+) -> tuple[float, dict[str, object]]:
+    """Fit the TF-IDF candidate and score its predictions for the held-out summaries."""
+    name = "-".join(f"{key}-{value}" for key, value in hyperparameters.items()) or "default"
+    spec = build_submission_spec(
+        manifest,
+        candidate_id=name,
+        engine=CandidateEngine.TFIDF_LINEAR,
+        metric_id=metric,
+        hyperparameters=json.loads(json.dumps(hyperparameters)),
+    )
+    output = root.parent / f"out-{name}"
+    result = run_text_candidate(spec, root, output)
+    predicted = pd.read_csv(output / "predictions.csv").set_index("name")["library"]
+    held = table.iloc[int(len(table) * 0.75) :].set_index("name")["library"]
+    score = score_predictions(
+        metric,
+        held.to_numpy(),
+        predicted.loc[held.index].to_numpy(),
+        class_labels=manifest.class_labels,
+    )
+    return score, dict(result.diagnostics)
+
+
+def test_character_ngrams_are_weighed_beside_words_on_real_documentation(tmp_path: Path) -> None:
+    table = _documentation(np, pd, scipy.stats)
+    root = tmp_path / "documentation"
+    manifest = _write_documentation(root, table, MetricId.ACCURACY)
+
+    words, word_evidence = _documentation_score(root, manifest, table, MetricId.ACCURACY, {})
+    both, evidence = _documentation_score(
+        root, manifest, table, MetricId.ACCURACY, {"char_ngram_max": 5}
+    )
+
+    assert manifest.problem_type is ProblemType.TEXT_CLASSIFICATION
+    assert manifest.text_column == "summary" and len(manifest.class_labels) == 3
+    assert "character_vocabulary_size" not in word_evidence
+    assert evidence["vocabulary_size"] == word_evidence["vocabulary_size"]
+    assert int(str(evidence["character_vocabulary_size"])) > int(str(evidence["vocabulary_size"]))
+    # Three libraries of unequal size: the largest holds about half of the summaries.
+    assert words > 0.75 and both >= words
+
+
+def test_tfidf_contract_describes_every_accepted_hyperparameter() -> None:
+    contract = describe_text_hyperparameters(CandidateEngine.TFIDF_LINEAR)
+
+    for name in ("char_ngram_max", "ngram_max", "min_df"):
+        assert f'"{name}"' in contract

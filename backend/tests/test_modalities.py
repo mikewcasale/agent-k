@@ -498,8 +498,36 @@ def test_character_ngrams_are_weighed_beside_words_on_real_documentation(tmp_pat
     assert words > 0.75 and both >= words
 
 
+def test_a_tuned_cutoff_raises_f1_for_a_rare_class_of_real_documentation(tmp_path: Path) -> None:
+    table = _documentation(np, pd)
+    root = tmp_path / "documentation"
+    manifest = _write_documentation(root, table, MetricId.F1)
+
+    half, untuned = _documentation_score(root, manifest, table, MetricId.F1, {})
+    tuned, evidence = _documentation_score(
+        root, manifest, table, MetricId.F1, {"decision_threshold": "tuned"}
+    )
+
+    assert manifest.class_labels == ("numpy", "pandas")
+    assert (table["library"] == "pandas").mean() < 0.25
+    assert untuned["decision_threshold"] is None
+    assert 0.05 < float(str(evidence["decision_threshold"])) < 0.5
+    assert tuned > half + 0.05
+
+
+def test_a_tuned_cutoff_is_refused_where_no_single_cutoff_decides(tmp_path: Path) -> None:
+    table = _documentation(np, pd, scipy.stats)
+    root = tmp_path / "documentation"
+    manifest = _write_documentation(root, table, MetricId.ACCURACY)
+
+    with pytest.raises(ValueError, match="decision_threshold='tuned' requires two classes"):
+        _documentation_score(
+            root, manifest, table, MetricId.ACCURACY, {"decision_threshold": "tuned"}
+        )
+
+
 def test_tfidf_contract_describes_every_accepted_hyperparameter() -> None:
     contract = describe_text_hyperparameters(CandidateEngine.TFIDF_LINEAR)
 
-    for name in ("char_ngram_max", "ngram_max", "min_df"):
+    for name in ("char_ngram_max", "decision_threshold", "folds", "ngram_max"):
         assert f'"{name}"' in contract

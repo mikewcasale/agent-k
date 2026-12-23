@@ -526,8 +526,25 @@ def test_a_tuned_cutoff_is_refused_where_no_single_cutoff_decides(tmp_path: Path
         )
 
 
+def test_every_text_column_is_read_as_one_document_when_configured(tmp_path: Path) -> None:
+    table = _documentation(np, pd, scipy.stats)
+    # The callable's own name is a second, shorter text column beside its summary.
+    table.insert(1, "member", table["name"].str.split(".").str[1].str.replace("_", " "))
+    root = tmp_path / "documentation"
+    manifest = _write_documentation(root, table, MetricId.ACCURACY)
+
+    _, primary = _documentation_score(root, manifest, table, MetricId.ACCURACY, {})
+    _, every = _documentation_score(
+        root, manifest, table, MetricId.ACCURACY, {"text_columns": "all"}
+    )
+
+    assert manifest.text_column == "summary" and "member" in manifest.feature_columns
+    assert (primary["text_columns_read"], every["text_columns_read"]) == (1, 2)
+    assert int(str(every["vocabulary_size"])) > int(str(primary["vocabulary_size"]))
+
+
 def test_tfidf_contract_describes_every_accepted_hyperparameter() -> None:
     contract = describe_text_hyperparameters(CandidateEngine.TFIDF_LINEAR)
 
-    for name in ("char_ngram_max", "decision_threshold", "folds", "ngram_max"):
+    for name in ("char_ngram_max", "decision_threshold", "folds", "text_columns", "ngram_max"):
         assert f'"{name}"' in contract

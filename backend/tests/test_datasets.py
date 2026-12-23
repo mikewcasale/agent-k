@@ -364,3 +364,27 @@ def test_column_names_that_differ_only_by_spaces_are_kept_as_written(tmp_path: P
     _first_passengers()[["Age", "Fare"]].rename(columns={"Fare": " Age"}).to_csv(table, index=False)
 
     assert list(read_table(table).columns) == ["Age", " Age"]
+
+
+def test_an_unnamed_column_that_counts_the_rows_is_not_a_feature(tmp_path: Path) -> None:
+    root = tmp_path / "competition"
+    _write_competition(root, load_breast_cancer(as_frame=True).frame, "target")
+    # Saving a table with its row index writes a first column whose header is blank.
+    pd.read_csv(root / "train.csv").to_csv(root / "train.csv")
+    pd.read_csv(root / "test.csv").to_csv(root / "test.csv")
+    assert (root / "train.csv").read_text(encoding="utf-8").startswith(",row_id,")
+
+    manifest = discover_dataset(root, metric_id="auc")
+
+    assert manifest.id_columns == ("row_id",)
+    assert "Unnamed: 0" in manifest.train.columns
+    assert "Unnamed: 0" not in manifest.feature_columns and len(manifest.feature_columns) == 30
+    assert manifest.discovery_notes[-1] == "unnamed columns that count the rows are unused: 1"
+
+
+def test_an_unnamed_column_of_measurements_stays_a_feature(tmp_path: Path) -> None:
+    root = tmp_path / "competition"
+    frame = load_breast_cancer(as_frame=True).frame
+    _write_competition(root, frame.rename(columns={"mean radius": "Unnamed: 0"}), "target")
+
+    assert "Unnamed: 0" in discover_dataset(root, metric_id="auc").feature_columns

@@ -9,7 +9,7 @@ from __future__ import annotations as _annotations
 import math
 import os
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, Literal
 
@@ -19,6 +19,7 @@ import torch
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model import LogisticRegression, Ridge
+from sklearn.model_selection import StratifiedKFold
 from sklearn.pipeline import FeatureUnion
 
 from .datasets import TaskKind
@@ -30,7 +31,14 @@ from .evaluator import (
     load_candidate_dataset,
     write_candidate_predictions,
 )
-from .metrics import MetricId, PredictionKind, metric_spec, prediction_columns
+from .metrics import (
+    CUTOFF_METRICS,
+    MetricId,
+    PredictionKind,
+    metric_spec,
+    prediction_columns,
+    tune_cutoff,
+)
 
 __all__ = (
     "batches_by_length",
@@ -59,6 +67,20 @@ class _TfidfConfig(BaseModel):
         ),
     )
     class_weight: Literal["balanced"] | None = None
+    decision_threshold: Literal["half", "tuned"] = Field(
+        default="half",
+        description=(
+            "tuned replaces the 0.5 cutoff of a two-class accuracy, balancedAccuracy, f1, or "
+            "mcc candidate with the cutoff that scores clearly better on out-of-fold training "
+            "rows; it matters most when one class is rare"
+        ),
+    )
+    folds: int = Field(
+        default=5,
+        ge=2,
+        le=10,
+        description="folds whose held-out probabilities a tuned decision_threshold reads",
+    )
     max_features: int = Field(default=100_000, ge=100, le=1_000_000)
     max_iter: int = Field(default=1_000, ge=1, le=100_000)
     min_df: int = Field(default=2, ge=1, le=1_000)
@@ -131,30 +153,44 @@ def run_tfidf_candidate(
     config = _TfidfConfig.model_validate(spec.hyperparameters)
     bundle = load_candidate_dataset(spec, input_root)
     assert spec.text_column is not None
+    tuned = config.decision_threshold == "tuned"
+    if tuned and not (len(spec.class_labels) == 2 and spec.metric_id in CUTOFF_METRICS):
+        raise ValueError(
+            "decision_threshold='tuned' requires two classes scored on one of "
+            f"{sorted(metric.value for metric in CUTOFF_METRICS)}"
+        )
     train_text = bundle.train[spec.text_column].fillna("").astype(str)
     predict_text = bundle.predict[spec.text_column].fillna("").astype(str)
     train_matrix, predict_matrix, vocabulary = _tfidf_features(config, train_text, predict_text)
     target = bundle.train_targets.iloc[:, 0]
     columns = prediction_columns(spec.metric_id, spec.target_columns, spec.class_labels)
+    cutoff: float | None = None
     if spec.problem_type.task is TaskKind.CLASSIFICATION:
         labels = target.astype(str)
         if set(labels) != set(spec.class_labels):
             raise ValueError("text training classes differ from CandidateSpec.class_labels")
 
-        model = LogisticRegression(
-            C=config.c,
-            max_iter=config.max_iter,
-            class_weight=config.class_weight,
-            random_state=spec.seed,
-        )
-        model.fit(train_matrix, labels)
+        def classifier() -> LogisticRegression:
+            return LogisticRegression(
+                C=config.c,
+                max_iter=config.max_iter,
+                class_weight=config.class_weight,
+                random_state=spec.seed,
+            )
+
+        model = classifier().fit(train_matrix, labels)
         model_classes = tuple(str(label) for label in model.classes_)
         if model_classes != spec.class_labels:
             order = [model_classes.index(label) for label in spec.class_labels]
         else:
             order = list(range(len(model_classes)))
         probabilities = np.asarray(model.predict_proba(predict_matrix), dtype=np.float64)[:, order]
-        predictions = _classification_frame(spec, columns, probabilities)
+        if tuned:
+            positive = (labels == spec.class_labels[1]).to_numpy()
+            cutoff = _tuned_cutoff(
+                spec.metric_id, classifier, train_matrix, positive, config.folds, spec.seed
+            )
+        predictions = _classification_frame(spec, columns, probabilities, cutoff=cutoff)
     else:
         values = pd.to_numeric(target, errors="raise").to_numpy(dtype=np.float64)
         model = Ridge(alpha=config.alpha)
@@ -169,7 +205,11 @@ def run_tfidf_candidate(
         predictions,
         output_root,
         started=started,
-        diagnostics={"engine": CandidateEngine.TFIDF_LINEAR.value, **vocabulary},
+        diagnostics={
+            "engine": CandidateEngine.TFIDF_LINEAR.value,
+            **vocabulary,
+            "decision_threshold": cutoff,
+        },
     )
 
 
@@ -344,6 +384,33 @@ def learning_rate_factor(
     return max(steps - step, 1) / max(steps - warmup, 1)
 
 
+def _tuned_cutoff(
+    metric_id: MetricId,
+    classifier: Callable[[], LogisticRegression],
+    features: Any,
+    positive: np.ndarray[Any, Any],
+    folds: int,
+    seed: int,
+) -> float:
+    """Choose a decision cutoff from probabilities of models that did not fit each row.
+
+    Returns:
+        The cutoff ``tune_cutoff`` selects on out-of-fold training rows, or 0.5
+        when either class has fewer rows than folds.
+
+    The vocabulary and its weights are fitted on every training text, labels
+    unseen, before the folds are drawn; only the classifier is refitted per fold.
+    """
+    if min(int(positive.sum()), int((~positive).sum())) < folds:
+        return 0.5
+    held_out = np.empty(len(positive), dtype=np.float64)
+    splitter = StratifiedKFold(n_splits=folds, shuffle=True, random_state=seed)
+    for fit, held in splitter.split(features, positive):
+        model = classifier().fit(features[fit], positive[fit])
+        held_out[held] = model.predict_proba(features[held])[:, 1]
+    return tune_cutoff(metric_id, positive, held_out)
+
+
 def _tfidf_features(
     config: _TfidfConfig, train_text: pd.Series, predict_text: pd.Series
 ) -> tuple[Any, Any, dict[str, JsonValue]]:
@@ -392,7 +459,14 @@ def _classification_frame(
     spec: CandidateSpec,
     columns: tuple[str, ...],
     probabilities: np.ndarray[Any, Any],
+    *,
+    cutoff: float | None = None,
 ) -> pd.DataFrame:
+    """Shape class probabilities as the metric scores them.
+
+    A label metric takes the most probable class, or the second of two classes
+    when its probability reaches ``cutoff``.
+    """
     if metric_spec(spec.metric_id).prediction_kind is PredictionKind.PROBABILITY:
         if len(spec.class_labels) == 2:
             return pd.DataFrame({columns[0]: probabilities[:, 1]})
@@ -400,6 +474,8 @@ def _classification_frame(
             {column: probabilities[:, index] for index, column in enumerate(columns)}
         )
     hard = np.argmax(probabilities, axis=1)
+    if cutoff is not None:
+        hard = (probabilities[:, 1] >= cutoff).astype(np.int64)
     return pd.DataFrame({columns[0]: [spec.class_labels[index] for index in hard]})
 
 

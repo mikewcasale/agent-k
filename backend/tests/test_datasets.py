@@ -273,3 +273,65 @@ def test_compressed_tab_separated_tables_in_a_legacy_encoding_are_discovered(
     assert list(read_table(root / "test.tsv.gz").columns)[-1] == "Fare (£)"
     with pytest.raises(ValueError, match="unsupported table format: train.json"):
         read_table(root / "train.json")
+
+
+def _first_passengers() -> pd.DataFrame:
+    # Real observations: the first eight Titanic passengers.
+    return pd.DataFrame(
+        {
+            "PassengerId": ["001", "002", "003", "004", "005", "006", "007", "008"],
+            "Survived": [0, 1, 1, 1, 0, 0, 0, 0],
+            "Name": [
+                "Braund, Mr. Owen Harris",
+                "Cumings, Mrs. John Bradley (Florence Briggs Thayer)",
+                "Heikkinen, Miss. Laina",
+                "Futrelle, Mrs. Jacques Heath (Lily May Peel)",
+                "Allen, Mr. William Henry",
+                "Moran, Mr. James",
+                "McCarthy, Mr. Timothy J",
+                "Palsson, Master. Gosta Leonard",
+            ],
+            "Age": [22.0, 38.0, 26.0, 35.0, 35.0, None, 54.0, 2.0],
+            "SibSp": [1, 1, 0, 1, 0, 0, 0, 3],
+            "Fare": [7.25, 71.2833, 7.925, 53.1, 8.05, 8.4583, 51.8625, 21.075],
+        }
+    )
+
+
+def test_semicolon_separated_tables_with_decimal_commas_are_read_as_numbers(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "competition"
+    root.mkdir()
+    passengers = _first_passengers()
+    written = {"sep": ";", "decimal": ",", "index": False}
+    passengers.iloc[:6].to_csv(root / "train.csv", **written)
+    passengers.iloc[6:].drop(columns="Survived").to_csv(root / "test.csv", **written)
+    passengers.iloc[6:][["PassengerId", "Survived"]].to_csv(
+        root / "sample_submission.csv", index=False
+    )
+    assert (root / "train.csv").read_text(encoding="utf-8").splitlines()[1].endswith(";1;7,25")
+
+    manifest = discover_dataset(root, metric_id="accuracy")
+    bundle = load_dataset(manifest, root)
+
+    assert manifest.id_columns == ("PassengerId",) and manifest.target_columns == ("Survived",)
+    assert manifest.feature_columns == ("Name", "Age", "SibSp", "Fare")
+    assert bundle.train["Fare"].tolist() == passengers["Fare"].iloc[:6].tolist()
+    assert bundle.train["Age"].iloc[:5].tolist() == [22.0, 38.0, 26.0, 35.0, 35.0]
+    assert pd.isna(bundle.train["Age"].iloc[5])
+    assert bundle.train["SibSp"].tolist() == [1, 1, 0, 1, 0, 0]
+    # A name holds a comma without being a number, and an identifier stays as written.
+    assert bundle.train["Name"].iloc[0] == "Braund, Mr. Owen Harris"
+    assert bundle.predict["PassengerId"].tolist() == ["007", "008"]
+    assert bundle.predict["Fare"].tolist() == [51.8625, 21.075]
+
+
+def test_a_comma_separated_table_keeps_text_that_looks_like_a_decimal_comma(
+    tmp_path: Path,
+) -> None:
+    # A comma file can quote "7,25" as text; only a semicolon file writes numbers that way.
+    table = tmp_path / "train.csv"
+    table.write_text('PassengerId,Fare\n001,"7,25"\n002,"71,2833"\n', encoding="utf-8")
+
+    assert read_table(table)["Fare"].tolist() == ["7,25", "71,2833"]

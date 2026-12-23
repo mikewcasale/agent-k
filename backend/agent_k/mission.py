@@ -42,7 +42,7 @@ from pydantic_graph import BaseNode, End, GraphRunContext
 
 from .config import Settings, load_settings
 from .data import read_table
-from .datasets import DataModality, DatasetManifest, TaskKind, discover_dataset
+from .datasets import DataModality, DatasetManifest, TaskKind, discover_dataset, file_sha256
 from .evaluator import (
     CandidateEngine,
     CandidateResult,
@@ -512,7 +512,7 @@ class MissionContext:
             return
         artifact = self.workdir / "submission.csv"
         if state.submission_state == "prepared":
-            if not artifact.is_file() or _digest(artifact) != state.submission_sha256:
+            if not artifact.is_file() or file_sha256(artifact) != state.submission_sha256:
                 raise ValueError(
                     "Prepared submission artifact failed checkpoint integrity validation"
                 )
@@ -520,7 +520,7 @@ class MissionContext:
             await self._accept_selected(state)
             artifact = await self._prepare_submission(state)
             state.artifact_references.append(await self.tracker.upload(artifact, role="submission"))
-            state.submission_sha256 = _digest(artifact)
+            state.submission_sha256 = file_sha256(artifact)
             state.submission_state = "prepared"
             await self.checkpoint(state)
         if not (self.settings.allow_submissions and state.criteria.allow_submission):
@@ -566,7 +566,7 @@ class MissionContext:
             reference = await self.tracker.upload(data_path, role="dataset-checkpoint")
             self.data_artifact = ArtifactPointer(
                 artifact_id=reference.artifact_id,
-                sha256=await asyncio.to_thread(_digest, data_path),
+                sha256=await asyncio.to_thread(file_sha256, data_path),
                 size_bytes=data_path.stat().st_size,
             )
         state_file = self.workdir / "mission.json"
@@ -588,7 +588,7 @@ class MissionContext:
             data_artifact=self.data_artifact,
             runtime_artifact=ArtifactPointer(
                 artifact_id=reference.artifact_id,
-                sha256=await asyncio.to_thread(_digest, runtime),
+                sha256=await asyncio.to_thread(file_sha256, runtime),
                 size_bytes=runtime.stat().st_size,
             ),
         )
@@ -1214,7 +1214,7 @@ class MissionContext:
         prediction = (output_root / result.predictions_path).resolve()
         if not prediction.is_relative_to(output_root.resolve()) or prediction.is_symlink():
             raise ValueError("Submission predictions escaped their output directory")
-        if _digest(prediction) != result.predictions_sha256:
+        if file_sha256(prediction) != result.predictions_sha256:
             raise ValueError("Submission prediction digest does not match the result contract")
         destination = self.workdir / "submission.csv"
         write_submission(prediction, manifest, input_root, destination, metric_id=spec.metric_id)
@@ -1424,7 +1424,7 @@ def acceptance_key(program: Path, spec: CandidateSpec) -> tuple[str, str]:
     Raises:
         OSError: The program cannot be read.
     """
-    return _digest(program), spec.model_dump_json(exclude={"candidate_id"})
+    return file_sha256(program), spec.model_dump_json(exclude={"candidate_id"})
 
 
 def evaluation_wall_seconds(
@@ -1919,11 +1919,6 @@ def _better(candidate: EvaluationResult, baseline: EvaluationResult) -> bool:
         if candidate.direction is MetricDirection.MAXIMIZE
         else candidate.score < baseline.score
     )
-
-
-def _digest(path: Path) -> str:
-    with path.open("rb") as handle:
-        return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
 def _archive_paths(destination: Path, root: Path, names: tuple[str, ...]) -> None:

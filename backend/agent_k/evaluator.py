@@ -6,7 +6,6 @@ Licensed under the MIT License.
 
 from __future__ import annotations as _annotations
 
-import hashlib
 import json
 import shutil
 import time
@@ -27,6 +26,7 @@ from .datasets import (
     DatasetManifest,
     ProblemType,
     TaskKind,
+    file_sha256,
     labeled_rows,
     read_table,
     sample_spelling,
@@ -482,7 +482,7 @@ def evaluate_candidate(request: EvaluationRequest) -> EvaluationResult:
         Path(request.prediction_root),
         result.predictions_path,
     )
-    actual_digest = _sha256(predictions_path)
+    actual_digest = file_sha256(predictions_path)
     if actual_digest != result.predictions_sha256:
         raise ValueError("prediction artifact digest does not match candidate result")
 
@@ -587,7 +587,7 @@ def write_candidate_predictions(
     temporary = output_root / ".predictions.csv.tmp"
     artifact.to_csv(temporary, index=False)
     temporary.replace(output_path)
-    digest = _sha256(output_path)
+    digest = file_sha256(output_path)
     return CandidateResult(
         candidate_id=spec.candidate_id,
         status=CandidateStatus.SUCCEEDED,
@@ -683,7 +683,7 @@ def write_submission(
                 f"final prediction labels are outside declared classes: {sorted(unknown)}"
             )
     sample_path = _safe_artifact_path(dataset_root, manifest.sample_submission.path)
-    if _sha256(sample_path) != manifest.sample_submission.sha256:
+    if file_sha256(sample_path) != manifest.sample_submission.sha256:
         raise ValueError("sample submission digest does not match the dataset manifest")
     identifiers = _sample_identifiers(manifest, manifest.sample_submission.columns)
     sample = read_table(sample_path, text_columns=tuple(identifiers))
@@ -715,7 +715,7 @@ def write_submission(
     temporary.replace(destination)
     return SubmissionArtifact(
         path=str(destination.resolve()),
-        sha256=_sha256(destination),
+        sha256=file_sha256(destination),
         row_count=len(submission),
         columns=tuple(map(str, submission.columns)),
     )
@@ -948,16 +948,8 @@ def _safe_artifact_path(root: Path, relative_path: str) -> Path:
 def _frame_asset(root: Path, path: Path, frame: pd.DataFrame) -> DataAsset:
     return DataAsset(
         path=path.relative_to(root).as_posix(),
-        sha256=_sha256(path),
+        sha256=file_sha256(path),
         size_bytes=path.stat().st_size,
         row_count=len(frame),
         columns=tuple(str(column) for column in frame.columns),
     )
-
-
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        while chunk := stream.read(1024 * 1024):
-            digest.update(chunk)
-    return digest.hexdigest()

@@ -16,9 +16,10 @@ from typing import Any, Literal
 import numpy as np
 import pandas as pd
 import torch
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, JsonValue
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model import LogisticRegression, Ridge
+from sklearn.pipeline import FeatureUnion
 
 from .datasets import TaskKind
 from .evaluator import (
@@ -48,6 +49,15 @@ class _TfidfConfig(BaseModel):
 
     alpha: float = Field(default=1.0, gt=0.0, le=1e6)
     c: float = Field(default=1.0, gt=0.0, le=1e6)
+    char_ngram_max: int = Field(
+        default=0,
+        ge=0,
+        le=6,
+        description=(
+            "longest character n-gram, counted inside words, added beside the word n-grams; "
+            "0 adds none, 5 often helps short or misspelled text at several times the cost"
+        ),
+    )
     class_weight: Literal["balanced"] | None = None
     max_features: int = Field(default=100_000, ge=100, le=1_000_000)
     max_iter: int = Field(default=1_000, ge=1, le=100_000)
@@ -123,25 +133,14 @@ def run_tfidf_candidate(
     assert spec.text_column is not None
     train_text = bundle.train[spec.text_column].fillna("").astype(str)
     predict_text = bundle.predict[spec.text_column].fillna("").astype(str)
-    vectorizer = TfidfVectorizer(
-        lowercase=True,
-        strip_accents="unicode",
-        ngram_range=(1, config.ngram_max),
-        min_df=config.min_df,
-        max_features=config.max_features,
-        sublinear_tf=True,
-        dtype=np.float64,
-    )
-    train_matrix = vectorizer.fit_transform(train_text)
-    if train_matrix.shape[1] == 0:
-        raise ValueError("TF-IDF produced no usable text features")
-    predict_matrix = vectorizer.transform(predict_text)
+    train_matrix, predict_matrix, vocabulary = _tfidf_features(config, train_text, predict_text)
     target = bundle.train_targets.iloc[:, 0]
     columns = prediction_columns(spec.metric_id, spec.target_columns, spec.class_labels)
     if spec.problem_type.task is TaskKind.CLASSIFICATION:
         labels = target.astype(str)
         if set(labels) != set(spec.class_labels):
             raise ValueError("text training classes differ from CandidateSpec.class_labels")
+
         model = LogisticRegression(
             C=config.c,
             max_iter=config.max_iter,
@@ -170,10 +169,7 @@ def run_tfidf_candidate(
         predictions,
         output_root,
         started=started,
-        diagnostics={
-            "engine": CandidateEngine.TFIDF_LINEAR.value,
-            "vocabulary_size": len(vectorizer.vocabulary_),
-        },
+        diagnostics={"engine": CandidateEngine.TFIDF_LINEAR.value, **vocabulary},
     )
 
 
@@ -346,6 +342,50 @@ def learning_rate_factor(
     if schedule == "constant":
         return 1.0
     return max(steps - step, 1) / max(steps - warmup, 1)
+
+
+def _tfidf_features(
+    config: _TfidfConfig, train_text: pd.Series, predict_text: pd.Series
+) -> tuple[Any, Any, dict[str, JsonValue]]:
+    """Weigh word n-grams, and character n-grams when configured, fitted on training text.
+
+    Returns:
+        Sparse training and prediction features with one row per text, and the
+        size of each vocabulary for the candidate's diagnostics.
+
+    Character n-grams are counted inside word boundaries. They match a word
+    to its misspellings and inflections, which whole-word counts treat as
+    unrelated, and cost several times the memory and fitting time.
+    """
+    analyzers: dict[str, tuple[str, tuple[int, int]]] = {
+        "vocabulary_size": ("word", (1, config.ngram_max))
+    }
+    if config.char_ngram_max:
+        analyzers["character_vocabulary_size"] = (
+            "char_wb",
+            (min(2, config.char_ngram_max), config.char_ngram_max),
+        )
+    vectorizers = {
+        name: TfidfVectorizer(
+            lowercase=True,
+            strip_accents="unicode",
+            analyzer=analyzer,
+            ngram_range=ngram_range,
+            min_df=config.min_df,
+            max_features=config.max_features,
+            sublinear_tf=True,
+            dtype=np.float64,
+        )
+        for name, (analyzer, ngram_range) in analyzers.items()
+    }
+    union = FeatureUnion(list(vectorizers.items()))
+    train_matrix = union.fit_transform(train_text)
+    if train_matrix.shape[1] == 0:
+        raise ValueError("TF-IDF produced no usable text features")
+    sizes: dict[str, JsonValue] = {
+        name: len(vectorizer.vocabulary_) for name, vectorizer in vectorizers.items()
+    }
+    return train_matrix, union.transform(predict_text), sizes
 
 
 def _classification_frame(

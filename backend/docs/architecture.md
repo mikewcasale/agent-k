@@ -19,35 +19,33 @@ Pydantic Graph defined in `agent_k.lycurgus`:
    the paged competition listing before any model call; the discovery agent chooses only when more
    than one observed competition remains.
 2. Research downloads the actual competition files, discovers their structure, and creates trusted
-   validation and acceptance splits. A competition with more than a hundred files is downloaded
-   as the one archive Kaggle builds of them, and every archive is removed once it is expanded. Tables are read from comma- or tab-separated text,
-   gzip-compressed or not, and from Parquet. A `.csv` file separated by semicolons is read as
-   one, with its decimal commas as numbers. Spaces around a column name are removed. A
-   competition whose sample submission is missing, or cannot
-   be matched to the prediction rows and columns, is rejected here, before any candidate
-   trains. When neither table holds an identifier and the sample submission counts the prediction
-   rows from zero or one, rows are identified by their position in each file. When only the
-   prediction table and the sample hold an identifier, training rows are identified by position. A prediction column
-   the training table lacks is not a feature, and neither is an unnamed column that only
-   counts the rows of each file. A sample submission that spells an identifier
-   differently from the tables, such as `ID` for `id`, is filled under its own spelling. The
-   training rows are profiled, and the profile's guidance names the controls of the engine
-   that will run: LightGBM's for a tabular task, the text engines' for a text task. The
-   research agent can read the pages the host wrote for the competition, such as its
-   evaluation and data description, as bounded plain text. The agent is advisory: when its
-   provider or tools fail, the mission continues with guidance derived from the training
-   profile and records why.
+   validation and acceptance splits. A competition with more than a hundred files is downloaded as
+   the one archive Kaggle builds of them, and every archive is removed once it is expanded. Tables
+   are read from comma- or tab-separated text, gzip-compressed or not, and from Parquet. A `.csv`
+   file separated by semicolons is read as one, with its decimal commas as numbers. Spaces around a
+   column name are removed. A competition whose sample submission is missing, or cannot be matched
+   to the prediction rows and columns, is rejected here, before any candidate trains. When neither
+   table holds an identifier and the sample submission counts the prediction rows from zero or one,
+   rows are identified by their position in each file. When only the prediction table and the sample
+   hold an identifier, training rows are identified by position. A prediction column the training
+   table lacks is not a feature, and neither is an unnamed column that only counts the rows of each
+   file. A sample submission that spells an identifier differently from the tables, such as `ID` for
+   `id`, is filled under its own spelling. The training rows are profiled, and the profile's
+   guidance names the controls of the engine that will run: LightGBM's for a tabular task, the text
+   engines' for a text task. The research agent can read the pages the host wrote for the
+   competition, such as its evaluation and data description, as bounded plain text. The agent is
+   advisory: when its provider or tools fail, the mission continues with guidance derived from the
+   training profile and records why.
 3. Prototype evaluates a generic baseline, preferring LightGBM for tabular problems. A
-   fold-averaged, early-stopped LightGBM is measured on the same validation rows when the
-   baseline's duration shows it fits the budget, and evolution starts from whichever scores
-   better. That challenger also takes the settings matched to the metric: a logarithmic target
-   for RMSLE and MAPE when training targets are non-negative, and a tuned decision where one
-   applies. Kumo may run as a challenger when enabled. A text mission's baseline is a TF-IDF
-   linear model over words. A TF-IDF model that also reads character n-grams, with a tuned
-   decision cutoff where the metric allows one, is measured on the same validation rows when
-   the baseline's duration shows it fits the budget. On a worker with a GPU and a mounted
-   pretrained model directory, a fine-tuned transformer is measured as well. Evolution starts
-   from whichever of them scores best.
+   fold-averaged, early-stopped LightGBM is measured on the same validation rows when the baseline's
+   duration shows it fits the budget, and evolution starts from whichever scores better. That
+   challenger also takes the settings matched to the metric: a logarithmic target for RMSLE and MAPE
+   when training targets are non-negative, and a tuned decision where one applies. Kumo may run as a
+   challenger when enabled. A text mission's baseline is a TF-IDF linear model over words. A TF-IDF
+   model that also reads character n-grams, with a tuned decision cutoff where the metric allows
+   one, is measured on the same validation rows when the baseline's duration shows it fits the
+   budget. On a worker with a GPU and a mounted pretrained model directory, a fine-tuned transformer
+   is measured as well. Evolution starts from whichever of them scores best.
 4. Evolution executes native OpenEvolve search, publishes per-iteration checkpoints, and never
    accesses hidden acceptance labels from candidate code. Its prompt states the measured objective
    and baseline, the hyperparameters the configured engine accepts, and research recommendations

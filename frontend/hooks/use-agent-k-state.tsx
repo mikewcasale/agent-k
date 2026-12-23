@@ -95,6 +95,9 @@ type TaskTemplate = {
   priority?: PlannedTask["priority"];
 };
 
+/** Most progress reports kept for one mission; older ones are dropped first. */
+const MAX_NOTICES = 200;
+
 const PHASE_TASKS: Record<MissionPhase, TaskTemplate[]> = {
   discovery: [
     {
@@ -270,7 +273,12 @@ type AgentKAction =
     }
   | {
       type: "TASK_PROGRESS";
-      payload: { taskId: string; progress: number; message?: string };
+      payload: {
+        taskId: string;
+        progress: number;
+        message?: string;
+        timestamp?: string;
+      };
     }
   | {
       type: "TASK_COMPLETE";
@@ -389,6 +397,7 @@ function createInitialMissionState(): MissionState {
     phases: [],
     memory: { entries: [], checkpoints: [], totalSizeBytes: 0 },
     errors: [],
+    notices: [],
   };
 }
 
@@ -510,10 +519,26 @@ function agentKReducer(state: AgentKState, action: AgentKAction): AgentKState {
     case "TASK_PROGRESS": {
       const mission = cloneMissionState(state.mission);
       const lookup = findTaskById(mission, action.payload.taskId);
+      const { message, taskId } = action.payload;
       if (lookup) {
         lookup.task.progress = action.payload.progress;
         if (lookup.task.status === "pending") {
           lookup.task.status = "in_progress";
+        }
+        if (message) {
+          lookup.task.message = message;
+        }
+      }
+      if (message) {
+        // A report can name a task the plan does not list, so it is kept either way.
+        const timestamp = action.payload.timestamp ?? new Date().toISOString();
+        const id = `task-progress:${taskId}:${timestamp}`;
+        const notices = mission.notices ?? [];
+        if (!notices.some((notice) => notice.id === id)) {
+          mission.notices = [
+            ...notices,
+            { id, timestamp, taskId, message },
+          ].slice(-MAX_NOTICES);
         }
       }
       return { ...state, mission };

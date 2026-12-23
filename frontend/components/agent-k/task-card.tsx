@@ -88,6 +88,11 @@ export function TaskCard({ task }: TaskCardProps) {
           <p className="text-sm text-zinc-600 dark:text-zinc-300">
             {task.description}
           </p>
+          {task.message && (
+            <p className="text-sm text-zinc-800 dark:text-zinc-100">
+              {task.message}
+            </p>
+          )}
 
           <div className="flex items-center gap-3 text-xs text-zinc-500">
             <span className="flex items-center gap-1">

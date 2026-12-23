@@ -116,9 +116,23 @@ export type PlannedTask = {
   progress: number; // 0-100
   result?: unknown;
   error?: string;
+  /** Latest progress report the mission sent for this task. */
+  message?: string;
   toolCalls: ToolCall[];
   startedAt?: string;
   completedAt?: string;
+};
+
+/**
+ * One progress report from the mission, such as why a challenger was skipped
+ * or which candidate evolution starts from. A report can name a task the plan
+ * does not list, so reports are kept on the mission as well as on their task.
+ */
+export type MissionNotice = {
+  id: string;
+  timestamp: string;
+  taskId: string;
+  message: string;
 };
 
 export type PhasePlan = {
@@ -344,6 +358,9 @@ export type MissionState = {
 
   // Errors
   errors: ErrorEvent[];
+
+  // Progress reports, oldest first; absent in state saved before reports were kept
+  notices?: MissionNotice[];
 
   // Final results
   result?: {

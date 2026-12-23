@@ -120,7 +120,10 @@ export function DataStreamHandler() {
           break;
 
         case "task-progress":
-          dispatch({ type: "TASK_PROGRESS", payload: event.data });
+          dispatch({
+            type: "TASK_PROGRESS",
+            payload: { ...event.data, timestamp },
+          });
           break;
 
         case "task-complete":

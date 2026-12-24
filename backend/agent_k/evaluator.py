@@ -648,7 +648,9 @@ def write_submission(
 
     IDs are aligned to the sample template rather than trusted by row position.
     Probability columns are mapped only when class semantics can be proven;
-    ambiguous same-width schemas are rejected.
+    ambiguous same-width schemas are rejected. A class label that is a whole
+    number is written without a decimal point where the sample writes whole
+    numbers.
     """
     if manifest.sample_submission is None:
         raise ValueError("a sample submission is required for unambiguous final mapping")
@@ -704,6 +706,8 @@ def write_submission(
         manifest,
         resolved_metric,
     )
+    if metric_spec(resolved_metric).prediction_kind is PredictionKind.LABEL:
+        mapped = _spell_whole_labels(mapped, sample)
     submission = pd.concat(
         (sample.loc[:, list(identifiers)].reset_index(drop=True), mapped),
         axis=1,
@@ -816,6 +820,26 @@ def _map_submission_outputs(
         .loc[:, list(sample_outputs)]
         .reset_index(drop=True)
     )
+
+
+def _spell_whole_labels(mapped: pd.DataFrame, sample: pd.DataFrame) -> pd.DataFrame:
+    """Write whole-number class labels without a decimal point where the sample does.
+
+    A training file that writes its classes as ``0.0`` and ``1.0`` gives the
+    labels those spellings. Where the sample submission holds whole numbers in
+    that column, each label is written as the whole number it equals, ``0``
+    and ``1``, which is the spelling the competition's own file uses. A column
+    with any label that is not a whole number is left as it is.
+    """
+    spelled = mapped.copy()
+    for column in spelled.columns:
+        if not pd.api.types.is_integer_dtype(sample[column]):
+            continue
+        numeric = pd.to_numeric(spelled[column], errors="coerce")
+        whole = numeric.notna() & (numeric % 1 == 0) & (numeric.abs() < 2.0**53)
+        if bool(whole.all()):
+            spelled[column] = numeric.astype("int64").astype(str)
+    return spelled
 
 
 def _submission_column_map(

@@ -21,7 +21,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Final, Literal, TypeVar
+from typing import IO, TYPE_CHECKING, Any, Final, Literal, TypeVar
 
 import httpx
 import logfire
@@ -137,6 +137,9 @@ _EVENT_TEXT_LIMIT: Final[int] = 300
 _EXTRACTION_LIMIT_BYTES: Final[int] = 50_000_000_000
 _ARCHIVE_DEPTH: Final[int] = 3
 """Levels of archives inside archives that are expanded; deeper ones are left as files."""
+
+_TAR_SUFFIXES: Final[tuple[str, ...]] = (".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tar.xz")
+"""Names of the tar archives that are expanded, bare or compressed."""
 
 _AGENT_FAILURES: Final = (AgentRunError, FallbackExceptionGroup, httpx.HTTPError)
 _BASELINE_ENGINES: Final[dict[DataModality, CandidateEngine]] = {
@@ -1944,13 +1947,15 @@ def _extract_archives(root: Path) -> None:
         root: Private dataset directory holding the downloaded archives.
 
     Raises:
-        ValueError: An entry escapes the directory, is a link, exceeds the size
-            limit, or conflicts with a different file of the same name.
+        ValueError: An entry escapes the directory, is a link or a device, exceeds
+            the size limit, or conflicts with a different file of the same name,
+            or a tar archive cannot be read.
 
-    Kaggle often ships a table both bare and zipped, and separate archives can
-    repeat a shared file. An entry whose size and checksum match the existing file
-    is skipped; a differing one is ambiguous and fails. Archiver metadata entries
-    are ignored.
+    Zip archives and tar archives, bare or compressed with gzip, bzip2, or xz,
+    are expanded. Kaggle often ships a table both bare and zipped, and separate
+    archives can repeat a shared file. An entry that holds the same bytes as the
+    existing file is skipped; a differing one is ambiguous and fails. Archiver
+    metadata entries are ignored.
 
     An archive is removed once every entry of it is in place, so the dataset is
     stored, checkpointed, and mounted once instead of twice. An archive found
@@ -1960,13 +1965,72 @@ def _extract_archives(root: Path) -> None:
     total = 0
     resolved_root = root.resolve()
     for _ in range(_ARCHIVE_DEPTH):
-        for path in sorted(root.rglob("*.zip")):
-            total = _extract_archive(path, root, resolved_root, total)
+        for path in sorted(root.rglob("*")):
+            if not path.is_file() or path.is_symlink():
+                continue
+            if path.suffix.lower() == ".zip":
+                total = _extract_archive(path, root, resolved_root, total)
+            elif path.name.lower().endswith(_TAR_SUFFIXES):
+                total = _extract_tar(path, root, resolved_root, total)
+            else:
+                continue
             path.unlink()
 
 
+def _extract_tar(path: Path, root: Path, resolved_root: Path, total: int) -> int:
+    """Expand one tar archive beneath ``root`` and return the bytes expanded so far.
+
+    Only directories and regular files are accepted. A link or a device is
+    refused, as is an entry that would land outside ``root``. Entries are
+    written without the owner, mode, or times the archive records.
+    """
+    try:
+        with tarfile.open(path) as archive:
+            for item in archive:
+                parts = Path(item.name).parts
+                if "__MACOSX" in parts or parts[-1:] == (".DS_Store",):
+                    continue
+                destination = (root / item.name).resolve()
+                if not destination.is_relative_to(resolved_root) or not (
+                    item.isdir() or item.isreg()
+                ):
+                    raise ValueError("Dataset archive contains an unsafe path")
+                total += item.size
+                if total > _EXTRACTION_LIMIT_BYTES:
+                    raise ValueError("Expanded dataset exceeds the configured extraction limit")
+                if item.isdir():
+                    destination.mkdir(parents=True, exist_ok=True)
+                    continue
+                source = archive.extractfile(item)
+                if source is None:
+                    raise ValueError("Dataset archive contains an unsafe path")
+                if destination.exists():
+                    if _holds_bytes(destination, source, item.size):
+                        continue
+                    raise ValueError(
+                        f"Dataset archive {path.name} conflicts with existing file {item.name}"
+                    )
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                with destination.open("xb") as output:
+                    shutil.copyfileobj(source, output)
+    except tarfile.TarError as exc:
+        raise ValueError(f"Dataset archive {path.name} cannot be read: {exc}") from exc
+    return total
+
+
+def _holds_bytes(path: Path, source: IO[bytes], size: int) -> bool:
+    """Report whether a file already holds the bytes a tar entry would write."""
+    if not path.is_file() or path.is_symlink() or path.stat().st_size != size:
+        return False
+    with path.open("rb") as handle:
+        while chunk := source.read(1024 * 1024):
+            if handle.read(len(chunk)) != chunk:
+                return False
+    return True
+
+
 def _extract_archive(path: Path, root: Path, resolved_root: Path, total: int) -> int:
-    """Expand one archive beneath ``root`` and return the bytes expanded so far."""
+    """Expand one zip archive beneath ``root`` and return the bytes expanded so far."""
     with zipfile.ZipFile(path) as archive:
         for item in archive.infolist():
             parts = Path(item.filename).parts

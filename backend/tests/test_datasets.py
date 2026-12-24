@@ -6,6 +6,8 @@ Licensed under the MIT License.
 
 from __future__ import annotations as _annotations
 
+import shutil
+import tarfile
 import zipfile
 from pathlib import Path
 
@@ -174,6 +176,68 @@ def test_an_archive_inside_the_competition_archive_is_expanded_in_turn(tmp_path:
 
     assert sorted(path.name for path in root.iterdir()) == ["test.csv", "train.csv"]
     assert len(pd.read_csv(root / "train.csv")) == 300
+
+
+def test_tar_archives_are_expanded_and_removed_like_zip_archives(tmp_path: Path) -> None:
+    root = tmp_path / "dataset"
+    root.mkdir()
+    frame = load_diabetes(as_frame=True).frame
+    source = tmp_path / "source"
+    (source / "data").mkdir(parents=True)
+    (source / "data" / "train.csv").write_text(frame.iloc[:300].to_csv(index=False), "utf-8")
+    (source / "test.csv").write_text(frame.iloc[300:].to_csv(index=False), encoding="utf-8")
+    with tarfile.open(root / "train.tar.gz", "w:gz") as archive:
+        archive.add(source / "data", arcname="data")
+    with tarfile.open(root / "test.tar", "w") as archive:
+        archive.add(source / "test.csv", arcname="test.csv")
+    # A file already in place with the same bytes is not a conflict.
+    shutil.copy(source / "test.csv", root / "test.csv")
+
+    _extract_archives(root)
+
+    assert sorted(path.name for path in root.rglob("*") if path.is_file()) == [
+        "test.csv",
+        "train.csv",
+    ]
+    assert len(pd.read_csv(root / "data" / "train.csv")) == 300
+    assert (root / "test.csv").read_bytes() == (source / "test.csv").read_bytes()
+
+
+def test_tar_archive_links_escapes_and_differing_files_are_rejected(tmp_path: Path) -> None:
+    frame = load_diabetes(as_frame=True).frame
+    table = tmp_path / "train.csv"
+    table.write_text(frame.to_csv(index=False), encoding="utf-8")
+
+    def archive_root(name: str) -> Path:
+        root = tmp_path / name
+        root.mkdir()
+        return root
+
+    linked = archive_root("linked")
+    with tarfile.open(linked / "data.tar", "w") as archive:
+        link = tarfile.TarInfo("train.csv")
+        link.type, link.linkname = tarfile.SYMTYPE, "/etc/passwd"
+        archive.addfile(link)
+    escaping = archive_root("escaping")
+    with tarfile.open(escaping / "data.tgz", "w:gz") as archive:
+        archive.add(table, arcname="../outside.csv")
+    differing = archive_root("differing")
+    (differing / "train.csv").write_text(frame.iloc[:100].to_csv(index=False), encoding="utf-8")
+    with tarfile.open(differing / "data.tar.xz", "w:xz") as archive:
+        archive.add(table, arcname="train.csv")
+    truncated = archive_root("truncated")
+    (truncated / "data.tar.gz").write_bytes(b"\x1f\x8b not an archive")
+
+    for root, message in (
+        (linked, "unsafe path"),
+        (escaping, "unsafe path"),
+        (differing, "conflicts with existing file train.csv"),
+        (truncated, "cannot be read"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            _extract_archives(root)
+    assert not (tmp_path / "outside.csv").exists()
+    assert len(pd.read_csv(differing / "train.csv")) == 100
 
 
 def test_archive_entry_conflicting_with_an_existing_file_is_rejected(tmp_path: Path) -> None:

@@ -7,6 +7,7 @@ Licensed under the MIT License.
 from __future__ import annotations as _annotations
 
 import json
+import math
 import shutil
 import time
 from collections.abc import Sequence
@@ -48,6 +49,7 @@ __all__ = (
     "CandidateStatus",
     "EvaluationRequest",
     "EvaluationResult",
+    "LearningRateSchedule",
     "PreparedSplit",
     "PreparedSplitSet",
     "SplitRole",
@@ -57,6 +59,7 @@ __all__ = (
     "check_submission_template",
     "evaluate_candidate",
     "hyperparameter_schema",
+    "learning_rate_factor",
     "load_candidate_dataset",
     "materialize_trusted_splits",
     "write_submission",
@@ -65,6 +68,12 @@ __all__ = (
 
 _HOLDOUT_CLASS_ROWS: Final[int] = 3
 """Fewest rows a class needs to appear in training and in both trusted holdouts."""
+
+LearningRateSchedule = Literal["constant", "linear", "cosine"]
+"""How a gradient-trained candidate changes its learning rate after warmup.
+
+A plain alias keeps the choices inline in each engine's hyperparameter schema.
+"""
 
 
 class CandidateEngine(StrEnum):
@@ -340,6 +349,39 @@ def hyperparameter_schema(model: type[BaseModel]) -> str:
             name: definition.get("enum", definition) for name, definition in schema["$defs"].items()
         }
     return json.dumps(properties, separators=(",", ":"), sort_keys=True)
+
+
+def learning_rate_factor(
+    step: int,
+    steps: int,
+    *,
+    schedule: LearningRateSchedule,
+    warmup_fraction: float,
+) -> float:
+    """Return the share of the configured learning rate one training step uses.
+
+    Args:
+        step: Training steps already taken.
+        steps: Training steps in the whole run.
+        schedule: ``constant`` holds the rate. ``linear`` lowers it evenly to
+            zero by the last step. ``cosine`` lowers it there along a half
+            cosine, slowly at first and at the end.
+        warmup_fraction: Share of the run over which the rate first rises.
+
+    Returns:
+        A factor above zero and at most one. The rate rises evenly over the
+        warmup steps, so the first step already trains, and reaches the
+        configured rate on the step after them.
+    """
+    warmup = int(steps * warmup_fraction)
+    if step < warmup:
+        return (step + 1) / (warmup + 1)
+    if schedule == "constant":
+        return 1.0
+    remaining = max(steps - step, 1) / max(steps - warmup, 1)
+    if schedule == "linear":
+        return remaining
+    return 0.5 * (1.0 - math.cos(math.pi * remaining))
 
 
 def load_candidate_dataset(spec: CandidateSpec, input_root: Path) -> DatasetBundle:

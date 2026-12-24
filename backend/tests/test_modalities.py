@@ -509,6 +509,36 @@ def test_vision_challenger_smooths_labels_only_for_a_class_target() -> None:
     assert vision_challenger_parameters(()) == scheduled
 
 
+def test_vision_profile_names_resnet18_controls_and_counts_real_digit_images(
+    tmp_path: Path,
+) -> None:
+    input_root = tmp_path / "digit-profile"
+    manifest = _write_image_data(input_root, metric_id=MetricId.ACCURACY.value)
+    table = pd.read_csv(input_root / "train.csv")
+    smallest = int(table["target"].value_counts().min())
+
+    classes = profile_training_data(
+        table, target_columns=("target",), classification=True, image_column="image"
+    )
+    values = profile_training_data(table, target_columns=("target",), image_column="image")
+
+    schedule, smoothing, cropping = classes.recommendations
+    assert manifest.image_column == "image"
+    assert "lists 50 images" in schedule and "learning_rate_schedule='cosine'" in schedule
+    assert "label_smoothing" in smoothing
+    assert f"smallest class has about {smallest} training images" in cropping
+    assert "augmentation='crop'" in cropping and "mirrored image keeps its label" in cropping
+    assert classes.targets[0].class_count == 10
+    # A regression target takes no label smoothing, and nothing names a LightGBM control.
+    assert [hint.split(".")[0] for hint in values.recommendations] == [
+        "The training table lists 50 images",
+        "There are about 50 training images",
+    ]
+    assert not any("LightGBM" in hint or "categorical" in hint for hint in classes.recommendations)
+    with pytest.raises(ValueError, match="lacks the image column: picture"):
+        profile_training_data(table, image_column="picture")
+
+
 def test_resnet18_contract_describes_every_accepted_hyperparameter() -> None:
     contract = describe_vision_hyperparameters()
 

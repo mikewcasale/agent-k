@@ -31,6 +31,8 @@ _DISTINCT_TEXT_FRACTION: Final[float] = 0.5
 """Share of distinct values above which a text column is too sparse to be a category."""
 
 _DISTINCT_TEXT_ROWS: Final[int] = 20
+_FEW_IMAGES: Final[int] = 1_000
+"""Training images, per class when there are classes, below which cropping is suggested."""
 _NAMED_COLUMNS: Final[int] = 3
 _NAME_CHARACTERS: Final[int] = 30
 _DESCRIBED_NAME_CHARACTERS: Final[int] = 60
@@ -87,6 +89,7 @@ def profile_training_data(
     classification: bool = False,
     metric_id: str | None = None,
     text_column: str | None = None,
+    image_column: str | None = None,
 ) -> DatasetProfile:
     """Summarize training data without examining validation or acceptance rows.
 
@@ -100,6 +103,8 @@ def profile_training_data(
         metric_id: Trusted competition metric, used to match guidance to the objective.
         text_column: Main text column of a text task. When set, the guidance
             names the controls of the text engines instead of LightGBM's.
+        image_column: Column that names each row's image in a vision task. When
+            set, the guidance names the controls of the ResNet18 engine instead.
 
     Returns:
         Column and target aggregates with recommendations that name only controls
@@ -135,6 +140,19 @@ def profile_training_data(
             recommendations=tuple(
                 _text_hints(frame, text_column, feature_columns, targets, metric_id)
             ),
+            targets=targets,
+        )
+    if image_column is not None:
+        if image_column not in frame.columns:
+            raise ValueError(f"Training table lacks the image column: {image_column}")
+        targets = tuple(
+            _profile_target(frame[name], str(name), classification=classification)
+            for name in target_columns
+        )
+        return DatasetProfile(
+            rows=len(frame),
+            columns=columns,
+            recommendations=tuple(_image_hints(len(frame), targets)),
             targets=targets,
         )
     hints: list[str] = []
@@ -327,6 +345,40 @@ def _text_hints(
                 "the tfidf_linear engine, test decision_threshold='tuned', which moves the 0.5 "
                 "cutoff when out-of-fold training rows clearly favor another one."
             )
+    return hints
+
+
+def _image_hints(rows: int, targets: tuple[TargetProfile, ...]) -> list[str]:
+    """Match guidance for a vision task to its measured image and class counts.
+
+    Each hint names the resnet18 engine, because a setting another engine does
+    not accept fails the candidate.
+    """
+    classes = [target for target in targets if target.kind == "classification"]
+    hints = [
+        f"The training table lists {rows} images. For the resnet18 engine, test "
+        "learning_rate_schedule='cosine' with warmup_fraction near 0.1: the rate rises over "
+        "the first steps and falls to zero by the last, where a constant rate keeps "
+        "taking full steps to the end. Compare schedules at the same epochs."
+    ]
+    if classes:
+        hints.append(
+            "For the resnet18 engine, test label_smoothing near 0.1 for the class target: "
+            "it keeps the model from fitting a few training images with full confidence."
+        )
+    per_class = min(
+        (rows * target.minority_fraction for target in classes if target.minority_fraction),
+        default=float(rows),
+    )
+    if per_class < _FEW_IMAGES:
+        subject = "The smallest class has" if classes else "There are"
+        hints.append(
+            f"{subject} about {per_class:.0f} training images. For the resnet18 engine, test "
+            "augmentation='crop', which shows a different part of each image every epoch and "
+            "needs more epochs to pay off. Use 'flip', 'crop_flip', and test_time_flip only "
+            "where a mirrored image keeps its label; mirrored digits, text, and left-right "
+            "anatomy do not."
+        )
     return hints
 
 

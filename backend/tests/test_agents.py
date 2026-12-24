@@ -74,7 +74,14 @@ from agent_k.evolution import (
 from agent_k.exceptions import RateLimitError
 from agent_k.hints import describe_features, profile_training_data, summarize_profile
 from agent_k.kaggle import KaggleAdapter, KaggleSettings
-from agent_k.lobbyist import CompetitionSummary, _summarize, lobbyist_agent, lobbyist_toolset
+from agent_k.lobbyist import (
+    CompetitionSummary,
+    DiscoveryResult,
+    LobbyistDeps,
+    _summarize,
+    lobbyist_agent,
+    lobbyist_toolset,
+)
 from agent_k.memory import MemoryDeps, memory_toolset
 from agent_k.metrics import MetricDirection, MetricId
 from agent_k.mission import (
@@ -102,10 +109,13 @@ from agent_k.models import (
     CompetitionType,
     EvaluationMetric,
     LeaderboardEntry,
+    MissionCriteria,
 )
 from agent_k.providers import resolve_model
 from agent_k.sandbox import SandboxLimits
 from agent_k.scientist import (
+    ResearchFinding,
+    ResearchReport,
     ScientistDeps,
     _normalize_url,
     profile_report,
@@ -234,6 +244,43 @@ def test_toolsets_carry_the_retry_budget_their_agents_declare() -> None:
     for toolset in (lobbyist_toolset, scientist_toolset, memory_toolset):
         assert toolset.max_retries == 2
         assert all(tool.max_retries == 2 for tool in toolset.tools.values())
+
+
+class _SchemaCapturedError(Exception):
+    """Ends a run once the model has been shown its output schema."""
+
+
+async def test_output_schemas_describe_every_field_the_model_fills() -> None:
+    schemas: list[dict[str, Any]] = []
+
+    def capture(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        (tool,) = info.output_tools
+        schemas.append(tool.parameters_json_schema)
+        raise _SchemaCapturedError
+
+    competition = _competition("described", days=30)
+    profile = profile_training_data(load_diabetes(as_frame=True).frame)
+    async with httpx.AsyncClient() as client:
+        adapter = KaggleAdapter(KaggleSettings(api_token=SecretStr("unused")), client)
+        for agent, deps in (
+            (lobbyist_agent, LobbyistDeps(adapter, MissionCriteria())),
+            (scientist_agent, ScientistDeps(client, adapter, competition, profile)),
+        ):
+            with pytest.raises(_SchemaCapturedError):
+                await agent.run("Describe.", model=FunctionModel(capture), deps=deps)
+
+    discovery, research = schemas
+    finding = research["$defs"]["ResearchFinding"]
+    for schema, fields in (
+        (discovery, DiscoveryResult.model_fields),
+        (research, ResearchReport.model_fields),
+        (finding, ResearchFinding.model_fields),
+    ):
+        described = {name for name, field in schema["properties"].items() if field["description"]}
+        assert described == set(fields)
+    assert "discovery tool returned" in discovery["properties"]["competition_id"]["description"]
+    assert "tool returned in this run" in finding["properties"]["source"]["description"]
+    assert "Leave false" in research["properties"]["external_data_allowed"]["description"]
 
 
 def test_agents_defer_model_resolution_to_execution() -> None:

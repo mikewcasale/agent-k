@@ -6,10 +6,11 @@ Licensed under the MIT License.
 
 from __future__ import annotations as _annotations
 
+import math
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Final, Literal
 
 import numpy as np
 import pandas as pd
@@ -27,7 +28,9 @@ from .evaluator import (
     CandidateEngine,
     CandidateResult,
     CandidateSpec,
+    LearningRateSchedule,
     hyperparameter_schema,
+    learning_rate_factor,
     load_candidate_dataset,
     write_candidate_predictions,
 )
@@ -35,19 +38,56 @@ from .metrics import MetricId, PredictionKind, metric_spec, prediction_columns
 
 __all__ = ("describe_hyperparameters", "run_candidate")
 
+_CROP_AREA: Final[tuple[float, float]] = (0.6, 1.0)
+"""Smallest and largest share of an image's area a training crop keeps."""
+
+_CROP_ASPECT: Final[tuple[float, float]] = (3 / 4, 4 / 3)
+"""Narrowest and widest width-to-height ratio of a training crop."""
+
 
 class _VisionConfig(BaseModel):
     """Validated ResNet18 training controls."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
+    augmentation: Literal["none", "crop", "flip", "crop_flip"] = Field(
+        default="none",
+        description=(
+            "crop trains on a random part of each image, at least 60% of its area, resized "
+            "to image_size; flip mirrors half the training images left to right, which "
+            "suits only images that mean the same mirrored"
+        ),
+    )
     batch_size: int = Field(default=32, ge=1, le=512)
     cpu_threads: int = Field(default=1, ge=1, le=64)
     device_policy: Literal["auto", "cuda_required", "cpu"] = "auto"
     epochs: int = Field(default=5, ge=1, le=100)
     freeze_backbone: bool = False
     image_size: int = Field(default=224, ge=32, le=1_024)
+    label_smoothing: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=0.3,
+        description="share of each classification target spread evenly over all classes",
+    )
     learning_rate: float = Field(default=1e-3, gt=0.0, le=1.0)
+    learning_rate_schedule: LearningRateSchedule = Field(
+        default="constant",
+        description=(
+            "linear lowers the rate to zero by the last training step; cosine lowers it "
+            "there along a half cosine, slowly at first and at the end"
+        ),
+    )
+    test_time_flip: bool = Field(
+        default=False,
+        description="average each prediction with the prediction for the mirrored image",
+    )
+    warmup_fraction: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=0.5,
+        description="share of training steps over which the rate rises to learning_rate",
+    )
     weight_decay: float = Field(default=1e-4, ge=0.0, le=1.0)
 
 
@@ -115,18 +155,19 @@ def run_candidate(
     if device.type == "cpu":
         torch.set_num_threads(config.cpu_threads)
 
-    transform = transforms.Compose(
-        (
-            transforms.Resize((config.image_size, config.image_size)),
-            transforms.ToTensor(),
-            transforms.Normalize(
-                mean=(0.485, 0.456, 0.406),
-                std=(0.229, 0.224, 0.225),
-            ),
-        )
-    )
+    if config.label_smoothing and spec.problem_type.task is TaskKind.REGRESSION:
+        raise ValueError("label_smoothing applies to classification only")
+    transform = _image_transform(config.image_size)
     target, output_count = _vision_target(spec, bundle.train_targets.iloc[:, 0])
     train_dataset = _ImageDataset(
+        bundle.train,
+        image_column=spec.image_column,
+        image_root=spec.train_image_root or "",
+        input_root=input_root,
+        transform=_image_transform(config.image_size, augmentation=config.augmentation),
+        target=target,
+    )
+    calibration_dataset = _ImageDataset(
         bundle.train,
         image_column=spec.image_column,
         image_root=spec.train_image_root or "",
@@ -169,7 +210,19 @@ def run_candidate(
         weight_decay=config.weight_decay,
     )
     criterion: nn.Module = (
-        nn.CrossEntropyLoss() if spec.problem_type.task is TaskKind.CLASSIFICATION else nn.MSELoss()
+        nn.CrossEntropyLoss(label_smoothing=config.label_smoothing)
+        if spec.problem_type.task is TaskKind.CLASSIFICATION
+        else nn.MSELoss()
+    )
+    steps = config.epochs * math.ceil(len(train_dataset) / config.batch_size)
+    scheduler = torch.optim.lr_scheduler.LambdaLR(
+        optimizer,
+        lambda step: learning_rate_factor(
+            step,
+            steps,
+            schedule=config.learning_rate_schedule,
+            warmup_fraction=config.warmup_fraction,
+        ),
     )
     model.train()
     for _ in range(config.epochs):
@@ -185,10 +238,29 @@ def run_candidate(
                 raise ValueError("ResNet18 training produced a non-finite loss")
             loss.backward()
             optimizer.step()
+            scheduler.step()
 
-    update_bn(train_loader, model, device=device)
+    # Batch statistics are measured on the images as they are at prediction, unaugmented.
+    calibration_loader = (
+        train_loader
+        if config.augmentation == "none"
+        else DataLoader(
+            calibration_dataset,
+            batch_size=config.batch_size,
+            shuffle=True,
+            num_workers=0,
+            generator=generator,
+        )
+    )
+    update_bn(calibration_loader, model, device=device)
     calibration_batches = int(model.bn1.num_batches_tracked.item())
-    raw = _predict(model, predict_loader, device)
+    raw = _predict(
+        model,
+        predict_loader,
+        device,
+        mirrored=config.test_time_flip,
+        probabilities=spec.problem_type.task is TaskKind.CLASSIFICATION,
+    )
     predictions = _vision_predictions(spec, raw)
     return write_candidate_predictions(
         spec,
@@ -201,6 +273,9 @@ def run_candidate(
             "device": device.type,
             "epochs": config.epochs,
             "image_size": config.image_size,
+            "augmentation": config.augmentation,
+            "learning_rate_schedule": config.learning_rate_schedule,
+            "test_time_flip": config.test_time_flip,
             "batch_norm_calibrated": True,
             "batch_norm_calibration_batches": calibration_batches,
         },
@@ -223,16 +298,71 @@ def _vision_target(
     return labels.map(encoding).to_numpy(dtype=np.int64), len(spec.class_labels)
 
 
+def _image_transform(
+    image_size: int,
+    *,
+    augmentation: Literal["none", "crop", "flip", "crop_flip"] = "none",
+) -> Callable[[Image.Image], torch.Tensor]:
+    """Build the steps that turn one image into a normalized model input.
+
+    Args:
+        image_size: Height and width of the model input in pixels.
+        augmentation: Random changes made to a training image each time it is read.
+
+    Returns:
+        A transform that resizes, or crops and resizes, then normalizes with the
+        channel statistics the pretrained ResNet18 weights were trained with.
+    """
+    steps: list[Callable[..., Any]] = []
+    if augmentation in {"crop", "crop_flip"}:
+        steps.append(
+            transforms.RandomResizedCrop(
+                (image_size, image_size), scale=_CROP_AREA, ratio=_CROP_ASPECT
+            )
+        )
+    else:
+        steps.append(transforms.Resize((image_size, image_size)))
+    if augmentation in {"flip", "crop_flip"}:
+        steps.append(transforms.RandomHorizontalFlip())
+    steps.extend(
+        (
+            transforms.ToTensor(),
+            transforms.Normalize(mean=(0.485, 0.456, 0.406), std=(0.229, 0.224, 0.225)),
+        )
+    )
+    composed: Callable[[Image.Image], torch.Tensor] = transforms.Compose(steps)
+    return composed
+
+
 def _predict(
     model: nn.Module,
     loader: DataLoader[tuple[torch.Tensor, torch.Tensor]],
     device: torch.device,
+    *,
+    mirrored: bool = False,
+    probabilities: bool = False,
 ) -> np.ndarray[Any, Any]:
+    """Return one row of model outputs per image, in the loader's order.
+
+    Args:
+        model: Trained network.
+        loader: Prediction images in a fixed order.
+        device: Device the model is on.
+        mirrored: Average each output with the output for the image mirrored
+            left to right.
+        probabilities: Turn class scores into probabilities. Mirrored outputs
+            are averaged as probabilities, and regression outputs as values.
+    """
     batches: list[np.ndarray[Any, Any]] = []
     model.eval()
     with torch.inference_mode():
         for images, _ in loader:
-            batches.append(model(images.to(device)).cpu().numpy())
+            images = images.to(device)
+            views = (images, torch.flip(images, dims=(3,))) if mirrored else (images,)
+            outputs = [model(view) for view in views]
+            if probabilities:
+                outputs = [torch.softmax(output, dim=1) for output in outputs]
+            batches.append(torch.stack(outputs).mean(dim=0).cpu().numpy())
     return np.concatenate(batches, axis=0)
 
 
@@ -246,9 +376,8 @@ def _vision_predictions(
         if spec.metric_id is MetricId.RMSLE:
             prediction = np.maximum(prediction, 0.0)
         return pd.DataFrame({columns[0]: prediction})
-    shifted = raw - raw.max(axis=1, keepdims=True)
-    exponentials = np.exp(shifted)
-    probabilities = exponentials / exponentials.sum(axis=1, keepdims=True)
+    probabilities = raw.astype(np.float64)
+    probabilities = probabilities / probabilities.sum(axis=1, keepdims=True)
     if metric_spec(spec.metric_id).prediction_kind is PredictionKind.PROBABILITY:
         if len(spec.class_labels) == 2:
             return pd.DataFrame({columns[0]: probabilities[:, 1]})

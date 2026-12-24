@@ -37,7 +37,10 @@ from agent_k.text import (
     describe_hyperparameters as describe_text_hyperparameters,
     run_candidate as run_text_candidate,
 )
-from agent_k.vision import run_candidate as run_vision_candidate
+from agent_k.vision import (
+    describe_hyperparameters as describe_vision_hyperparameters,
+    run_candidate as run_vision_candidate,
+)
 
 __all__ = ()
 
@@ -437,6 +440,81 @@ def test_cosine_learning_rate_falls_slowly_at_first_and_at_the_end() -> None:
     # Above the straight line in the first half of the fall, below it in the second.
     assert all(high > low for high, low in zip(cosine[5:12], linear[5:12]))
     assert all(0.0 < low < high for low, high in zip(cosine[13:], linear[13:]))
+
+
+def test_resnet18_trains_real_digits_on_a_schedule_with_cropping_and_smoothing(
+    tmp_path: Path,
+) -> None:
+    input_root = tmp_path / "digit-scheduled"
+    manifest = _write_image_data(input_root, metric_id=MetricId.LOG_LOSS.value)
+    settings = {
+        "batch_size": 10,
+        "device_policy": "cpu",
+        "epochs": 2,
+        "image_size": 32,
+        "augmentation": "crop_flip",
+        "label_smoothing": 0.1,
+        "learning_rate_schedule": "cosine",
+        "warmup_fraction": 0.1,
+    }
+
+    def run(name: str, **extra: object) -> tuple[pd.DataFrame, dict[str, object]]:
+        spec = build_submission_spec(
+            manifest,
+            candidate_id=name,
+            engine=CandidateEngine.RESNET18,
+            metric_id=MetricId.LOG_LOSS,
+            hyperparameters={**settings, **extra},
+        )
+        result = run_vision_candidate(spec, input_root, tmp_path / name)
+        frame = pd.read_csv(tmp_path / name / "predictions.csv").set_index("row_id")
+        return frame, dict(result.diagnostics)
+
+    plain, diagnostics = run("scheduled")
+    repeated, _ = run("scheduled-again")
+    mirrored, mirrored_diagnostics = run("scheduled-mirrored", test_time_flip=True)
+
+    assert diagnostics["augmentation"] == "crop_flip"
+    assert diagnostics["learning_rate_schedule"] == "cosine"
+    # Batch statistics are measured on every training image, unaugmented.
+    assert diagnostics["batch_norm_calibration_batches"] == 5
+    assert mirrored_diagnostics["test_time_flip"] is True
+    # Random crops and flips are drawn from the candidate's seed.
+    assert np.allclose(plain.to_numpy(), repeated.to_numpy())
+    assert not np.allclose(plain.to_numpy(), mirrored.to_numpy())
+    for frame in (plain, mirrored):
+        assert frame.shape == (20, len(manifest.class_labels))
+        assert np.allclose(frame.sum(axis=1), 1.0)
+
+
+def test_resnet18_refuses_label_smoothing_for_a_regression_target(tmp_path: Path) -> None:
+    input_root = tmp_path / "digit-smoothed-regression"
+    manifest = _write_image_data(input_root, metric_id=MetricId.RMSE.value)
+    spec = build_submission_spec(
+        manifest,
+        candidate_id="resnet-smoothed-regression",
+        engine=CandidateEngine.RESNET18,
+        metric_id=MetricId.RMSE,
+        hyperparameters={"epochs": 1, "image_size": 32, "label_smoothing": 0.1},
+    )
+
+    with pytest.raises(ValueError, match="label_smoothing applies to classification only"):
+        run_vision_candidate(spec, input_root, tmp_path / "out-smoothed-regression")
+
+
+def test_resnet18_contract_describes_every_accepted_hyperparameter() -> None:
+    contract = describe_vision_hyperparameters()
+
+    for name in (
+        "augmentation",
+        "label_smoothing",
+        "learning_rate_schedule",
+        "test_time_flip",
+        "warmup_fraction",
+        "epochs",
+    ):
+        assert f'"{name}"' in contract
+    assert '"cosine"' in contract
 
 
 def _documentation(*libraries: object) -> pd.DataFrame:

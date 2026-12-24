@@ -20,24 +20,25 @@ Pydantic Graph defined in `agent_k.lycurgus`:
    than one observed competition remains.
 2. Research downloads the actual competition files, discovers their structure, and creates trusted
    validation and acceptance splits. A competition with more than a hundred files is downloaded as
-   the one archive Kaggle builds of them. Zip and tar archives are expanded, and each is removed
-   once it is expanded. Tables are read from comma- or tab-separated text, gzip-compressed or not,
-   and from Parquet. A `.csv` file separated by semicolons is read as one, with its decimal commas
-   as numbers. Spaces around a column name are removed. A competition whose sample submission is
-   missing, or cannot be matched to the prediction rows and columns, is rejected here, before any
-   candidate trains. When neither table holds an identifier and the sample submission counts the
-   prediction rows from zero or one, rows are identified by their position in each file. When only
-   the prediction table and the sample hold an identifier, training rows are identified by position.
-   A prediction column the training table lacks is not a feature, and neither is an unnamed column
-   that only counts the rows of each file. A sample submission that spells an identifier differently
-   from the tables, such as `ID` for `id`, is filled under its own spelling. Classes the training
-   file writes as `0.0` and `1.0` are submitted as `0` and `1` when the sample submission holds
-   whole numbers. The training rows are profiled, and the profile's guidance names the controls of
-   the engine that will run: LightGBM's for a tabular task, the text engines' for a text task, and
-   ResNet18's for a vision task. The research agent can read the pages the host wrote for the
-   competition, such as its evaluation and data description, as bounded plain text. The agent is
-   advisory: when its provider or tools fail, the mission continues with guidance derived from the
-   training profile and records why.
+   the one archive Kaggle builds of them. A large file that Kaggle serves compressed, such as a zip
+   archive in answer to a request for `train.csv`, is saved as that archive. Zip and tar archives
+   are expanded, and each is removed once it is expanded. Tables are read from comma- or
+   tab-separated text, gzip-compressed or not, and from Parquet. A `.csv` file separated by
+   semicolons is read as one, with its decimal commas as numbers. Spaces around a column name are
+   removed. A competition whose sample submission is missing, or cannot be matched to the prediction
+   rows and columns, is rejected here, before any candidate trains. When neither table holds an
+   identifier and the sample submission counts the prediction rows from zero or one, rows are
+   identified by their position in each file. When only the prediction table and the sample hold an
+   identifier, training rows are identified by position. A prediction column the training table
+   lacks is not a feature, and neither is an unnamed column that only counts the rows of each file.
+   A sample submission that spells an identifier differently from the tables, such as `ID` for `id`,
+   is filled under its own spelling. Classes the training file writes as `0.0` and `1.0` are
+   submitted as `0` and `1` when the sample submission holds whole numbers. The training rows are
+   profiled, and the profile's guidance names the controls of the engine that will run: LightGBM's
+   for a tabular task, the text engines' for a text task, and ResNet18's for a vision task. The
+   research agent can read the pages the host wrote for the competition, such as its evaluation and
+   data description, as bounded plain text. The agent is advisory: when its provider or tools fail,
+   the mission continues with guidance derived from the training profile and records why.
 3. Prototype evaluates a generic baseline, preferring LightGBM for tabular problems. A
    fold-averaged, early-stopped LightGBM is measured on the same validation rows when the baseline's
    duration shows it fits the budget, and evolution starts from whichever scores better. That

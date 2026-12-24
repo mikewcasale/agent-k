@@ -98,6 +98,9 @@ type TaskTemplate = {
 /** Most progress reports kept for one mission; older ones are dropped first. */
 const MAX_NOTICES = 200;
 
+/** Most errors kept for one mission; older ones are dropped first. */
+const MAX_ERRORS = 200;
+
 const PHASE_TASKS: Record<MissionPhase, TaskTemplate[]> = {
   discovery: [
     {
@@ -725,8 +728,14 @@ function agentKReducer(state: AgentKState, action: AgentKAction): AgentKState {
     }
 
     case "ERROR_OCCURRED": {
+      // A reconnecting stream replays events, so a kept error is not added again.
+      if (
+        state.mission.errors.some((error) => error.id === action.payload.id)
+      ) {
+        return state;
+      }
       const mission = cloneMissionState(state.mission);
-      mission.errors = [...mission.errors, action.payload];
+      mission.errors = [...mission.errors, action.payload].slice(-MAX_ERRORS);
       return { ...state, mission };
     }
 

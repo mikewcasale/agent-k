@@ -91,21 +91,31 @@ class RankedScore(BaseModel):
 class ResearchFinding(BaseModel):
     """A recommendation with an observed source and a measurable validation step."""
 
-    model_config = ConfigDict(frozen=True)
+    # Each attribute docstring is the field's description in the schema the model fills.
+    model_config = ConfigDict(frozen=True, use_attribute_docstrings=True)
     recommendation: str
+    """One technique to try, as a setting of the candidate's controls or as feature engineering."""
     source: HttpUrl
+    """Address a tool returned in this run that supports the recommendation, copied exactly."""
     validation: str
+    """How to tell on validation rows whether the recommendation helped."""
 
 
 class ResearchReport(BaseModel):
     """Research output, separate from measured evaluation results."""
 
-    model_config = ConfigDict(frozen=True)
+    # Each attribute docstring is the field's description in the schema the model fills.
+    model_config = ConfigDict(frozen=True, use_attribute_docstrings=True)
     summary: str
+    """What the competition asks for and what the evidence suggests, in a few sentences."""
     findings: tuple[ResearchFinding, ...] = ()
+    """Recommendations that cite a source; empty when no tool returned one."""
     recommendations: tuple[str, ...] = Field(min_length=1)
+    """Techniques to try, most valuable first, one per entry, each a change to the candidate."""
     external_data_allowed: bool = False
+    """Leave false. These tools cannot verify the competition's external-data rules."""
     external_data_evidence: str | None = None
+    """Leave empty."""
 
 
 @dataclass

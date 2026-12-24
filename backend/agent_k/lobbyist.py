@@ -52,9 +52,12 @@ class LobbyistDeps:
 class DiscoveryResult(BaseModel):
     """Selection constrained to an observed competition identifier."""
 
-    model_config = ConfigDict(frozen=True)
+    # Each attribute docstring is the field's description in the schema the model fills.
+    model_config = ConfigDict(frozen=True, use_attribute_docstrings=True)
     competition_id: str
+    """The id of one competition the discovery tool returned, copied exactly."""
     rationale: str = Field(min_length=1)
+    """Why this competition was chosen, citing only metadata the discovery tool returned."""
 
 
 class CompetitionSummary(BaseModel):

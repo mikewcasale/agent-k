@@ -46,7 +46,10 @@ Pydantic Graph defined in `agent_k.lycurgus`:
    model that also reads character n-grams, with a tuned decision cutoff where the metric allows
    one, is measured on the same validation rows when the baseline's duration shows it fits the
    budget. On a worker with a GPU and a mounted pretrained model directory, a fine-tuned transformer
-   is measured as well. Evolution starts from whichever of them scores best.
+   is measured as well. A vision mission's baseline is a ResNet18 trained at a constant rate. A
+   ResNet18 trained for as many epochs on a warmup and cosine schedule, with label smoothing for a
+   class target, is measured on the same validation rows when the baseline's duration shows it fits
+   the budget. Evolution starts from whichever of them scores best.
 4. Evolution executes native OpenEvolve search, publishes per-iteration checkpoints, and never
    accesses hidden acceptance labels from candidate code. Its prompt states the measured objective
    and baseline, the hyperparameters the configured engine accepts, and research recommendations

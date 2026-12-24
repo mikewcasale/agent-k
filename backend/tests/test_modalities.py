@@ -31,7 +31,7 @@ from agent_k.evaluator import (
 )
 from agent_k.hints import profile_training_data
 from agent_k.metrics import MetricId, score_predictions
-from agent_k.mission import text_challenger_parameters
+from agent_k.mission import text_challenger_parameters, vision_challenger_parameters
 from agent_k.text import (
     batches_by_length,
     describe_hyperparameters as describe_text_hyperparameters,
@@ -500,6 +500,13 @@ def test_resnet18_refuses_label_smoothing_for_a_regression_target(tmp_path: Path
 
     with pytest.raises(ValueError, match="label_smoothing applies to classification only"):
         run_vision_candidate(spec, input_root, tmp_path / "out-smoothed-regression")
+
+
+def test_vision_challenger_smooths_labels_only_for_a_class_target() -> None:
+    scheduled = {"learning_rate_schedule": "cosine", "warmup_fraction": 0.1}
+
+    assert vision_challenger_parameters(("0", "1", "2")) == {**scheduled, "label_smoothing": 0.1}
+    assert vision_challenger_parameters(()) == scheduled
 
 
 def test_resnet18_contract_describes_every_accepted_hyperparameter() -> None:

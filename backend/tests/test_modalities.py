@@ -27,6 +27,7 @@ from agent_k.evaluator import (
     EvaluationRequest,
     build_submission_spec,
     evaluate_candidate,
+    learning_rate_factor,
 )
 from agent_k.hints import profile_training_data
 from agent_k.metrics import MetricId, score_predictions
@@ -34,7 +35,6 @@ from agent_k.mission import text_challenger_parameters
 from agent_k.text import (
     batches_by_length,
     describe_hyperparameters as describe_text_hyperparameters,
-    learning_rate_factor,
     run_candidate as run_text_candidate,
 )
 from agent_k.vision import run_candidate as run_vision_candidate
@@ -421,6 +421,22 @@ def test_learning_rate_rises_over_warmup_then_holds_or_falls_to_the_last_step() 
     assert constant[:4] == linear[:4]
     assert constant[4:] == [1.0] * 16
     assert learning_rate_factor(0, 20, schedule="constant", warmup_fraction=0.0) == 1.0
+
+
+def test_cosine_learning_rate_falls_slowly_at_first_and_at_the_end() -> None:
+    cosine = [
+        learning_rate_factor(step, 20, schedule="cosine", warmup_fraction=0.2) for step in range(20)
+    ]
+    linear = [
+        learning_rate_factor(step, 20, schedule="linear", warmup_fraction=0.2) for step in range(20)
+    ]
+
+    assert cosine[:5] == pytest.approx([0.2, 0.4, 0.6, 0.8, 1.0])
+    assert cosine[5:] == sorted(cosine[5:], reverse=True)
+    assert cosine[12] == pytest.approx(0.5)
+    # Above the straight line in the first half of the fall, below it in the second.
+    assert all(high > low for high, low in zip(cosine[5:12], linear[5:12]))
+    assert all(0.0 < low < high for low, high in zip(cosine[13:], linear[13:]))
 
 
 def _documentation(*libraries: object) -> pd.DataFrame:

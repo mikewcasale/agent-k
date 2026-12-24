@@ -27,7 +27,9 @@ from .evaluator import (
     CandidateEngine,
     CandidateResult,
     CandidateSpec,
+    LearningRateSchedule,
     hyperparameter_schema,
+    learning_rate_factor,
     load_candidate_dataset,
     write_candidate_predictions,
 )
@@ -43,7 +45,6 @@ from .metrics import (
 __all__ = (
     "batches_by_length",
     "describe_hyperparameters",
-    "learning_rate_factor",
     "run_candidate",
     "run_tfidf_candidate",
     "run_transformer_candidate",
@@ -104,9 +105,12 @@ class _TransformerConfig(BaseModel):
     device_policy: Literal["auto", "cuda_required", "cpu"] = "auto"
     epochs: int = Field(default=3, ge=1, le=20)
     learning_rate: float = Field(default=2e-5, gt=0.0, le=1e-2)
-    learning_rate_schedule: Literal["constant", "linear"] = Field(
+    learning_rate_schedule: LearningRateSchedule = Field(
         default="constant",
-        description="linear lowers the rate to zero by the last training step",
+        description=(
+            "linear lowers the rate to zero by the last training step; cosine lowers it "
+            "there along a half cosine, slowly at first and at the end"
+        ),
     )
     max_length: int = Field(default=256, ge=8, le=4_096)
     warmup_fraction: float = Field(
@@ -365,34 +369,6 @@ def batches_by_length(lengths: Sequence[int], batch_size: int) -> list[list[int]
     """
     ordered = sorted(range(len(lengths)), key=lambda row: (-lengths[row], row))
     return [ordered[start : start + batch_size] for start in range(0, len(ordered), batch_size)]
-
-
-def learning_rate_factor(
-    step: int,
-    steps: int,
-    *,
-    schedule: Literal["constant", "linear"],
-    warmup_fraction: float,
-) -> float:
-    """Return the share of the configured learning rate one training step uses.
-
-    Args:
-        step: Training steps already taken.
-        steps: Training steps in the whole run.
-        schedule: ``linear`` lowers the rate to zero by the last step; ``constant`` holds it.
-        warmup_fraction: Share of the run over which the rate first rises.
-
-    Returns:
-        A factor above zero and at most one. The rate rises evenly over the
-        warmup steps, so the first step already trains, and reaches the
-        configured rate on the step after them.
-    """
-    warmup = int(steps * warmup_fraction)
-    if step < warmup:
-        return (step + 1) / (warmup + 1)
-    if schedule == "constant":
-        return 1.0
-    return max(steps - step, 1) / max(steps - warmup, 1)
 
 
 def _other_text_columns(spec: CandidateSpec, train: pd.DataFrame) -> list[str]:

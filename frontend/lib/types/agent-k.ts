@@ -281,6 +281,8 @@ export type ErrorEvent = {
   category: ErrorCategory;
   errorType: string;
   message: string;
+  // What the failed step itself reported, when the message is a summary of it
+  detail?: string;
   context: string;
   taskId?: string;
   phase?: MissionPhase;

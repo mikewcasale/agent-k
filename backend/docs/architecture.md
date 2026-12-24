@@ -33,10 +33,11 @@ Pydantic Graph defined in `agent_k.lycurgus`:
    from the tables, such as `ID` for `id`, is filled under its own spelling. Classes the training
    file writes as `0.0` and `1.0` are submitted as `0` and `1` when the sample submission holds
    whole numbers. The training rows are profiled, and the profile's guidance names the controls of
-   the engine that will run: LightGBM's for a tabular task, the text engines' for a text task. The
-   research agent can read the pages the host wrote for the competition, such as its evaluation and
-   data description, as bounded plain text. The agent is advisory: when its provider or tools fail,
-   the mission continues with guidance derived from the training profile and records why.
+   the engine that will run: LightGBM's for a tabular task, the text engines' for a text task, and
+   ResNet18's for a vision task. The research agent can read the pages the host wrote for the
+   competition, such as its evaluation and data description, as bounded plain text. The agent is
+   advisory: when its provider or tools fail, the mission continues with guidance derived from the
+   training profile and records why.
 3. Prototype evaluates a generic baseline, preferring LightGBM for tabular problems. A
    fold-averaged, early-stopped LightGBM is measured on the same validation rows when the baseline's
    duration shows it fits the budget, and evolution starts from whichever scores better. That

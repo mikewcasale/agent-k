@@ -363,16 +363,17 @@ class MissionContext:
             read_table,
             Path(splits.validation.candidate_input_root) / splits.validation.manifest.train.path,
         )
-        # Vision candidates read images, so only tabular and text tables are profiled by column.
+        # Vision candidates read images, so the other columns of their table are not features.
         profiled = manifest.problem_type.modality is not DataModality.VISION
         profile = await asyncio.to_thread(
             profile_training_data,
             training,
-            target_columns=manifest.target_columns if profiled else (),
+            target_columns=manifest.target_columns,
             feature_columns=manifest.feature_columns if profiled else (),
             classification=manifest.problem_type.task is TaskKind.CLASSIFICATION,
             metric_id=_metric(competition).value,
             text_column=manifest.text_column,
+            image_column=manifest.image_column,
         )
         state.training_hints, state.target_profiles = profile.recommendations, profile.targets
         modality = manifest.problem_type.modality

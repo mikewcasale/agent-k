@@ -18,7 +18,7 @@ from datetime import datetime
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Annotated, Any, Final, Literal, Self
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, unquote, urlparse
 
 import httpx
 from pydantic import (
@@ -57,6 +57,7 @@ __all__ = (
     "KaggleSettings",
     "page_text",
     "parse_metric",
+    "served_compressed",
     "validate_slug",
 )
 
@@ -65,6 +66,12 @@ _DESCRIPTION_LIMIT: Final[int] = 10_000
 _RETRYABLE_STATUSES: Final[frozenset[int]] = frozenset({429, 500, 502, 503, 504})
 _LISTED_FILE_PAGES: Final[int] = 5
 """Pages of a data-file listing read before the files are downloaded as one archive."""
+
+_ZIP_SIGNATURE: Final[bytes] = b"PK\x03\x04"
+"""First bytes of a zip archive that holds at least one file."""
+
+_TEXT_TABLE_SUFFIXES: Final[frozenset[str]] = frozenset({".csv", ".tsv"})
+"""Suffixes of files that are text, so one that starts as a zip archive was compressed."""
 
 _PAGE_TEXT_LIMIT: Final[int] = 50_000
 _BLOCK_TAGS: Final[frozenset[str]] = frozenset(
@@ -518,6 +525,11 @@ class KaggleAdapter:
                 the configured byte limit.
             httpx.HTTPError: A request fails after its retries.
 
+        Kaggle serves a large file compressed: a request for ``train.csv`` is
+        answered with a zip archive that holds it. Such a file is saved as
+        ``train.csv.zip``, so it is expanded with the other archives instead of
+        being read as a table.
+
         A competition with up to a hundred files is downloaded file by file.
         One with more, as image competitions have, is downloaded as the single
         archive Kaggle builds of all of them, named ``<slug>.zip``, because one
@@ -534,16 +546,17 @@ class KaggleAdapter:
         if names is None:
             archive = root / f"{slug}.zip"
             url = f"{self.config.base_url}/competitions/data/download-all/{slug}"
-            await self._download(url, archive, budget=limit)
-            return [str(archive)]
+            _, saved = await self._download(url, archive, budget=limit)
+            return [str(saved)]
         for name in names:
             path = (root / name).resolve()
             if not path.is_relative_to(root) or path == root or Path(name).is_absolute():
                 raise ValueError("Download name escapes dataset directory")
             path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             url = f"{self.config.base_url}/competitions/data/download/{slug}/{quote(name)}"
-            total_bytes += await self._download(url, path, budget=limit - total_bytes)
-            downloaded.append(str(path))
+            written, saved = await self._download(url, path, budget=limit - total_bytes)
+            total_bytes += written
+            downloaded.append(str(saved))
         return downloaded
 
     async def submit(
@@ -729,7 +742,7 @@ class KaggleAdapter:
                 return list(names)
         return None
 
-    async def _download(self, url: str, path: Path, *, budget: int) -> int:
+    async def _download(self, url: str, path: Path, *, budget: int) -> tuple[int, Path]:
         """Stream one file to ``path`` atomically, retrying interrupted transfers.
 
         Args:
@@ -738,7 +751,8 @@ class KaggleAdapter:
             budget: Remaining bytes permitted for this dataset download.
 
         Returns:
-            The number of bytes written for this file.
+            The number of bytes written and where they were saved, which is
+            ``path`` with ``.zip`` added when Kaggle served the file compressed.
 
         Raises:
             ValueError: The file would exceed the remaining byte budget.
@@ -748,6 +762,7 @@ class KaggleAdapter:
         attempts = self.config.max_retries + 1
         for attempt in range(attempts):
             written = 0
+            head = b""
             try:
                 async with self.client.stream(
                     "GET",
@@ -766,9 +781,17 @@ class KaggleAdapter:
                             written += len(chunk)
                             if written > budget:
                                 raise ValueError("Download exceeds configured byte limit")
+                            if len(head) < len(_ZIP_SIGNATURE):
+                                head += chunk[: len(_ZIP_SIGNATURE) - len(head)]
                             handle.write(chunk)
-                temporary.replace(path)
-                return written
+                    served = str(stream.url)
+                saved = (
+                    path.with_name(f"{path.name}.zip")
+                    if served_compressed(path.name, served, head)
+                    else path
+                )
+                temporary.replace(saved)
+                return written, saved
             except httpx.TransportError:
                 if attempt + 1 == attempts:
                     raise
@@ -834,6 +857,31 @@ def _parse_file_listing(body: object) -> _FileListing:
         The listed files and, when more pages exist, the token for the next one.
     """
     return _FileListing.model_validate({"files": body} if isinstance(body, list) else body)
+
+
+def served_compressed(requested: str, served_url: str, head: bytes) -> bool:
+    """Report whether Kaggle answered a request for one file with a zip archive of it.
+
+    Args:
+        requested: Name of the file that was asked for, such as ``train.csv``.
+        served_url: Address the bytes came from, after any redirect.
+        head: First bytes of the response body.
+
+    Returns:
+        True when the address names the requested file with ``.zip`` added, which
+        is how the Kaggle client recognizes a file served compressed. True also
+        when a ``.csv`` or ``.tsv`` file starts as a zip archive, because a text
+        table cannot. A file that was requested as an archive is not one of these.
+
+    Kaggle serves large files compressed. The listing still names ``train.csv``,
+    and only the redirect address records that the bytes are ``train.csv.zip``.
+    """
+    if not requested or not head.startswith(_ZIP_SIGNATURE):
+        return False
+    served = unquote(urlparse(served_url).path.rsplit("/", maxsplit=1)[-1])
+    if served == f"{requested}.zip":
+        return True
+    return Path(requested).suffix.lower() in _TEXT_TABLE_SUFFIXES
 
 
 def page_text(content: str) -> str:

@@ -7,10 +7,13 @@ Licensed under the MIT License.
 from __future__ import annotations as _annotations
 
 import base64
+import zipfile
+from pathlib import Path
 
 import httpx
 import pytest
 from pydantic import SecretStr, ValidationError
+from sklearn.datasets import load_diabetes
 
 from agent_k.kaggle import (
     KaggleAuth,
@@ -23,6 +26,7 @@ from agent_k.kaggle import (
     _SubmissionPayload,
     page_text,
     parse_metric,
+    served_compressed,
     validate_slug,
 )
 from agent_k.models import EvaluationMetric, MissionCriteria
@@ -322,3 +326,27 @@ def test_submission_listings_expose_the_next_page_token_in_either_shape() -> Non
     assert last.next_page_token is None
     with pytest.raises(ValidationError):
         _SubmissionListing.model_validate({"submissions": "none", "nextPageToken": "abc"})
+
+
+def test_a_file_kaggle_serves_compressed_is_recognized_from_its_address_and_bytes(
+    tmp_path: Path,
+) -> None:
+    table = load_diabetes(as_frame=True).frame.to_csv(index=False).encode()
+    archive = tmp_path / "train.csv.zip"
+    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as bundle:
+        bundle.writestr("train.csv", table)
+    compressed = archive.read_bytes()[:4]
+    storage = "https://storage.googleapis.com/kaggle-competitions-data/kaggle-v2/1/2"
+
+    # The redirect address names the requested file with ".zip" added.
+    assert served_compressed("train.csv", f"{storage}/train.csv.zip?X-Goog-Signature=a", compressed)
+    assert served_compressed("my data.json", f"{storage}/my%20data.json.zip", compressed)
+    # A text table that starts as a zip archive was compressed, whatever the address says.
+    assert served_compressed("train.csv", f"{storage}/train.csv?X-Goog-Signature=a", compressed)
+    # A file served as it is listed keeps its name.
+    assert not served_compressed("train.csv", f"{storage}/train.csv", table[:4])
+    assert not served_compressed("train.csv", f"{storage}/train.csv.zip", table[:4])
+    # A file that is itself a zip container is not renamed.
+    assert not served_compressed("images.zip", f"{storage}/images.zip", compressed)
+    assert not served_compressed("weights.npz", f"{storage}/weights.npz", compressed)
+    assert not served_compressed("", f"{storage}/.zip", compressed)

@@ -123,6 +123,7 @@ __all__ = (
     "summarize_tool_result",
     "text_challenger_parameters",
     "transformer_challenger_blocker",
+    "vision_challenger_parameters",
 )
 
 AGENT_TOOL_TASKS: Final[dict[str, tuple[str, str]]] = {
@@ -165,6 +166,18 @@ _CHARACTER_TFIDF: Final[dict[str, JsonValue]] = {"char_ngram_max": 5}
 _CHARACTER_COST: Final[float] = 20.0
 """Most the character challenger was measured to cost relative to the plain text
 baseline, with its decision cutoff tuned on five folds."""
+
+_SCHEDULED_RESNET: Final[dict[str, JsonValue]] = {
+    "learning_rate_schedule": "cosine",
+    "warmup_fraction": 0.1,
+}
+"""Settings for the stronger ResNet18 challenger: a rate that warms up, then falls to zero."""
+
+_SCHEDULED_SMOOTHING: Final[float] = 0.1
+"""Label smoothing the ResNet18 challenger adds for a classification target."""
+
+_SCHEDULED_COST: Final[float] = 1.5
+"""Cost of the ResNet18 challenger relative to the baseline; it trains for as many epochs."""
 
 _TRANSFORMER_CHALLENGER: Final[dict[str, JsonValue]] = {"device_policy": "cuda_required"}
 """Settings for the fine-tuned text challenger, which fails at once without its GPU."""
@@ -434,6 +447,8 @@ class MissionContext:
         if engine is CandidateEngine.TFIDF_LINEAR:
             await self._character_challenger(state, program, elapsed)
             await self._transformer_challenger(state, program, time.monotonic() - phase_started)
+        if engine is CandidateEngine.RESNET18:
+            await self._scheduled_challenger(state, program, elapsed)
         if state.legacy_program_code:
             await self._legacy_challenger(state)
         state.seed_program = state.selected_program
@@ -808,6 +823,56 @@ class MissionContext:
             name="Character n-gram TF-IDF",
             reference="plain baseline",
             failure="Character n-gram TF-IDF failed",
+        )
+
+    async def _scheduled_challenger(
+        self, state: MissionState, program: Path, baseline_seconds: float
+    ) -> None:
+        """Measure a ResNet18 trained on a warmup and cosine schedule against the baseline.
+
+        The plain baseline trains at one constant rate. The challenger raises the
+        rate over the first tenth of training and lowers it to zero along a half
+        cosine, and smooths the labels of a classification target. It trains for
+        as many epochs from the same weights, so it costs about what the baseline
+        did. It becomes the starting point for evolution only when it scores
+        better on the same trusted validation rows; the plain baseline stays the
+        acceptance reference either way. It is skipped when the baseline's
+        measured duration shows it cannot finish inside the evaluation limit and
+        the phase.
+        """
+        manifest, splits = _dataset(state)
+        if not challenger_affordable(
+            baseline_seconds,
+            evaluation_seconds=self._wall_seconds(state),
+            remaining_seconds=self.settings.phase_timeout_seconds - baseline_seconds,
+            cost=_SCHEDULED_COST,
+        ):
+            await self.emitter.emit(
+                "task-progress",
+                {
+                    "taskId": "prototype-baseline",
+                    "progress": 100,
+                    "message": "Scheduled ResNet18 skipped: the plain baseline took "
+                    f"{baseline_seconds:.0f} seconds, so it would not fit the budget",
+                },
+            )
+            return
+        await self._measure_challenger(
+            state,
+            program,
+            lambda: build_candidate_spec(
+                splits.validation,
+                candidate_id="baseline-scheduled",
+                engine=CandidateEngine.RESNET18,
+                metric_id=_metric(_competition(state)),
+                hyperparameters=vision_challenger_parameters(manifest.class_labels),
+                offline_assets=self._offline_assets(
+                    CandidateEngine.RESNET18, Path(splits.validation.candidate_input_root)
+                ),
+            ),
+            name="Scheduled ResNet18",
+            reference="plain baseline",
+            failure="Scheduled ResNet18 failed",
         )
 
     async def _measure_challenger(
@@ -1545,6 +1610,25 @@ def text_challenger_parameters(
     parameters = dict(_CHARACTER_TFIDF)
     if len(class_labels) == 2 and metric in CUTOFF_METRICS:
         parameters["decision_threshold"] = "tuned"
+    return parameters
+
+
+def vision_challenger_parameters(class_labels: tuple[str, ...]) -> dict[str, JsonValue]:
+    """Choose the scheduled ResNet18 challenger's settings for one competition.
+
+    Args:
+        class_labels: Classes of a classification target; empty for regression.
+
+    Returns:
+        A learning rate that warms up over a tenth of training and then falls to
+        zero along a half cosine, with label smoothing for a classification target.
+
+    The challenger replaces the plain baseline only when it scores better on
+    trusted validation rows, so a setting that hurts leaves the baseline in place.
+    """
+    parameters = dict(_SCHEDULED_RESNET)
+    if class_labels:
+        parameters["label_smoothing"] = _SCHEDULED_SMOOTHING
     return parameters
 
 

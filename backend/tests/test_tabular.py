@@ -1055,6 +1055,55 @@ def test_training_rows_without_a_target_are_left_out_of_every_fit(tmp_path: Path
     assert len(written) == len(held)
 
 
+def test_classes_written_as_floats_are_submitted_as_the_whole_numbers_the_sample_writes(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "dataset"
+    root.mkdir()
+    data = load_breast_cancer(as_frame=True).frame
+    data.insert(0, "row_id", range(len(data)))
+    train, held = data.iloc[:450].copy(), data.iloc[450:]
+    # The training file spells its two classes 0.0 and 1.0; the sample writes 0.
+    train.astype({"target": "float64"}).to_csv(root / "train.csv", index=False)
+    held.drop(columns="target").to_csv(root / "test.csv", index=False)
+    held[["row_id"]].assign(target=0).to_csv(root / "sample_submission.csv", index=False)
+
+    manifest = discover_dataset(root, metric_id="accuracy")
+    spec = build_submission_spec(
+        manifest,
+        candidate_id="float-classes",
+        engine=CandidateEngine.LIGHTGBM,
+        metric_id=MetricId.ACCURACY,
+        hyperparameters={"n_estimators": 20},
+    )
+    run_candidate(spec, root, tmp_path / "final")
+    write_submission(
+        tmp_path / "final" / "predictions.csv",
+        manifest,
+        root,
+        tmp_path / "submission.csv",
+        metric_id=MetricId.ACCURACY,
+    )
+    # A sample that writes the classes with a decimal point keeps the labels as trained.
+    held[["row_id"]].assign(target=0.0).to_csv(root / "sample_submission.csv", index=False)
+    write_submission(
+        tmp_path / "final" / "predictions.csv",
+        discover_dataset(root, metric_id="accuracy"),
+        root,
+        tmp_path / "decimal.csv",
+        metric_id=MetricId.ACCURACY,
+    )
+
+    predicted = pd.read_csv(tmp_path / "final" / "predictions.csv", dtype=str)["target"]
+    written = pd.read_csv(tmp_path / "submission.csv", dtype=str)["target"]
+    decimal = pd.read_csv(tmp_path / "decimal.csv", dtype=str)["target"]
+    assert manifest.class_labels == ("0.0", "1.0")
+    assert set(written) == {"0", "1"}
+    assert written.astype(float).tolist() == predicted.astype(float).tolist()
+    assert decimal.tolist() == predicted.tolist()
+    assert (written.astype(int) == held["target"].to_numpy()).mean() > 0.9
+
+
 def test_a_training_table_with_no_target_value_is_rejected(tmp_path: Path) -> None:
     root = tmp_path / "dataset"
     root.mkdir()

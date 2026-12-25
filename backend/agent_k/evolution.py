@@ -250,6 +250,14 @@ def build_system_message(
         "names outside the accepted set fail validation and score as invalid. "
         + hyperparameter_contract(spec.engine, spec.problem_type.modality),
     ]
+    if spec.class_labels and len(spec.target_columns) > 1:
+        sections.insert(
+            2,
+            f"Targets: the {len(spec.target_columns)} targets each hold the classes "
+            f"{' and '.join(spec.class_labels)}. One model is fitted for each under the same "
+            f"settings, and {spec.metric_id.value} is computed for each target's probability "
+            "column and averaged. In engineer_features, `targets` has one column for each.",
+        )
     if settings.feature_description:
         sections.append(
             "Feature columns passed to engineer_features, with the pandas dtype, distinct "

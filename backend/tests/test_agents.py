@@ -584,6 +584,20 @@ def test_evolution_prompt_states_objective_contract_and_labeled_guidance(tmp_pat
         spec, baseline, EvolutionSettings(model_specs=("devstral:local",))
     )
     assert "Unverified" not in unguided and "Budget:" not in unguided
+    assert "Targets:" not in unguided
+    several = build_system_message(
+        spec.model_copy(
+            update={
+                "metric_id": MetricId.AUC,
+                "target_columns": ("toxic", "insult"),
+                "class_labels": ("0", "1"),
+            }
+        ),
+        baseline,
+        EvolutionSettings(model_specs=("devstral:local",)),
+    )
+    assert "Targets: the 2 targets each hold the classes 0 and 1" in several
+    assert "auc is computed for each target's probability column and averaged" in several
     budgeted = build_system_message(
         spec,
         baseline,

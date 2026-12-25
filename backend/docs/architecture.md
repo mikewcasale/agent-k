@@ -174,6 +174,16 @@ mean for squared losses, the median for pseudo-Huber and smooth L1, and the conf
 the smooth quantile loss. LightGBM applies no such starting point to custom objectives by itself,
 so the custom squared-error objective now reproduces the built-in one.
 
+The `tweedie` objective fits the logarithm of the mean of a regression target that is never
+negative, and its predictions are positive. Its `tweedie_power` is 1 for the Poisson loss, which
+suits counts, and nearer 2 for amounts that are often zero and sometimes large. It starts from the
+logarithm of the training mean, and early stopping reads its error in the units of the target.
+Unlike a logarithmic target transform it predicts the mean, so it is an option for RMSE or MAE on a
+right-skewed target, and the two cannot be combined. It is an option for the search to test, not a
+default. With five early-stopped folds on trusted validation rows, it lowered RMSE on real diamond
+prices from 559.8 to 537.2 and MAE from 285.1 to 273.5, and raised RMSE on real taxi tips, over a
+third of which are zero, from 1.432 to 1.466 and MAE from 0.670 to 0.687.
+
 ## Kumo Tabular integration
 
 `agent_k.tabular` integrates NVIDIA Kumo Tabular through

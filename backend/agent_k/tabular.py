@@ -71,6 +71,9 @@ _RATING_GRID: Final[int] = 39
 _RATING_ROUNDS: Final[int] = 3
 """Trial positions per rating cutoff and passes over the cutoffs when they are tuned."""
 
+_LINK_LIMIT: Final[float] = 40.0
+"""Largest raw output, in either direction, exponentiated under a logarithmic link."""
+
 _TIMESTAMP_SAMPLE: Final[int] = 500
 _TIMESTAMP_FRACTION: Final[float] = 0.95
 _TIMESTAMP_PATTERN: Final[str] = (
@@ -323,7 +326,11 @@ def describe_hyperparameters(engine: CandidateEngine) -> str:
         "location estimate for regression, where delta, epsilon, and smoothing are in "
         "target units. Set them near the spread of the target: the Hessians are exact, so "
         "a value far below the typical residual leaves almost no curvature and the fit "
-        "overshoots. "
+        "overshoots. loss_id='tweedie' fits the logarithm of the mean of a non-negative "
+        "regression target and predicts positive values: tweedie_power=1 is the Poisson "
+        "loss for counts, and values up to 1.9 suit right-skewed amounts that are often "
+        "zero. It predicts the mean, which target_transform='log1p' does not, so try it "
+        "for rmse or mae on a right-skewed target, and keep target_transform='none'. "
         "Feature engineering: rewrite engineer_features(train, predict, targets) to return "
         "new (train, predict) frames with identical columns and unchanged row order; "
         "targets holds training labels only, so fit encodings, aggregates, and "
@@ -1052,7 +1059,20 @@ def _fit_lightgbm_regressors(
 ) -> dict[str, np.ndarray[Any, Any]]:
     if loss is not None:
         parameters["objective"] = build_lightgbm_objective(loss)
-    metric = _regression_metric(absolute=spec.metric_id is MetricId.MAE)
+    # A tweedie model's raw output is the logarithm of its prediction.
+    logarithmic_link = loss is not None and loss.loss_id is LossId.TWEEDIE
+    if logarithmic_link and plan.target_transform != "none":
+        raise ValueError("the tweedie loss already fits a logarithm; use target_transform='none'")
+    metric = _regression_metric(
+        absolute=spec.metric_id is MetricId.MAE, exponentiate=logarithmic_link
+    )
+
+    def predict_values(
+        model: lgb.LGBMModel, offset: _Offset, rows: pd.DataFrame
+    ) -> np.ndarray[Any, Any]:
+        raw = np.asarray(model.predict(rows), dtype=np.float64) + offset
+        return np.exp(np.clip(raw, -_LINK_LIMIT, _LINK_LIMIT)) if logarithmic_link else raw
+
     # Early stopping follows the supplied metric alone, not LightGBM's default beside it.
     parameters["metric"] = "None"
     outputs: dict[str, np.ndarray[Any, Any]] = {}
@@ -1073,7 +1093,7 @@ def _fit_lightgbm_regressors(
             categorical,
             plan,
             metric,
-            lambda model, offset, rows: np.asarray(model.predict(rows), dtype=np.float64) + offset,
+            predict_values,
             record,
             seed=spec.seed,
             center=_regression_center(loss),
@@ -1259,11 +1279,21 @@ def _regression_center(loss: LossSpec | None) -> _Center | None:
     """
     if loss is None:
         return None
+    if loss.loss_id is LossId.TWEEDIE:
+        return _logarithm_of_mean
     if loss.loss_id is LossId.SMOOTH_QUANTILE:
         return lambda values, _: float(np.quantile(values, loss.quantile))
     if loss.loss_id in {LossId.PSEUDO_HUBER, LossId.SMOOTH_L1}:
         return lambda values, _: float(np.median(values))
     return lambda values, _: float(np.mean(values))
+
+
+def _logarithm_of_mean(values: np.ndarray[Any, Any], _: np.ndarray[Any, Any] | None) -> _Offset:
+    """Start a tweedie objective at the logarithm of the training mean."""
+    mean = float(np.mean(values))
+    if values.min() < 0.0 or mean <= 0.0:
+        raise ValueError("the tweedie loss requires non-negative targets that are not all zero")
+    return float(np.log(mean))
 
 
 def _margins_to_probabilities(margins: np.ndarray[Any, Any]) -> np.ndarray[Any, Any]:
@@ -1291,11 +1321,21 @@ def _log_loss_metric(class_count: int) -> _EvalMetric:
     return evaluate
 
 
-def _regression_metric(*, absolute: bool) -> _EvalMetric:
+def _regression_metric(*, absolute: bool, exponentiate: bool = False) -> _EvalMetric:
+    """Score held-out training rows for early stopping, in the units of the target.
+
+    Args:
+        absolute: Whether to report mean absolute error instead of mean squared error.
+        exponentiate: Whether the model's raw output is the logarithm of its prediction.
+    """
+
     def evaluate(
         truth: np.ndarray[Any, Any], predictions: np.ndarray[Any, Any]
     ) -> tuple[str, float, bool]:
-        residual = np.asarray(predictions, dtype=np.float64) - np.asarray(truth, dtype=np.float64)
+        predicted = np.asarray(predictions, dtype=np.float64)
+        if exponentiate:
+            predicted = np.exp(np.clip(predicted, -_LINK_LIMIT, _LINK_LIMIT))
+        residual = predicted - np.asarray(truth, dtype=np.float64)
         if absolute:
             return "mae", float(np.abs(residual).mean()), False
         return "mse", float(np.square(residual).mean()), False

@@ -5,6 +5,7 @@ import { useAgentKState } from "@/hooks/use-agent-k-state";
 import { initialArtifactData, useArtifact } from "@/hooks/use-artifact";
 import type { AgentKPatchOp } from "@/lib/types/agent-k";
 import type { AgentKEventType, AgentKStreamEvent } from "@/lib/types/events";
+import { taskLabel } from "@/lib/utils/tasks";
 import { artifactDefinitions } from "./artifact";
 import { useDataStream } from "./data-stream-provider";
 
@@ -145,7 +146,7 @@ export function DataStreamHandler() {
               errorType: "TaskError",
               message: event.data.message ?? event.data.error,
               detail: event.data.message ? event.data.error : undefined,
-              context: `Task ${event.data.taskId}`,
+              context: taskLabel(event.data.taskId),
               taskId: event.data.taskId,
               recoveryStrategy: "fallback",
               recoveryAttempts: 0,

@@ -116,6 +116,7 @@ __all__ = (
     "challenger_parameters",
     "evaluation_wall_seconds",
     "fall_back_to_reference",
+    "kumo_challenger_blocker",
     "rank_candidates",
     "run_agent",
     "run_mission",
@@ -885,6 +886,7 @@ class MissionContext:
         name: str,
         reference: str,
         failure: str,
+        task_id: str = "prototype-baseline",
     ) -> None:
         """Score one challenger on validation rows and start evolution from it when it wins.
 
@@ -895,6 +897,7 @@ class MissionContext:
             name: What the challenger is called at the start of a report.
             reference: What the candidate it is measured against is called.
             failure: Start of the report when the challenger cannot be measured.
+            task_id: Browser task the reports belong to.
 
         A challenger that fails is reported and leaves the state unchanged, so
         the mission continues from the candidate it already measured.
@@ -910,7 +913,7 @@ class MissionContext:
             await self.emitter.emit(
                 "task-error",
                 {
-                    "taskId": "prototype-baseline",
+                    "taskId": task_id,
                     "error": _bounded(str(exc)),
                     "message": f"{failure}; retaining the {reference}",
                 },
@@ -921,7 +924,7 @@ class MissionContext:
         await self.emitter.emit(
             "task-progress",
             {
-                "taskId": "prototype-baseline",
+                "taskId": task_id,
                 "progress": 100,
                 "message": f"{name} scored {result.score:.6g} against the "
                 f"{reference}'s {state.baseline.score:.6g} on validation; "
@@ -932,55 +935,43 @@ class MissionContext:
             state.baseline, state.baseline_spec, state.baseline_feedback = result, spec, feedback
 
     async def _kumo_challenger(self, state: MissionState, program: Path) -> None:
-        _, splits = _dataset(state)
-        if not self.settings.gpu_devices:
-            await self.emitter.emit(
-                "task-progress",
-                {
-                    "taskId": "kumo",
-                    "progress": 100,
-                    "message": "Kumo skipped: a validated GPU worker is not configured",
-                },
-            )
-            return
-        if self.settings.kumo_cache is None:
-            await self.emitter.emit(
-                "task-progress",
-                {
-                    "taskId": "kumo",
-                    "progress": 100,
-                    "message": "Kumo skipped: verified offline weights are not configured",
-                },
-            )
-            return
-        assets = self._offline_assets(
-            CandidateEngine.KUMO, Path(splits.validation.candidate_input_root)
+        """Measure the fixed pretrained Kumo model against the candidate already selected.
+
+        It runs only on a worker with a GPU and verified offline weights, and
+        only for one target, which is all the model predicts. It becomes the
+        starting point for evolution only when it scores better on the same
+        trusted validation rows. A missing asset or a failed run is reported
+        and leaves the mission on the candidate it already measured.
+        """
+        manifest, splits = _dataset(state)
+        blocker = kumo_challenger_blocker(
+            gpu_devices=self.settings.gpu_devices,
+            weights=self.settings.kumo_cache,
+            target_count=len(manifest.target_columns),
         )
-        spec = build_candidate_spec(
-            splits.validation,
-            candidate_id="kumo",
-            engine=CandidateEngine.KUMO,
-            metric_id=_metric(_competition(state)),
-            hyperparameters={"size": "small", "num_estimators": 8},
-            offline_assets=assets,
-        )
-        try:
-            result, feedback = await asyncio.to_thread(
-                evaluate_with_feedback, program, self._evaluation_context(state, spec)
-            )
-        except (ValueError, RuntimeError, FileNotFoundError) as exc:
+        if blocker is not None:
             await self.emitter.emit(
-                "task-error",
-                {
-                    "taskId": "kumo",
-                    "error": str(exc),
-                    "message": "Kumo evaluation failed; retaining the validated LightGBM baseline",
-                },
+                "task-progress", {"taskId": "kumo", "progress": 100, "message": blocker}
             )
             return
-        state.baselines.append(result)
-        if state.baseline is not None and _better(result, state.baseline):
-            state.baseline, state.baseline_spec, state.baseline_feedback = result, spec, feedback
+        await self._measure_challenger(
+            state,
+            program,
+            lambda: build_candidate_spec(
+                splits.validation,
+                candidate_id="kumo",
+                engine=CandidateEngine.KUMO,
+                metric_id=_metric(_competition(state)),
+                hyperparameters={"size": "small", "num_estimators": 8},
+                offline_assets=self._offline_assets(
+                    CandidateEngine.KUMO, Path(splits.validation.candidate_input_root)
+                ),
+            ),
+            name="Kumo",
+            reference="LightGBM candidate",
+            failure="Kumo evaluation failed",
+            task_id="kumo",
+        )
 
     async def _transformer_challenger(
         self, state: MissionState, program: Path, elapsed_seconds: float
@@ -1631,6 +1622,34 @@ def vision_challenger_parameters(class_labels: tuple[str, ...]) -> dict[str, Jso
     if class_labels:
         parameters["label_smoothing"] = _SCHEDULED_SMOOTHING
     return parameters
+
+
+def kumo_challenger_blocker(
+    *,
+    gpu_devices: Sequence[str],
+    weights: Path | None,
+    target_count: int,
+) -> str | None:
+    """Explain why a tabular mission cannot measure the pretrained Kumo challenger.
+
+    Args:
+        gpu_devices: GPU devices the worker grants candidate containers.
+        weights: Verified offline Kumo weights the worker mounts, when configured.
+        target_count: Targets the competition asks for.
+
+    Returns:
+        The reason to report, or nothing when the challenger can run.
+
+    Kumo predicts one target. A mission with several is told so here instead
+    of failing when the challenger's contract is built.
+    """
+    if not gpu_devices:
+        return "Kumo skipped: a validated GPU worker is not configured"
+    if weights is None:
+        return "Kumo skipped: verified offline weights are not configured"
+    if target_count != 1:
+        return f"Kumo skipped: it predicts one target and the competition has {target_count}"
+    return None
 
 
 def transformer_challenger_blocker(

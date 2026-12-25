@@ -96,6 +96,7 @@ from agent_k.mission import (
     challenger_parameters,
     evaluation_wall_seconds,
     fall_back_to_reference,
+    kumo_challenger_blocker,
     rank_candidates,
     run_agent,
     submission_refused,
@@ -1219,6 +1220,18 @@ def test_transformer_challenger_needs_a_gpu_weights_and_room_in_the_phase(tmp_pa
     assert "779 seconds remain" in (
         transformer_challenger_blocker(remaining_seconds=779.0, **ready) or ""
     )
+
+
+def test_kumo_challenger_needs_a_gpu_weights_and_one_target(tmp_path: Path) -> None:
+    assert kumo_challenger_blocker(gpu_devices=("0",), weights=tmp_path, target_count=1) is None
+    assert "GPU" in (
+        kumo_challenger_blocker(gpu_devices=(), weights=tmp_path, target_count=1) or ""
+    )
+    assert "weights" in (
+        kumo_challenger_blocker(gpu_devices=("0",), weights=None, target_count=1) or ""
+    )
+    several = kumo_challenger_blocker(gpu_devices=("0",), weights=tmp_path, target_count=3)
+    assert several == "Kumo skipped: it predicts one target and the competition has 3"
 
 
 def test_resampled_challenger_runs_only_when_evaluation_and_phase_can_absorb_it() -> None:

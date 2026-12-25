@@ -55,6 +55,7 @@ from .evaluator import (
     build_submission_spec,
     check_submission_template,
     materialize_trusted_splits,
+    write_submission,
 )
 from .events import EventEmitter
 from .evolution import (
@@ -1214,8 +1215,6 @@ class MissionContext:
         return await self._infer_submission(state)
 
     async def _infer_submission(self, state: MissionState) -> Path:
-        from .evaluator import write_submission
-
         manifest, _ = _dataset(state)
         if state.baseline_spec is None or state.selected_program is None:
             raise ValueError("Missing selected candidate")

@@ -160,7 +160,7 @@ def run_tfidf_candidate(
 ) -> CandidateResult:
     """Fit a word n-gram TF-IDF representation and a regularized linear model."""
     started = time.monotonic()
-    _validate_text_spec(spec, _TfidfConfig)
+    _validate_text_spec(spec, _TfidfConfig, class_targets=True)
     config = _TfidfConfig.model_validate(spec.hyperparameters)
     bundle = load_candidate_dataset(spec, input_root)
     assert spec.text_column is not None
@@ -180,9 +180,6 @@ def run_tfidf_candidate(
     columns = prediction_columns(spec.metric_id, spec.target_columns, spec.class_labels)
     cutoff: float | None = None
     if spec.problem_type.task is TaskKind.CLASSIFICATION:
-        labels = target.astype(str)
-        if set(labels) != set(spec.class_labels):
-            raise ValueError("text training classes differ from CandidateSpec.class_labels")
 
         def classifier() -> LogisticRegression:
             return LogisticRegression(
@@ -192,19 +189,32 @@ def run_tfidf_candidate(
                 random_state=spec.seed,
             )
 
-        model = classifier().fit(train_matrix, labels)
-        model_classes = tuple(str(label) for label in model.classes_)
-        if model_classes != spec.class_labels:
+        def fit_probabilities(labels: pd.Series) -> np.ndarray[Any, Any]:
+            """Fit one target and return its class probabilities in declared order."""
+            if set(labels) != set(spec.class_labels):
+                raise ValueError("text training classes differ from CandidateSpec.class_labels")
+            model = classifier().fit(train_matrix, labels)
+            model_classes = tuple(str(label) for label in model.classes_)
             order = [model_classes.index(label) for label in spec.class_labels]
-        else:
-            order = list(range(len(model_classes)))
-        probabilities = np.asarray(model.predict_proba(predict_matrix), dtype=np.float64)[:, order]
-        if tuned:
-            positive = (labels == spec.class_labels[1]).to_numpy()
-            cutoff = _tuned_cutoff(
-                spec.metric_id, classifier, train_matrix, positive, config.folds, spec.seed
+            return np.asarray(model.predict_proba(predict_matrix), dtype=np.float64)[:, order]
+
+        if len(spec.target_columns) > 1:
+            # Several yes/no targets are fitted one at a time on the same features.
+            predictions = pd.DataFrame(
+                {
+                    column: fit_probabilities(bundle.train_targets[name].astype(str))[:, 1]
+                    for name, column in zip(spec.target_columns, columns, strict=True)
+                }
             )
-        predictions = _classification_frame(spec, columns, probabilities, cutoff=cutoff)
+        else:
+            labels = target.astype(str)
+            probabilities = fit_probabilities(labels)
+            if tuned:
+                positive = (labels == spec.class_labels[1]).to_numpy()
+                cutoff = _tuned_cutoff(
+                    spec.metric_id, classifier, train_matrix, positive, config.folds, spec.seed
+                )
+            predictions = _classification_frame(spec, columns, probabilities, cutoff=cutoff)
     else:
         values = pd.to_numeric(target, errors="raise").to_numpy(dtype=np.float64)
         model = Ridge(alpha=config.alpha)
@@ -501,10 +511,20 @@ def _transformer_labels(spec: CandidateSpec, target: pd.Series) -> torch.Tensor:
     return torch.from_numpy(labels.map(encoding).to_numpy(dtype=np.int64))
 
 
-def _validate_text_spec(spec: CandidateSpec, config: type[BaseModel]) -> None:
+def _validate_text_spec(
+    spec: CandidateSpec, config: type[BaseModel], *, class_targets: bool = False
+) -> None:
+    """Reject a candidate contract a text engine cannot run.
+
+    Args:
+        spec: Candidate contract to check.
+        config: Hyperparameter model of the engine, which names what it accepts.
+        class_targets: Whether the engine fits several class targets one at a time.
+    """
     if spec.text_column is None:
         raise ValueError("text candidates require text_column")
-    if len(spec.target_columns) != 1:
+    several = class_targets and spec.problem_type.task is TaskKind.CLASSIFICATION
+    if len(spec.target_columns) != 1 and not several:
         raise ValueError("text candidates require exactly one target")
     unknown = set(spec.hyperparameters) - set(config.model_fields)
     if unknown:

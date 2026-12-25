@@ -26,6 +26,7 @@ from agent_k.evaluator import (
     CandidateEngine,
     EvaluationRequest,
     build_submission_spec,
+    check_submission_template,
     evaluate_candidate,
     learning_rate_factor,
 )
@@ -723,3 +724,51 @@ def test_text_profile_matches_guidance_to_measured_lengths_columns_and_classes()
     assert not any("LightGBM" in hint for hint in scored_on_labels.recommendations)
     with pytest.raises(ValueError, match="lacks the text column: body"):
         profile_training_data(table, text_column="body")
+
+
+def test_tfidf_fits_and_scores_several_yes_no_targets_on_real_documentation(
+    tmp_path: Path,
+) -> None:
+    table = _documentation(np, pd, scipy.stats)
+    targets = [f"documents_{library}" for library in ("numpy", "pandas", "scipy")]
+    for target in targets:
+        table[target] = (table["library"] == target.removeprefix("documents_")).astype(int)
+    table = table.drop(columns="library")
+    root = tmp_path / "documentation"
+    root.mkdir()
+    cut = int(len(table) * 0.75)
+    table.iloc[:cut].to_csv(root / "train.csv", index=False)
+    table.iloc[cut:].drop(columns=targets).to_csv(root / "test.csv", index=False)
+    table.iloc[cut:][["name", *targets]].to_csv(root / "sample_submission.csv", index=False)
+    manifest = discover_dataset(root, metric_id="auc")
+    check_submission_template(manifest, metric_id=MetricId.AUC)
+    spec = build_submission_spec(
+        manifest,
+        candidate_id="several",
+        engine=CandidateEngine.TFIDF_LINEAR,
+        metric_id=MetricId.AUC,
+        hyperparameters={"char_ngram_max": 5},
+    )
+
+    result = run_text_candidate(spec, root, tmp_path / "output")
+
+    predicted = pd.read_csv(tmp_path / "output" / "predictions.csv").set_index("name")
+    held = table.iloc[cut:].set_index("name")
+    score = score_predictions(
+        MetricId.AUC,
+        held[targets].to_numpy(),
+        predicted.loc[held.index].to_numpy(),
+        class_labels=manifest.class_labels,
+    )
+    assert manifest.problem_type is ProblemType.TEXT_CLASSIFICATION
+    assert manifest.target_columns == tuple(targets) and manifest.class_labels == ("0", "1")
+    assert result.prediction_columns == tuple(f"{target}__probability" for target in targets)
+    assert score > 0.9
+
+    # The transformer reads one target.
+    with pytest.raises(ValueError, match="exactly one target"):
+        run_text_candidate(
+            spec.model_copy(update={"engine": CandidateEngine.TRANSFORMER, "hyperparameters": {}}),
+            root,
+            tmp_path / "transformer-output",
+        )

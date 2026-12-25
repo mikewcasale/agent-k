@@ -16,7 +16,7 @@ import pandas as pd
 import pytest
 from sklearn.datasets import load_breast_cancer, load_diabetes, load_digits, load_wine
 
-from agent_k.datasets import DatasetManifest, discover_dataset
+from agent_k.datasets import DatasetManifest, ProblemType, discover_dataset
 from agent_k.evaluator import (
     CandidateEngine,
     EvaluationRequest,
@@ -1334,3 +1334,111 @@ def test_a_prediction_identifier_that_repeats_is_not_taken_for_one(tmp_path: Pat
 
     with pytest.raises(ValueError, match="could not infer a stable ID column"):
         discover_dataset(root, metric_id="auc")
+
+
+def _cultivar_indicators() -> pd.DataFrame:
+    """Return the real wine table with its cultivar written as three yes/no columns."""
+    frame = load_wine(as_frame=True).frame
+    for cultivar in range(3):
+        frame[f"cultivar_{cultivar}"] = (frame["target"] == cultivar).astype(int)
+    return frame.drop(columns="target").sample(frac=1.0, random_state=0).reset_index(drop=True)
+
+
+def _write_indicators(root: Path, frame: pd.DataFrame, targets: list[str]) -> pd.DataFrame:
+    """Write a competition whose sample submission names several targets; return its answers."""
+    root.mkdir()
+    data = frame.copy()
+    data.insert(0, "row_id", [f"row-{index}" for index in range(len(data))])
+    cut = int(len(data) * 0.75)
+    data.iloc[:cut].to_csv(root / "train.csv", index=False)
+    data.iloc[cut:].drop(columns=targets).to_csv(root / "test.csv", index=False)
+    data.iloc[cut:][["row_id"]].assign(**dict.fromkeys(targets, 0.5)).to_csv(
+        root / "sample_submission.csv", index=False
+    )
+    return data.iloc[cut:].reset_index(drop=True)
+
+
+def test_several_yes_no_targets_are_fitted_scored_and_submitted_together(tmp_path: Path) -> None:
+    targets = ["cultivar_0", "cultivar_1", "cultivar_2"]
+    root = tmp_path / "indicators"
+    held = _write_indicators(root, _cultivar_indicators(), targets)
+    manifest = discover_dataset(root, metric_id="auc")
+    assert manifest.target_columns == tuple(targets) and manifest.class_labels == ("0", "1")
+    check_submission_template(manifest, metric_id=MetricId.AUC)
+
+    splits = materialize_trusted_splits(manifest, root, tmp_path / "inputs", tmp_path / "trusted")
+    validation = splits.validation
+    labels = pd.read_csv(validation.trusted_labels_path)
+    # Each row's combination of targets is stratified, so every target has both classes.
+    assert all(labels[target].nunique() == 2 for target in targets)
+    spec = build_candidate_spec(
+        validation,
+        candidate_id="indicators",
+        engine=CandidateEngine.LIGHTGBM,
+        metric_id=MetricId.AUC,
+        hyperparameters={"loss": {"loss_id": "binary_log_loss"}, **_RESAMPLED_LIGHTGBM},
+    )
+    output = tmp_path / "validation-output"
+    result = run_candidate(spec, Path(validation.candidate_input_root), output)
+    evaluation = evaluate_candidate(
+        EvaluationRequest(
+            candidate_result=result,
+            metric_id=MetricId.AUC,
+            prediction_root=str(output),
+            trusted_labels_path=validation.trusted_labels_path,
+            id_columns=manifest.id_columns,
+            target_columns=manifest.target_columns,
+            class_labels=manifest.class_labels,
+        )
+    )
+
+    assert result.prediction_columns == tuple(f"{target}__probability" for target in targets)
+    assert evaluation.score > 0.95
+    # One early-stopped model per fold and target reports where it stopped.
+    assert len(cast("list[int]", result.diagnostics["best_iterations"])) == 5 * len(targets)
+
+    final = build_submission_spec(
+        manifest, candidate_id="final", engine=CandidateEngine.LIGHTGBM, metric_id=MetricId.AUC
+    )
+    run_candidate(final, root, tmp_path / "final-output")
+    write_submission(
+        tmp_path / "final-output" / "predictions.csv",
+        manifest,
+        root,
+        tmp_path / "submission.csv",
+    )
+    written = pd.read_csv(tmp_path / "submission.csv")
+    assert list(written.columns) == ["row_id", *targets]
+    assert written["row_id"].tolist() == held["row_id"].tolist()
+    score = score_predictions(
+        MetricId.AUC,
+        held[targets].to_numpy(),
+        written[targets].to_numpy(),
+        class_labels=manifest.class_labels,
+    )
+    assert score > 0.95
+
+
+def test_several_class_targets_that_cannot_be_scored_together_are_rejected(
+    tmp_path: Path,
+) -> None:
+    targets = ["cultivar_0", "cultivar_1", "cultivar_2"]
+    frame = _cultivar_indicators()
+    _write_indicators(tmp_path / "labels", frame, targets)
+    with pytest.raises(ValueError, match="only as probabilities of the same two classes"):
+        check_submission_template(
+            discover_dataset(tmp_path / "labels", metric_id="accuracy"), metric_id=MetricId.ACCURACY
+        )
+
+    # An image mission is stopped before it trains; its engine reads one target.
+    pictured = discover_dataset(tmp_path / "labels", metric_id="auc").model_copy(
+        update={"problem_type": ProblemType.VISION_CLASSIFICATION, "image_column": "row_id"}
+    )
+    with pytest.raises(ValueError, match="not for images"):
+        check_submission_template(pictured, metric_id=MetricId.AUC)
+
+    # A target that holds a third class cannot share a probability column's meaning.
+    uneven = frame.assign(cultivar_2=frame["cultivar_2"] + frame["cultivar_1"] * 2)
+    _write_indicators(tmp_path / "uneven", uneven, targets)
+    with pytest.raises(ValueError, match="must each hold the same two classes"):
+        discover_dataset(tmp_path / "uneven", metric_id="auc")

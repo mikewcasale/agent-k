@@ -133,6 +133,12 @@ A competition is entered only when its metric is one the host can score: accurac
 accuracy, F1, Matthews correlation, quadratic weighted kappa, AUC, and log loss for classification,
 and RMSE, MSE, MAE, RMSLE, MAPE, SMAPE, and R2 for regression. Any other metric is skipped during
 discovery and rejected for an explicit competition, never approximated by a supported one.
+Several yes/no targets in one competition, such as one column for each kind of fault or each kind
+of abuse, are scored together on AUC or log loss: the metric is computed for each target's
+probability column and the scores are averaged. LightGBM fits one model for each
+target under the same settings, and the trusted splits keep each row's combination of targets in
+proportion. Each target must hold the same two classes. Such targets are rejected for a label
+metric, for more than two classes, and for an image mission.
 Quadratic weighted kappa requires integer ratings and counts every rating between the smallest and
 largest observed as a level. SMAPE is reported in percent, and a zero label paired with a zero
 prediction counts as no error.

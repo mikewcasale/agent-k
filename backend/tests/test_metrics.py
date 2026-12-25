@@ -156,3 +156,39 @@ def test_quadratic_kappa_requires_integer_ratings() -> None:
         score_predictions(MetricId.QWK, np.array(["low", "high"]), np.array(["low", "high"]))
     with pytest.raises(ValueError, match="integer ratings"):
         score_predictions(MetricId.QWK, np.array(["1.5", "2"]), np.array(["2", "2"]))
+
+
+def test_several_class_targets_are_scored_by_column_and_averaged() -> None:
+    truth = np.array([[0, 1], [1, 1], [0, 0], [1, 0]])
+    probabilities = np.array([[0.2, 0.9], [0.4, 0.6], [0.3, 0.7], [0.8, 0.1]])
+    labels = ("0", "1")
+
+    columns = prediction_columns(MetricId.AUC, ("toxic", "insult"), labels)
+    score = score_predictions(MetricId.AUC, truth, probabilities, class_labels=labels)
+    loss = score_predictions(MetricId.LOG_LOSS, truth, probabilities, class_labels=labels)
+
+    assert columns == ("toxic__probability", "insult__probability")
+    by_column = [
+        score_predictions(
+            MetricId.AUC, truth[:, index], probabilities[:, index], class_labels=labels
+        )
+        for index in range(2)
+    ]
+    assert by_column == [pytest.approx(1.0), pytest.approx(0.75)]
+    assert score == pytest.approx(0.875)
+    expected = -np.log(np.where(truth == 1, probabilities, 1.0 - probabilities)).mean()
+    assert loss == pytest.approx(expected)
+
+
+def test_several_class_targets_are_refused_where_no_column_average_is_defined() -> None:
+    truth = np.array([[0, 1], [1, 0]])
+    with pytest.raises(ValueError, match="only as probabilities of the same two classes"):
+        prediction_columns(MetricId.ACCURACY, ("toxic", "insult"), ("0", "1"))
+    with pytest.raises(ValueError, match="only as probabilities of the same two classes"):
+        prediction_columns(MetricId.AUC, ("toxic", "insult"), ("0", "1", "2"))
+    with pytest.raises(ValueError, match="one column for each target"):
+        score_predictions(MetricId.AUC, truth, np.array([0.2, 0.8]), class_labels=("0", "1"))
+    with pytest.raises(ValueError, match="one column for each target"):
+        score_predictions(
+            MetricId.AUC, truth[:, 0], np.array([[0.2, 0.8], [0.6, 0.4]]), class_labels=("0", "1")
+        )

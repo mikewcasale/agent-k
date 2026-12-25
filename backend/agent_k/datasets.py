@@ -819,9 +819,22 @@ def _metric_task(metric_id: str | None) -> TaskKind | None:
 
 
 def _class_labels(targets: pd.DataFrame) -> tuple[str, ...]:
-    values = pd.unique(targets.to_numpy().ravel())
-    labels = sorted(str(value) for value in values if not pd.isna(value))
-    return tuple(labels)
+    """Return the classes of the targets, in sorted order.
+
+    Raises:
+        ValueError: Several class targets do not each hold the same two classes,
+            which is the only form in which they can be scored together.
+    """
+    columns = [sorted(set(targets[column].dropna().astype(str))) for column in targets]
+    if len(columns) > 1 and (len(columns[0]) != 2 or any(other != columns[0] for other in columns)):
+        raise ValueError(
+            "several class targets must each hold the same two classes; found "
+            + ", ".join(
+                f"{name!r}: {len(labels)} classes"
+                for name, labels in zip(targets.columns, columns, strict=True)
+            )[:500]
+        )
+    return tuple(sorted({label for labels in columns for label in labels}))
 
 
 def _asset(root: Path, path: Path, frame: pd.DataFrame) -> DataAsset:

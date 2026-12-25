@@ -14,7 +14,7 @@ from typing import Annotated, Final
 import httpx
 import logfire
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl, StringConstraints
-from pydantic_ai import Agent, ModelRetry, RunContext
+from pydantic_ai import Agent, ModelRetry, RunContext, ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
 
 from .exceptions import AgentKError
@@ -46,6 +46,9 @@ _TOOL_RETRIES: Final[int] = 2
 
 _EVIDENCE_CORRECTIONS: Final[int] = 1
 """Times the model is asked to fix unsupported evidence before it is removed instead."""
+
+_OUTAGE_LIMIT: Final[int] = 2
+"""Times a tool may report its service unavailable in one run before it is withdrawn."""
 
 SCIENTIST_SYSTEM_PROMPT = """Research the supplied competition and training-only profile.
 Read the competition pages first: the host states there what is predicted, how
@@ -135,6 +138,8 @@ class ScientistDeps:
     """Paper results keyed by normalized query, so a repeated search costs no request."""
     pages: list[PageExcerpt] | None = None
     """Competition pages read once per run; a failed read is retried on the next call."""
+    outages: dict[str, int] = field(default_factory=dict)
+    """Times each tool, by name, found its service unavailable in this run."""
 
 
 class _Paper(BaseModel):
@@ -148,7 +153,20 @@ scientist_toolset: FunctionToolset[ScientistDeps] = FunctionToolset(
 )
 
 
-@scientist_toolset.tool
+async def _while_available(
+    ctx: RunContext[ScientistDeps], tool: ToolDefinition
+) -> ToolDefinition | None:
+    """Offer a tool until its service has been unavailable ``_OUTAGE_LIMIT`` times in the run.
+
+    A tool whose service is down answers with a notice, not an error, so a model
+    can keep calling it. Each call spends one of the run's tool calls and, for a
+    request that times out, half a minute. Once the limit is reached the tool is
+    left out of the next request, and the model finishes with what it has.
+    """
+    return None if ctx.deps.outages.get(tool.name, 0) >= _OUTAGE_LIMIT else tool
+
+
+@scientist_toolset.tool(prepare=_while_available)
 async def leaderboard(ctx: RunContext[ScientistDeps]) -> list[RankedScore] | str:
     """Inspect actual public leaderboard scores by rank without estimating missing values."""
     if ctx.deps.leaderboard_scores is None:
@@ -158,12 +176,13 @@ async def leaderboard(ctx: RunContext[ScientistDeps]) -> list[RankedScore] | str
             )
         except (httpx.HTTPError, AgentKError, ValueError) as exc:
             logfire.warn("leaderboard_unavailable", error_type=type(exc).__name__)
+            _record_outage(ctx)
             return "The leaderboard is unavailable; do not estimate scores or ranks."
         ctx.deps.leaderboard_scores = rank_scores(entries)
     return ctx.deps.leaderboard_scores
 
 
-@scientist_toolset.tool
+@scientist_toolset.tool(prepare=_while_available)
 async def competition_pages(ctx: RunContext[ScientistDeps]) -> list[PageExcerpt] | str:
     """Read what the host wrote about the competition: the task, scoring, data, and rules.
 
@@ -175,6 +194,7 @@ async def competition_pages(ctx: RunContext[ScientistDeps]) -> list[PageExcerpt]
             pages = await ctx.deps.platform_adapter.get_competition_pages(competition.id)
         except (httpx.HTTPError, AgentKError, ValueError) as exc:
             logfire.warn("competition_pages_unavailable", error_type=type(exc).__name__)
+            _record_outage(ctx)
             return "The competition pages are unavailable; rely on the supplied metadata."
         ctx.deps.pages = summarize_pages(pages, source=competition.url)
     if not ctx.deps.pages:
@@ -184,7 +204,7 @@ async def competition_pages(ctx: RunContext[ScientistDeps]) -> list[PageExcerpt]
     return ctx.deps.pages
 
 
-@scientist_toolset.tool(sequential=True)
+@scientist_toolset.tool(sequential=True, prepare=_while_available)
 async def search_papers(ctx: RunContext[ScientistDeps], query: PaperQuery) -> list[_Paper] | str:
     """Search arXiv for a bounded set of relevant primary research sources.
 
@@ -193,11 +213,16 @@ async def search_papers(ctx: RunContext[ScientistDeps], query: PaperQuery) -> li
         query: Plain keywords describing the technique or problem to look up.
 
     Searches requested in one model response run one at a time, because arXiv's
-    terms of use ask API clients to hold a single connection.
+    terms of use ask API clients to hold a single connection. Once the search
+    has been unavailable twice in a run, the rest of that response's searches
+    are answered at once without a request.
     """
+    unavailable = "Paper search is unavailable; continue without citing papers."
     key = " ".join(query.lower().split())
     if key in ctx.deps.papers:
         return ctx.deps.papers[key]
+    if ctx.deps.outages.get("search_papers", 0) >= _OUTAGE_LIMIT:
+        return unavailable
     try:
         response = await ctx.deps.http_client.get(
             "https://export.arxiv.org/api/query",
@@ -210,7 +235,8 @@ async def search_papers(ctx: RunContext[ScientistDeps], query: PaperQuery) -> li
         root = ET.fromstring(response.content)
     except (httpx.HTTPError, ET.ParseError, ValueError) as exc:
         logfire.warn("paper_search_unavailable", error_type=type(exc).__name__)
-        return "Paper search is unavailable; continue without citing papers."
+        _record_outage(ctx)
+        return unavailable
     namespace = {"atom": "http://www.w3.org/2005/Atom"}
     papers: list[_Paper] = []
     for entry in root.findall("atom:entry", namespace):
@@ -355,6 +381,12 @@ def profile_report(profile: DatasetProfile, *, reason: str) -> ResearchReport:
         summary=f"Model-authored research is unavailable ({reason}); using profile guidance only.",
         recommendations=profile.recommendations,
     )
+
+
+def _record_outage(ctx: RunContext[ScientistDeps]) -> None:
+    """Count one more unavailable answer from the tool that is running."""
+    name = ctx.tool_name or ""
+    ctx.deps.outages[name] = ctx.deps.outages.get(name, 0) + 1
 
 
 def _normalize_url(url: str) -> str:

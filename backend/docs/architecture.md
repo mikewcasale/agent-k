@@ -37,8 +37,11 @@ Pydantic Graph defined in `agent_k.lycurgus`:
    profiled, and the profile's guidance names the controls of the engine that will run: LightGBM's
    for a tabular task, the text engines' for a text task, and ResNet18's for a vision task. The
    research agent can read the pages the host wrote for the competition, such as its evaluation and
-   data description, as bounded plain text. The agent is advisory: when its provider or tools fail,
-   the mission continues with guidance derived from the training profile and records why.
+   data description, as bounded plain text. A research tool whose service is unavailable twice in
+   one run is withdrawn for the rest of it, so the agent reports with what it has instead of
+   spending its tool calls on a service that is down. The agent is advisory: when its provider or
+   tools fail, the mission continues with guidance derived from the training profile and records
+   why.
 3. Prototype evaluates a generic baseline, preferring LightGBM for tabular problems. A
    fold-averaged, early-stopped LightGBM is measured on the same validation rows when the baseline's
    duration shows it fits the budget, and evolution starts from whichever scores better. That

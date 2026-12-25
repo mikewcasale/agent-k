@@ -13,7 +13,7 @@ import time
 from collections.abc import Sequence
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, Final, Literal, Self
+from typing import Any, Final, Literal, Self, cast
 
 import numpy as np
 import pandas as pd
@@ -67,6 +67,8 @@ __all__ = (
 )
 
 _HOLDOUT_CLASS_ROWS: Final[int] = 3
+_UNSTRATIFIED_FRACTION: Final[float] = 0.1
+"""Share of rows, or of rows per combination, past which several class targets are shuffled."""
 """Fewest rows a class needs to appear in training and in both trusted holdouts."""
 
 LearningRateSchedule = Literal["constant", "linear", "cosine"]
@@ -551,7 +553,11 @@ def evaluate_candidate(request: EvaluationRequest) -> EvaluationResult:
     if trusted_frame.loc[:, list(request.target_columns)].isna().any(axis=None):
         raise ValueError("trusted labels contain missing values")
     if request.class_labels:
-        trusted_classes = set(trusted_frame.loc[:, request.target_columns[0]].astype(str))
+        trusted_classes = {
+            label
+            for column in request.target_columns
+            for label in trusted_frame[column].astype(str)
+        }
         unknown_classes = trusted_classes - set(request.class_labels)
         if unknown_classes:
             raise ValueError(
@@ -612,6 +618,7 @@ def write_candidate_predictions(
         values,
         spec.metric_id,
         class_count=len(spec.class_labels) or None,
+        target_count=len(expected_values) if len(spec.class_labels) == 2 else 1,
     )
     if metric_spec(spec.metric_id).prediction_kind is PredictionKind.LABEL:
         observed = set(predictions.iloc[:, 0].astype(str))
@@ -652,7 +659,9 @@ def check_submission_template(manifest: DatasetManifest, *, metric_id: MetricId)
     Raises:
         ValueError: The competition ships no sample submission, the sample lacks
             an identifier column, its row count differs from the prediction
-            table's, or its output columns cannot be matched to the predictions.
+            table's, its output columns cannot be matched to the predictions, or
+            several class targets are asked of an engine or metric that cannot
+            score them together.
 
     ``write_submission`` enforces the same conditions, but only after the search
     has spent its whole budget. They depend on the competition's files alone, so
@@ -660,6 +669,14 @@ def check_submission_template(manifest: DatasetManifest, *, metric_id: MetricId)
     """
     if manifest.sample_submission is None:
         raise ValueError("a sample submission is required for unambiguous final mapping")
+    if (
+        len(manifest.target_columns) > 1
+        and manifest.class_labels
+        and manifest.problem_type.modality is DataModality.VISION
+    ):
+        raise ValueError(
+            "several class targets are supported for tabular and text data, not for images"
+        )
     sample = manifest.sample_submission
     identifiers = _sample_identifiers(manifest, sample.columns)
     if sample.row_count != manifest.predict.row_count:
@@ -718,6 +735,7 @@ def write_submission(
         predictions.loc[:, list(internal_columns)].to_numpy(),
         resolved_metric,
         class_count=len(manifest.class_labels) or None,
+        target_count=len(internal_columns) if len(manifest.class_labels) == 2 else 1,
     )
     if metric_spec(resolved_metric).prediction_kind is PredictionKind.LABEL:
         observed = set(predictions.loc[:, internal_columns[0]].astype(str))
@@ -896,7 +914,9 @@ def _submission_column_map(
     use for it: the label, the target and label joined by underscores, or, when
     none of those is present, the one sample column that ends with an underscore
     and the label, as in ``class_0``. Every sample column must be claimed by
-    exactly one class, so a schema that leaves any doubt is rejected.
+    exactly one class, so a schema that leaves any doubt is rejected. Several
+    class targets that share two classes each fill the sample column named
+    after them with the probability of the second class.
     """
     if sample_outputs == internal_columns:
         return dict(zip(internal_columns, sample_outputs, strict=True))
@@ -906,6 +926,11 @@ def _submission_column_map(
         if sample_outputs != manifest.target_columns:
             raise ValueError("sample output columns do not exactly match non-probability targets")
         return dict(zip(internal_columns, sample_outputs, strict=True))
+    if len(manifest.target_columns) > 1 and len(manifest.class_labels) == 2:
+        # Several yes/no targets: the sample names one probability column after each.
+        if set(sample_outputs) != set(manifest.target_columns):
+            raise ValueError("sample output columns do not exactly match the class targets")
+        return dict(zip(internal_columns, manifest.target_columns, strict=True))
     if len(manifest.target_columns) != 1 or len(manifest.class_labels) <= 2:
         raise ValueError("probability submission schema is ambiguous")
     target = manifest.target_columns[0]
@@ -980,10 +1005,33 @@ def _stratification_values(
     source: pd.DataFrame,
     manifest: DatasetManifest,
 ) -> np.ndarray[Any, Any] | None:
+    """Return the values a trusted split is stratified on, or nothing for a plain shuffle.
+
+    One class target is stratified on its classes. Several are stratified on
+    each row's combination of them, which keeps every target's balance in both
+    holdouts. When rows of combinations too small to stratify exceed a tenth of
+    the table, when the combinations are too many for a holdout to hold one row
+    of each, or when fewer than two are large enough, the rows are shuffled
+    instead.
+    """
     if manifest.problem_type.task is not TaskKind.CLASSIFICATION:
         return None
     if len(manifest.target_columns) != 1:
-        raise ValueError("stratified splitting requires exactly one classification target")
+        combined = (
+            source.loc[:, list(manifest.target_columns)]
+            .astype(str)
+            .agg("|".join, axis=1)
+            .to_numpy()
+        )
+        sizes = pd.Series(combined).value_counts()
+        stratified = sizes[sizes >= _HOLDOUT_CLASS_ROWS]
+        if (
+            len(stratified) < 2
+            or len(stratified) > _UNSTRATIFIED_FRACTION * len(source)
+            or stratified.sum() < (1.0 - _UNSTRATIFIED_FRACTION) * len(source)
+        ):
+            return None
+        return cast("np.ndarray[Any, Any]", combined)
     values = source[manifest.target_columns[0]].to_numpy()
     counts = pd.Series(values).value_counts()
     if int((counts >= _HOLDOUT_CLASS_ROWS).sum()) < 2:

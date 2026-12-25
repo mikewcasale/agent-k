@@ -139,8 +139,30 @@ def prediction_columns(
     target_columns: tuple[str, ...],
     class_labels: tuple[str, ...] = (),
 ) -> tuple[str, ...]:
-    """Return the exact candidate output columns for a metric."""
+    """Return the exact candidate output columns for a metric.
+
+    Args:
+        metric_id: Metric the candidate is scored on.
+        target_columns: Targets the candidate predicts.
+        class_labels: Classes of a classification target; empty for regression.
+
+    Returns:
+        The target columns for labels and values; for probabilities, one column
+        for two classes and one per class for more. Several class targets that
+        share two classes each get one probability column.
+
+    Raises:
+        ValueError: Several class targets are scored on labels, or hold more
+            than two classes.
+    """
     kind = metric_spec(metric_id).prediction_kind
+    if class_labels and len(target_columns) > 1:
+        if kind is not PredictionKind.PROBABILITY or len(class_labels) != 2:
+            raise ValueError(
+                "several class targets are scored together only as probabilities of the "
+                f"same two classes, not on {metric_id.value} with {len(class_labels)} classes"
+            )
+        return tuple(f"{target}__probability" for target in target_columns)
     if kind is not PredictionKind.PROBABILITY:
         return target_columns
     if len(target_columns) != 1:
@@ -156,12 +178,14 @@ def validate_prediction_values(
     metric_id: MetricId,
     *,
     class_count: int | None = None,
+    target_count: int = 1,
 ) -> npt.NDArray[np.float64] | npt.NDArray[np.object_]:
     """Validate shape, finiteness, and probability invariants.
 
     Label metrics intentionally permit string arrays. All other metrics require
     finite numeric values. Probability matrices must have one column per class
-    and every row must sum to one.
+    and every row must sum to one. Two classes take one column for each of
+    ``target_count`` targets, and those columns are independent of each other.
     """
     kind = metric_spec(metric_id).prediction_kind
     raw = np.asarray(predictions)
@@ -194,8 +218,8 @@ def validate_prediction_values(
                 raise ValueError("multiclass probability column count does not match classes")
             if not np.allclose(numeric.sum(axis=1), 1.0, rtol=1e-6, atol=1e-8):
                 raise ValueError("multiclass probabilities must sum to one per row")
-        elif numeric.ndim == 2 and numeric.shape[1] != 1:
-            raise ValueError("binary probabilities require exactly one column")
+        elif (numeric.shape[1] if numeric.ndim == 2 else 1) != target_count:
+            raise ValueError("binary probabilities require exactly one column for each target")
     return numeric
 
 
@@ -206,23 +230,56 @@ def score_predictions(
     *,
     class_labels: tuple[str, ...] = (),
 ) -> float:
-    """Score trusted hidden labels against already ID-aligned predictions."""
-    class_count = len(class_labels) or None
-    checked = validate_prediction_values(
-        predictions,
-        metric_id,
-        class_count=class_count,
-    )
+    """Score trusted hidden labels against already ID-aligned predictions.
+
+    Args:
+        metric_id: Metric to compute.
+        labels: Hidden labels, one column for each target.
+        predictions: Candidate outputs in the columns ``prediction_columns`` names.
+        class_labels: Classes of a classification target; empty for regression.
+
+    Returns:
+        The metric's value. Several class targets are each scored on their own
+        probability column and the scores averaged, which is the mean
+        column-wise score competitions with several yes/no targets use.
+
+    Raises:
+        ValueError: The predictions break the metric's contract, the row counts
+            differ, or the metric is undefined for these labels.
+    """
     truth = np.asarray(labels)
     if truth.ndim == 2 and truth.shape[1] == 1:
         truth = truth[:, 0]
+    kind = metric_spec(metric_id).prediction_kind
+    several = bool(class_labels) and truth.ndim == 2
+    if several and (kind is not PredictionKind.PROBABILITY or len(class_labels) != 2):
+        raise ValueError(
+            "several class targets are scored together only as probabilities of the "
+            "same two classes"
+        )
+    checked = validate_prediction_values(
+        predictions,
+        metric_id,
+        class_count=len(class_labels) or None,
+        target_count=truth.shape[1] if several else 1,
+    )
     if len(truth) != checked.shape[0]:
         raise ValueError("label and prediction row counts differ")
 
-    kind = metric_spec(metric_id).prediction_kind
     if kind is PredictionKind.LABEL:
         return _score_labels(metric_id, truth, checked, class_labels)
     numeric = np.asarray(checked, dtype=np.float64)
+    if several:
+        return float(
+            np.mean(
+                [
+                    _score_probabilities(
+                        metric_id, truth[:, index], numeric[:, index], class_labels
+                    )
+                    for index in range(truth.shape[1])
+                ]
+            )
+        )
     if kind is PredictionKind.PROBABILITY:
         return _score_probabilities(metric_id, truth, numeric, class_labels)
     return _score_values(metric_id, np.asarray(truth, dtype=np.float64), numeric)

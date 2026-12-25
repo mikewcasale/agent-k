@@ -398,22 +398,22 @@ def _lightgbm_prediction_frame(
     outputs: dict[str, np.ndarray[Any, Any]] = {}
     decision: dict[str, JsonValue] = {"decision_threshold": None}
     if spec.problem_type.task is TaskKind.CLASSIFICATION:
-        if len(spec.target_columns) != 1:
-            raise ValueError("classification candidates require exactly one target")
         if plan.target_transform != "none":
             raise ValueError("target_transform applies to regression candidates only")
-        target = bundle.train_targets.iloc[:, 0].astype(str)
-        outputs, decision = _fit_lightgbm_classifier(
-            spec,
-            train_features,
-            target,
-            predict_features,
-            categorical,
-            parameters,
-            loss,
-            plan,
-            record,
-        )
+        # Several yes/no targets are fitted one at a time on the same features.
+        for target in spec.target_columns:
+            fitted, decision = _fit_lightgbm_classifier(
+                spec.model_copy(update={"target_columns": (target,)}),
+                train_features,
+                bundle.train_targets[target].astype(str),
+                predict_features,
+                categorical,
+                dict(parameters),
+                loss,
+                plan,
+                record,
+            )
+            outputs.update(fitted)
     else:
         if plan.class_weight != "none":
             raise ValueError("class_weight applies to classification candidates only")

@@ -87,6 +87,12 @@ def test_metric_accepts_kaggle_categorization_accuracy_name() -> None:
     ("name", "metric"),
     [
         ("Area Under Receiver Operating Characteristic Curve", EvaluationMetric.AUC),
+        (
+            "Mean Columnwise Area Under Receiver Operating Characteristic Curve",
+            EvaluationMetric.AUC,
+        ),
+        ("Mean Column-wise ROC AUC", EvaluationMetric.AUC),
+        ("MCAUC", EvaluationMetric.AUC),
         ("MulticlassLoss", EvaluationMetric.LOG_LOSS),
         ("Root Mean Square Error", EvaluationMetric.RMSE),
         ("Root Mean Square Logarithmic Error", EvaluationMetric.RMSLE),

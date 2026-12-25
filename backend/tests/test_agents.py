@@ -987,6 +987,46 @@ async def test_research_reads_competition_pages_and_continues_without_them() -> 
     assert [str(item.source) for item in cited.output.findings] == [address]
 
 
+async def test_research_withdraws_a_tool_whose_service_stays_unavailable() -> None:
+    frame = load_diabetes(as_frame=True).frame
+    profile = profile_training_data(frame, target_columns=("target",), metric_id="rmse")
+    competition = Competition(
+        id="measured-regression",
+        title="Measured regression",
+        competition_type=CompetitionType.PLAYGROUND,
+        metric=EvaluationMetric.RMSE,
+        metric_direction="minimize",
+        deadline=datetime.now(UTC) + timedelta(days=30),
+    )
+    offered: list[set[str]] = []
+
+    def insist(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        """Call the leaderboard tool for as long as it is offered, then report."""
+        offered.append({tool.name for tool in info.function_tools})
+        if "leaderboard" in offered[-1]:
+            return ModelResponse(parts=[ToolCallPart("leaderboard", {})])
+        arguments = {"summary": "No leaderboard.", "recommendations": ["Test folds=5."]}
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, arguments)])
+
+    # Nothing listens on the discard port, so every leaderboard request fails to connect.
+    settings = KaggleSettings(
+        api_token=SecretStr("unused"), base_url="http://127.0.0.1:9/api/v1", max_retries=0
+    )
+    async with httpx.AsyncClient(trust_env=False) as client:
+        deps = ScientistDeps(client, KaggleAdapter(settings, client), competition, profile)
+        result = await scientist_agent.run("Research.", model=FunctionModel(insist), deps=deps)
+        repeated = ScientistDeps(client, KaggleAdapter(settings, client), competition, profile)
+        await scientist_agent.run("Research.", model=FunctionModel(insist), deps=repeated)
+
+    assert deps.outages == {"leaderboard": 2}
+    assert ["leaderboard" in tools for tools in offered[:3]] == [True, True, False]
+    # The tools whose services were never found unavailable stay on offer.
+    assert offered[2] == {"competition_pages", "search_papers"}
+    assert result.output.recommendations == ("Test folds=5.",)
+    # The count belongs to one run: the next run is offered the tool again.
+    assert "leaderboard" in offered[3] and repeated.outages == {"leaderboard": 2}
+
+
 def test_paper_search_arguments_are_bounded_in_the_tool_schema() -> None:
     schema = scientist_toolset.tools["search_papers"].tool_def.parameters_json_schema
 

@@ -9,6 +9,7 @@ import {
 } from "lucide-react";
 import { useAgentKState } from "@/hooks/use-agent-k-state";
 import type { ErrorEvent, MissionNotice } from "@/lib/types/agent-k";
+import { taskLabel } from "@/lib/utils/tasks";
 import { formatDateTime } from "@/lib/utils/time";
 
 type LogEntry =
@@ -76,7 +77,7 @@ function NoticeCard({ notice }: { notice: MissionNotice }) {
             {notice.message}
           </p>
           <div className="flex flex-wrap items-center gap-3 text-xs text-zinc-500">
-            <span>Task {notice.taskId}</span>
+            <span title={notice.taskId}>{taskLabel(notice.taskId)}</span>
             <span className="inline-flex items-center gap-1">
               <Clock className="size-3" />
               {formatDateTime(notice.timestamp)}

@@ -377,6 +377,9 @@ def test_profile_matches_regression_guidance_to_metric_and_target_shape() -> Non
         "right-skewed" in hint and "log1p" in hint and "pseudo_huber" in hint
         for hint in heavy.recommendations
     )
+    # An area is never negative, so the loss that fits the logarithm of the mean applies.
+    assert any("tweedie" in hint for hint in heavy.recommendations)
+    assert not any("tweedie" in hint for hint in symmetric.recommendations)
     assert untargeted.targets == ()
     assert not any(hint.startswith("Only ") for hint in untargeted.recommendations)
     lower, upper = np.percentile(diabetes["target"], [25.0, 75.0])

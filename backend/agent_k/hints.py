@@ -473,9 +473,16 @@ def _target_hints(
         elif target.skewness is not None and target.skewness > _SKEWNESS_LIMIT:
             logarithmic = transformable
             remedy = "target_transform='log1p' and " if transformable else ""
+            counted = ""
+            if target.minimum is not None and target.minimum >= 0.0:
+                counted = (
+                    " It is never negative, so also test the tweedie objective with "
+                    "target_transform='none': it fits the logarithm of the mean and still "
+                    "predicts the mean, which the logarithmic transform does not."
+                )
             hints.append(
                 f"Target {target.name!r} is right-skewed (skewness {target.skewness:.2f}): test "
-                f"{remedy}the pseudo_huber or smooth_l1 objective against squared error."
+                f"{remedy}the pseudo_huber or smooth_l1 objective against squared error.{counted}"
             )
         if target.interquartile_range:
             hints.append(_scale_hint(target, logarithmic=logarithmic))

@@ -26,6 +26,7 @@ __all__ = (
     "smooth_l1_objective",
     "smooth_quantile_objective",
     "squared_error_objective",
+    "tweedie_objective",
 )
 
 LightGBMObjective = TypeAliasType(
@@ -48,6 +49,7 @@ class LossId(StrEnum):
     SMOOTH_QUANTILE = "smooth_quantile"
     BINARY_LOG_LOSS = "binary_log_loss"
     MULTICLASS_LOG_LOSS = "multiclass_log_loss"
+    TWEEDIE = "tweedie"
 
 
 class LossSpec(BaseModel):
@@ -64,6 +66,8 @@ class LossSpec(BaseModel):
     quantile: float = Field(default=0.5, gt=0.0, lt=1.0)
     smoothing: float = Field(default=0.05, gt=1e-9, le=1e9)
     min_hessian: float = Field(default=1e-6, gt=0.0, le=1.0)
+    tweedie_power: float = Field(default=1.0, ge=1.0, lt=2.0)
+    """Variance power of the tweedie loss: 1 is Poisson, and toward 2 it nears gamma."""
 
     @model_validator(mode="after")
     def validate_relevant_parameters(self) -> Self:
@@ -194,6 +198,45 @@ def multiclass_log_loss_objective(
     return gradient, hessian
 
 
+def tweedie_objective(
+    labels: npt.ArrayLike,
+    raw_predictions: npt.ArrayLike,
+    *,
+    power: float = 1.0,
+    min_hessian: float = 1e-6,
+) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]:
+    """Return Tweedie deviance derivatives for a model of the logarithm of the mean.
+
+    Args:
+        labels: Non-negative targets.
+        raw_predictions: Raw model output, the logarithm of the predicted mean.
+        power: Variance power in ``[1, 2)``. One is the Poisson deviance, for
+            counts; between one and two the variance grows faster than the
+            mean, which suits totals that are often zero and sometimes large.
+        min_hessian: Smallest curvature returned.
+
+    Returns:
+        The exact gradient and Hessian with respect to the raw output.
+
+    Raises:
+        ValueError: A label is negative, or the shapes differ.
+
+    Squared error on a right-skewed target is led by its largest values. This
+    loss weighs an error against the size of the prediction, and its optimum
+    is still the mean, which a model fitted to the logarithm of the target
+    does not predict.
+    """
+    truth, predictions = _coerce_pair(labels, raw_predictions)
+    if (truth < 0.0).any():
+        raise ValueError("tweedie loss requires non-negative labels")
+    margins = np.clip(predictions, -40.0, 40.0)
+    inverse = np.exp((1.0 - power) * margins)
+    mean = np.exp((2.0 - power) * margins)
+    gradient = mean - truth * inverse
+    hessian = (2.0 - power) * mean - (1.0 - power) * truth * inverse
+    return gradient, np.maximum(hessian, min_hessian)
+
+
 def build_lightgbm_objective(spec: LossSpec) -> LightGBMObjective:
     """Build a top-level-compatible objective closure from a validated spec."""
     if spec.loss_id is LossId.SQUARED_ERROR:
@@ -238,6 +281,13 @@ def build_lightgbm_objective(spec: LossSpec) -> LightGBMObjective:
         return lambda labels, predictions: multiclass_log_loss_objective(
             labels,
             predictions,
+            min_hessian=spec.min_hessian,
+        )
+    if spec.loss_id is LossId.TWEEDIE:
+        return lambda labels, predictions: tweedie_objective(
+            labels,
+            predictions,
+            power=spec.tweedie_power,
             min_hessian=spec.min_hessian,
         )
     raise AssertionError(f"unhandled loss: {spec.loss_id}")

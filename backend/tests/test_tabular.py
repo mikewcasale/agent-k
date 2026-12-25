@@ -747,6 +747,7 @@ def test_lightgbm_contract_names_every_accepted_hyperparameter() -> None:
         "target_transform",
         "smooth_quantile",
         "min_hessian",
+        "tweedie_power",
         "engineer_features",
     ):
         assert name in contract
@@ -1442,3 +1443,58 @@ def test_several_class_targets_that_cannot_be_scored_together_are_rejected(
     _write_indicators(tmp_path / "uneven", uneven, targets)
     with pytest.raises(ValueError, match="must each hold the same two classes"):
         discover_dataset(tmp_path / "uneven", metric_id="auc")
+
+
+def test_tweedie_objective_fits_a_real_right_skewed_target_and_predicts_its_mean(
+    tmp_path: Path,
+) -> None:
+    # The area error of each real tumour measurement is positive and right-skewed.
+    frame = load_breast_cancer(as_frame=True).frame.drop(columns="target")
+    frame = frame.rename(columns={"area error": "target"})
+    resampled = {"n_estimators": 400, "folds": 5, "early_stopping_rounds": 30}
+
+    def score(name: str, parameters: dict[str, object]) -> tuple[float, pd.DataFrame]:
+        value, _, predictions = _score(tmp_path, name, frame, MetricId.RMSE, parameters)
+        return value, predictions
+
+    squared, _ = score("squared", {"loss": {"loss_id": "squared_error"}, **resampled})
+    poisson, predicted = score("poisson", {"loss": {"loss_id": "tweedie"}, **resampled})
+    compound, _ = score(
+        "compound", {"loss": {"loss_id": "tweedie", "tweedie_power": 1.5}, **resampled}
+    )
+    _, transformed = score(
+        "transformed",
+        {"loss": {"loss_id": "squared_error"}, "target_transform": "log1p", **resampled},
+    )
+
+    training_mean = float(frame["target"].iloc[: int(len(frame) * 0.8)].mean())
+    assert frame["target"].skew() > 1.0 and (predicted["target"] > 0.0).all()
+    assert poisson < squared * 1.1 and compound < squared * 1.1, (squared, poisson, compound)
+    # A logarithmic link still predicts the mean; a model of the logarithm predicts less.
+    assert predicted["target"].mean() == pytest.approx(training_mean, rel=0.15)
+    assert transformed["target"].mean() < predicted["target"].mean()
+
+
+def test_tweedie_objective_rejects_targets_and_settings_it_cannot_fit(tmp_path: Path) -> None:
+    measured = load_diabetes(as_frame=True).frame
+    # The table's body mass index is centred on zero, so half of its values are negative.
+    centred = measured.drop(columns="target").rename(columns={"bmi": "target"})
+
+    with pytest.raises(ValueError, match="non-negative targets"):
+        _score(tmp_path, "centred", centred, MetricId.RMSE, {"loss": {"loss_id": "tweedie"}})
+    with pytest.raises(ValueError, match="already fits a logarithm"):
+        _score(
+            tmp_path,
+            "twice",
+            measured,
+            MetricId.RMSE,
+            {"loss": {"loss_id": "tweedie"}, "target_transform": "log1p"},
+        )
+    with pytest.raises(ValueError, match="requires binary_log_loss"):
+        _score(
+            tmp_path,
+            "classes",
+            load_breast_cancer(as_frame=True).frame,
+            MetricId.AUC,
+            {"loss": {"loss_id": "tweedie"}},
+        )

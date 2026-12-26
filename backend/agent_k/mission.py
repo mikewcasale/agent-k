@@ -2037,7 +2037,12 @@ def _archive_paths(destination: Path, root: Path, names: tuple[str, ...]) -> Non
 
 
 def _extract_checkpoint(archive: Path, destination: Path) -> None:
-    """Unpack a digest-verified checkpoint archive, refusing links and escapes."""
+    """Unpack a digest-verified checkpoint archive, refusing whatever leaves the destination.
+
+    A trusted split links its images to the competition's own files, and the
+    archive stores each linked file once. Links between its members are
+    restored; a link or path that points outside the destination is refused.
+    """
     with tarfile.open(archive) as bundle:
         bundle.extractall(destination, filter="data")
     archive.unlink()

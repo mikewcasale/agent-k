@@ -8,6 +8,7 @@ from __future__ import annotations as _annotations
 
 import json
 import math
+import os
 import shutil
 import time
 from collections.abc import Sequence
@@ -847,6 +848,13 @@ def _copy_image_assets(
     dataset_root: Path,
     split_root: Path,
 ) -> None:
+    """Place the images a split's rows name beneath the split's own root.
+
+    Each image is a hard link to the competition's file where the file system
+    allows one, so the two trusted splits add no image bytes to the workspace
+    or to the dataset checkpoint, which stores a linked file once. A candidate
+    mounts its split read-only and cannot change the file the links share.
+    """
     assert manifest.image_column is not None
     relative_paths = pd.concat(
         (train[manifest.image_column], predict[manifest.image_column]),
@@ -862,7 +870,12 @@ def _copy_image_assets(
         except ValueError as exc:
             raise ValueError(f"image path escapes split root: {relative}") from exc
         destination.parent.mkdir(parents=True, exist_ok=True)
-        if not destination.exists():
+        if destination.exists():
+            continue
+        try:
+            os.link(source, destination)
+        except OSError:
+            # Another file system, or one without links: the split gets its own copy.
             shutil.copy2(source, destination)
 
 

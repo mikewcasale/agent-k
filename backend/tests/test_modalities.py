@@ -85,6 +85,47 @@ def _write_image_data(root: Path, *, metric_id: str) -> DatasetManifest:
     return discover_dataset(root, metric_id=metric_id)
 
 
+def _write_identified_images(
+    root: Path,
+    *,
+    prediction_table: bool,
+    suffix_in_identifier: bool,
+    training_table: str = "train.csv",
+    training_directory: str = "train",
+    suffix: str = ".png",
+    identifier: str = "id",
+    target: str = "label",
+    rows: int = 100,
+) -> pd.DataFrame:
+    """Write real digit images the way image competitions lay them out.
+
+    Each image is named after its row's identifier, no column lists the image
+    files, and the prediction rows may be listed only in the sample submission.
+
+    Returns:
+        The prediction rows with their true digits.
+    """
+    (root / training_directory).mkdir(parents=True)
+    (root / "test").mkdir()
+    digits = load_digits()
+    training_rows = rows * 7 // 10
+    records: list[dict[str, object]] = []
+    for index, (pixels, digit) in enumerate(zip(digits.images[:rows], digits.target[:rows])):
+        stem = f"{index:05d}"
+        directory = training_directory if index < training_rows else "test"
+        image = Image.fromarray(np.asarray(pixels / 16.0 * 255.0, dtype=np.uint8))
+        image.save(root / directory / f"{stem}{suffix}")
+        name = stem + suffix if suffix_in_identifier else stem
+        records.append({identifier: name, target: int(digit)})
+    frame = pd.DataFrame(records)
+    frame.iloc[:training_rows].to_csv(root / training_table, index=False)
+    held = frame.iloc[training_rows:]
+    if prediction_table:
+        held[[identifier]].to_csv(root / "test.csv", index=False)
+    held.assign(**{target: 0}).to_csv(root / "sample_submission.csv", index=False)
+    return held
+
+
 def _write_text_data(
     root: Path,
     train_text: pd.Series,
@@ -772,3 +813,64 @@ def test_tfidf_fits_and_scores_several_yes_no_targets_on_real_documentation(
             root,
             tmp_path / "transformer-output",
         )
+
+
+@pytest.mark.parametrize(
+    ("layout", "suffix", "image_root", "prediction_path"),
+    [
+        (
+            {
+                "prediction_table": True,
+                "suffix_in_identifier": False,
+                "identifier": "id_code",
+                "target": "diagnosis",
+            },
+            ".png",
+            "train",
+            "test.csv",
+        ),
+        ({"prediction_table": True, "suffix_in_identifier": True}, "", "train", "test.csv"),
+        (
+            {
+                "prediction_table": True,
+                "suffix_in_identifier": False,
+                "training_directory": "train/train",
+                "suffix": ".jpg",
+            },
+            ".jpg",
+            "train/train",
+            "test.csv",
+        ),
+    ],
+)
+def test_image_competition_layouts_without_a_column_of_image_files_are_discovered(
+    tmp_path: Path,
+    layout: dict[str, object],
+    suffix: str,
+    image_root: str,
+    prediction_path: str,
+) -> None:
+    root = tmp_path / "dataset"
+    _write_identified_images(root, rows=40, **layout)  # type: ignore[arg-type]
+
+    manifest = discover_dataset(root, metric_id="accuracy")
+    check_submission_template(manifest, metric_id=MetricId.ACCURACY)
+
+    assert manifest.problem_type is ProblemType.VISION_CLASSIFICATION
+    assert manifest.feature_columns == ("image",) and manifest.image_column == "image"
+    assert manifest.image_identifier_suffix == suffix
+    assert (manifest.train_image_root, manifest.predict_image_root) == (image_root, "test")
+    assert manifest.predict.path == prediction_path
+    assert manifest.predict.row_count == 12 and manifest.train.row_count == 28
+
+
+def test_identifiers_that_name_no_image_leave_a_table_without_features_rejected(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "dataset"
+    _write_identified_images(root, prediction_table=True, suffix_in_identifier=False, rows=40)
+    for path in (root / "test").iterdir():
+        path.rename(path.with_name(f"scan-{path.name}"))
+
+    with pytest.raises(ValueError, match="no feature columns remain"):
+        discover_dataset(root, metric_id="accuracy")

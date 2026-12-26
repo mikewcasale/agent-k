@@ -134,6 +134,8 @@ class CandidateSpec(BaseModel):
     """First row's number when the tables hold no identifier and rows are numbered instead."""
     image_identifier_suffix: str | None = None
     """Suffix that turns an identifier into its image's file name, when no column names images."""
+    identifier_feature: str | None = None
+    """Feature column that repeats an identifier which is a date or time."""
 
     @model_validator(mode="after")
     def validate_engine_and_problem(self) -> Self:
@@ -293,6 +295,7 @@ def build_candidate_spec(
         offline_assets=offline_assets or {},
         row_identifier_start=manifest.row_identifier_start,
         image_identifier_suffix=manifest.image_identifier_suffix,
+        identifier_feature=manifest.identifier_feature,
     )
 
 
@@ -333,6 +336,7 @@ def build_submission_spec(
         offline_assets=offline_assets or {},
         row_identifier_start=manifest.row_identifier_start,
         image_identifier_suffix=manifest.image_identifier_suffix,
+        identifier_feature=manifest.identifier_feature,
     )
 
 
@@ -422,6 +426,7 @@ def load_candidate_dataset(spec: CandidateSpec, input_root: Path) -> DatasetBund
         metric_id=spec.metric_id.value,
         row_identifier_start=spec.row_identifier_start,
         image_identifier_suffix=spec.image_identifier_suffix,
+        identifier_feature=spec.identifier_feature,
     )
     bundle = load_dataset(manifest, input_root)
     train_rows = len(bundle.train) + bundle.unlabeled_rows

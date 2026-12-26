@@ -6,6 +6,7 @@ Licensed under the MIT License.
 
 from __future__ import annotations as _annotations
 
+import io
 import os
 import shutil
 from pathlib import Path
@@ -44,6 +45,87 @@ from agent_k.tabular import (
 )
 
 __all__ = ()
+
+
+_SEATTLE_WEATHER = """date,precipitation,temp_max,wind
+2012-01-01,0.0,12.8,4.7
+2012-01-21,3.0,8.3,8.2
+2012-02-10,2.5,12.8,3.0
+2012-03-01,0.0,6.1,3.1
+2012-03-21,1.3,8.9,2.5
+2012-04-10,0.0,17.8,3.2
+2012-04-30,4.3,12.8,8.0
+2012-05-20,6.4,14.4,1.3
+2012-06-09,0.0,17.2,4.7
+2012-06-29,0.3,21.7,1.9
+2012-07-19,0.0,25.0,2.2
+2012-08-08,0.0,22.2,3.1
+2012-08-28,0.0,22.8,3.2
+2012-09-17,0.0,27.8,2.2
+2012-10-07,0.0,23.9,1.3
+2012-10-27,23.1,14.4,5.1
+2012-11-16,5.6,9.4,1.6
+2012-12-06,1.5,7.2,5.1
+2012-12-26,4.6,6.7,4.9
+2013-01-15,0.0,6.7,2.3
+2013-02-04,0.0,10.6,2.6
+2013-02-24,0.0,8.9,5.5
+2013-03-16,4.3,10.6,6.4
+2013-04-05,18.5,13.9,5.6
+2013-04-25,0.0,21.7,1.1
+2013-05-15,1.0,17.2,2.3
+2013-06-04,0.0,26.1,3.4
+2013-06-24,4.8,21.1,3.7
+2013-07-14,0.0,27.8,3.0
+2013-08-03,0.0,25.0,2.4
+2013-08-23,0.0,25.0,4.1
+2013-09-12,0.0,25.6,1.7
+2013-10-02,5.3,12.8,2.4
+2013-10-22,0.0,14.4,1.9
+2013-11-11,0.0,16.1,2.6
+2013-12-01,3.0,13.3,8.8
+2013-12-21,5.6,8.9,2.3
+2014-01-10,4.3,12.8,7.0
+2014-01-30,0.0,8.3,6.4
+2014-02-19,1.0,8.3,6.0
+2014-03-11,0.0,14.4,2.3
+2014-03-31,0.0,15.6,3.8
+2014-04-20,0.0,15.6,2.7
+2014-05-10,0.5,15.6,2.1
+2014-05-30,0.0,20.6,4.5
+2014-06-19,0.8,25.6,3.7
+2014-07-09,0.0,26.7,2.3
+2014-07-29,0.0,30.0,2.8
+2014-08-18,0.0,29.4,3.3
+2014-09-07,0.0,28.3,2.1
+2014-09-27,0.0,20.6,3.2
+2014-10-17,3.3,16.7,3.0
+2014-11-06,4.1,16.7,6.7
+2014-11-26,0.3,15.0,3.9
+2014-12-16,0.0,10.0,4.0
+2015-01-05,8.1,12.2,6.4
+2015-01-25,0.0,17.2,1.4
+2015-02-14,0.3,14.4,2.9
+2015-03-06,0.0,15.0,1.4
+2015-03-26,0.0,20.6,2.2
+2015-04-15,0.0,13.9,2.4
+2015-05-05,6.1,14.4,5.1
+2015-05-25,0.0,15.6,2.7
+2015-06-14,0.0,27.8,3.7
+2015-07-04,0.0,33.3,2.9
+2015-07-24,0.3,22.8,3.8
+2015-08-13,0.0,28.3,2.2
+2015-09-02,0.0,19.4,3.8
+2015-09-22,0.0,18.9,2.0
+2015-10-12,4.6,18.3,2.8
+2015-11-01,26.2,12.2,6.0
+2015-11-21,0.0,8.9,4.7
+2015-12-11,0.3,9.4,2.8
+2015-12-31,0.0,5.6,3.5
+"""
+# Real observations: every twentieth day of Seattle weather from 2012 to 2015, as the
+# vega-datasets project publishes NOAA's daily records. Columns are the date, precipitation
+# in millimetres, the day's highest temperature in degrees Celsius, and wind in metres a second.
 
 
 def _write_data(
@@ -1498,3 +1580,75 @@ def test_tweedie_objective_rejects_targets_and_settings_it_cannot_fit(tmp_path: 
             MetricId.AUC,
             {"loss": {"loss_id": "tweedie"}},
         )
+
+
+def test_a_date_that_identifies_each_row_is_also_read_as_a_feature(tmp_path: Path) -> None:
+    root = tmp_path / "dataset"
+    root.mkdir()
+    weather = pd.read_csv(io.StringIO(_SEATTLE_WEATHER))
+    held = weather.iloc[::4]
+    weather.drop(index=held.index).to_csv(root / "train.csv", index=False)
+    held.drop(columns="temp_max").to_csv(root / "test.csv", index=False)
+    held[["date"]].assign(temp_max=0.0).to_csv(root / "sample_submission.csv", index=False)
+    settings: dict[str, object] = {"n_estimators": 60, "min_child_samples": 5}
+
+    manifest = discover_dataset(root, metric_id="mae")
+    check_submission_template(manifest, metric_id=MetricId.MAE)
+    splits = materialize_trusted_splits(manifest, root, tmp_path / "inputs", tmp_path / "trusted")
+    spec = build_submission_spec(
+        manifest,
+        candidate_id="dated",
+        engine=CandidateEngine.LIGHTGBM,
+        metric_id=MetricId.MAE,
+        hyperparameters=settings,  # type: ignore[arg-type]
+    )
+    result = run_candidate(spec, root, tmp_path / "final")
+    write_submission(
+        tmp_path / "final" / "predictions.csv",
+        manifest,
+        root,
+        tmp_path / "submission.csv",
+        metric_id=MetricId.MAE,
+    )
+    # The same table with a row number as its identifier leaves the date out of the model.
+    numbered = tmp_path / "numbered"
+    numbered.mkdir()
+    for name in ("train.csv", "test.csv", "sample_submission.csv"):
+        table = pd.read_csv(root / name).drop(columns="date")
+        table.insert(0, "id", pd.read_csv(root / name).index)
+        table.to_csv(numbered / name, index=False)
+    undated = discover_dataset(numbered, metric_id="mae")
+    run_candidate(
+        build_submission_spec(
+            undated,
+            candidate_id="undated",
+            engine=CandidateEngine.LIGHTGBM,
+            metric_id=MetricId.MAE,
+            hyperparameters=settings,  # type: ignore[arg-type]
+        ),
+        numbered,
+        tmp_path / "undated",
+    )
+
+    assert manifest.id_columns == ("date",) and manifest.identifier_feature == "date_time"
+    assert manifest.feature_columns == ("precipitation", "wind", "date_time")
+    assert manifest.discovery_notes[-1] == (
+        "the identifier 'date' is a date or time, which candidates also read as the "
+        "feature 'date_time'"
+    )
+    assert undated.identifier_feature is None
+    # A trusted split holds the feature the competition's own tables lack.
+    split_rows = pd.read_csv(Path(splits.validation.candidate_input_root) / "train.csv")
+    assert (split_rows["date_time"] == split_rows["date"]).all()
+    assert "date_time" not in pd.read_csv(root / "train.csv").columns
+    gains = cast("dict[str, float]", result.diagnostics["feature_gain_shares"])
+    assert sum(share for name, share in gains.items() if name.startswith("date_time__")) > 0.5
+    written = pd.read_csv(tmp_path / "submission.csv")
+    assert written["date"].tolist() == held["date"].tolist()
+    dated_error = score_predictions(MetricId.MAE, held["temp_max"], written["temp_max"])
+    undated_error = score_predictions(
+        MetricId.MAE,
+        held["temp_max"],
+        pd.read_csv(tmp_path / "undated" / "predictions.csv")["temp_max"],
+    )
+    assert dated_error < 0.75 * undated_error

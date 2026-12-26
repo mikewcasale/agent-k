@@ -55,6 +55,10 @@ _WORD_START: Final[re.Pattern[str]] = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 _EXACT_INTEGER_LIMIT: Final[float] = 2.0**53
 """Magnitude below which every whole number is exactly representable as a float."""
 
+_LISTED_ROWS_NAME: Final[str] = "prediction_rows.csv"
+"""Prediction table written for a competition that lists its prediction rows only
+in the sample submission."""
+
 _IMAGE_COLUMN_NAMES: Final[tuple[str, ...]] = ("image", "image_file", "image_path")
 """Names tried, in order, for the image column added to tables that hold none."""
 
@@ -301,6 +305,12 @@ def discover_dataset(root: Path, *, metric_id: str | None = None) -> DatasetMani
             f"training rows are identified by position, because only the prediction table "
             f"holds {id_columns[0]!r}",
         )
+    if predict_path.name == _LISTED_ROWS_NAME:
+        notes = (
+            *notes,
+            "the competition ships no prediction table, so the rows to predict are those "
+            "its sample submission lists",
+        )
     if image_identifier_suffix is not None:
         notes = (
             *notes,
@@ -514,6 +524,11 @@ def _load_role_tables(
     When file names identify the roles, only those tables are read, so the
     others cost no memory and a damaged one cannot fail discovery. Otherwise
     every table is read and the roles are inferred from shared columns.
+
+    A competition can also ship no prediction table at all and list the rows
+    to predict only in its sample submission, as image competitions do when
+    each row is one image. The prediction table is then written from the
+    sample's identifier column, beside the sample.
     """
     sample_path = _best_named_path(paths, _SAMPLE_NAMES)
     train_path = _best_named_path(paths, _TRAIN_NAMES)
@@ -538,12 +553,64 @@ def _load_role_tables(
             if extra > 0 and shared > 0:
                 pairs.append((extra, shared, left, right))
     if not pairs:
-        raise ValueError("could not distinguish training and prediction tables")
+        listed = _list_sample_rows(frames, eligible, train_path, sample_path)
+        if listed is None:
+            raise ValueError("could not distinguish training and prediction tables")
+        return frames, listed[0], listed[1], sample_path
     _, _, train_path, predict_path = max(
         pairs,
         key=lambda item: (item[1], -item[0], len(frames[item[2]])),
     )
     return frames, train_path, predict_path, sample_path
+
+
+def _list_sample_rows(
+    frames: dict[Path, pd.DataFrame],
+    eligible: list[Path],
+    train_path: Path | None,
+    sample_path: Path | None,
+) -> tuple[Path, Path] | None:
+    """Write the prediction table a competition leaves out, from its sample submission.
+
+    Args:
+        frames: Every table that was read, by path; the written table is added.
+        eligible: Tables other than the sample submission.
+        train_path: Training table chosen by its file name, when one was.
+        sample_path: Sample submission, when the competition ships one.
+
+    Returns:
+        The training and prediction paths, or nothing when the sample does not
+        list rows of the training table's kind.
+
+    The layout is accepted only when one table can be the training table: the
+    one its file name states, or the only table beside the sample. The sample's
+    first column must be a column of that table and give every sample row a
+    distinct value. The written table holds that column alone, as text, so the
+    placeholder outputs of the sample never reach a candidate.
+    """
+    if sample_path is None:
+        return None
+    if train_path is None or train_path == sample_path:
+        if len(eligible) != 1:
+            return None
+        train_path = eligible[0]
+    sample = frames[sample_path]
+    if sample.empty or sample.shape[1] < 2:
+        return None
+    identifier = str(sample.columns[0])
+    if identifier not in frames[train_path].columns:
+        return None
+    rows = read_table(sample_path, text_columns=(identifier,)).loc[:, [identifier]]
+    if rows[identifier].isna().any() or not rows[identifier].is_unique:
+        return None
+    path = sample_path.with_name(_LISTED_ROWS_NAME)
+    if path.exists():
+        return None
+    temporary = path.with_name(f".{path.name}.tmp")
+    rows.to_csv(temporary, index=False)
+    temporary.replace(path)
+    frames[path] = read_table(path)
+    return train_path, path
 
 
 def _best_named_path(paths: list[Path], names: tuple[str, ...]) -> Path | None:

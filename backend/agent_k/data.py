@@ -109,8 +109,10 @@ def read_identified_table(path: Path, manifest: DatasetManifest) -> pd.DataFrame
 
     When the manifest names each row's image after its identifier, a table
     without the image column is given it: the identifier followed by
-    ``image_identifier_suffix``. A table that holds the column keeps it, as
-    the tables of a trusted split do.
+    ``image_identifier_suffix``. When the manifest repeats an identifier
+    that is a date or time as a feature, a table without that feature is given
+    it too. A table that holds either column keeps it, as the tables of a
+    trusted split do.
     """
     frame = read_table(path, text_columns=manifest.id_columns)
     column = manifest.id_columns[0]
@@ -121,6 +123,9 @@ def read_identified_table(path: Path, manifest: DatasetManifest) -> pd.DataFrame
     suffix = manifest.image_identifier_suffix
     if suffix is not None and image is not None and image not in frame.columns:
         frame[image] = frame[column].astype(str) + suffix
+    repeated = manifest.identifier_feature
+    if repeated is not None and repeated not in frame.columns:
+        frame[repeated] = frame[column].astype(str)
     return frame
 
 

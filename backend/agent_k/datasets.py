@@ -172,6 +172,15 @@ class DatasetManifest(BaseModel):
     ``image_column`` is then a column the files do not hold. A table without
     it is given it when it is loaded.
     """
+    identifier_feature: str | None = None
+    """Feature column that repeats an identifier which is a date or time.
+
+    A competition can identify each row by its moment, such as the hour a count
+    was taken. An identifier is never a feature, yet the month, weekday, and
+    hour of that moment are what a model learns from. The moment is therefore
+    also read under this name, as a column the files do not hold. A table
+    without it is given it when it is loaded.
+    """
 
     @model_validator(mode="after")
     def validate_contract(self) -> Self:
@@ -202,6 +211,12 @@ class DatasetManifest(BaseModel):
             or self.row_identifier_start is not None
         ):
             raise ValueError("images are named after exactly one identifier the tables hold")
+        if self.identifier_feature is not None and (
+            self.identifier_feature not in self.feature_columns
+            or len(self.id_columns) != 1
+            or self.row_identifier_start is not None
+        ):
+            raise ValueError("a feature repeats exactly one identifier the tables hold")
         return self
 
 
@@ -271,9 +286,13 @@ def discover_dataset(root: Path, *, metric_id: str | None = None) -> DatasetMani
     )
     if image_identifier_suffix is not None and image_column is not None:
         feature_columns = (*feature_columns, image_column)
+    text_column = None if image_column is not None else _infer_text_column(train, feature_columns)
+    tabular = image_column is None and text_column is None and row_identifier_start is None
+    identifier_feature = _timestamp_identifier(table, predict, id_columns if tabular else ())
+    if identifier_feature is not None:
+        feature_columns = (*feature_columns, identifier_feature)
     if not feature_columns:
         raise ValueError("no feature columns remain after identifying IDs and targets")
-    text_column = None if image_column is not None else _infer_text_column(train, feature_columns)
     modality = (
         DataModality.VISION
         if image_column is not None
@@ -305,18 +324,12 @@ def discover_dataset(root: Path, *, metric_id: str | None = None) -> DatasetMani
             f"training rows are identified by position, because only the prediction table "
             f"holds {id_columns[0]!r}",
         )
-    if predict_path.name == _LISTED_ROWS_NAME:
-        notes = (
-            *notes,
-            "the competition ships no prediction table, so the rows to predict are those "
-            "its sample submission lists",
-        )
-    if image_identifier_suffix is not None:
-        notes = (
-            *notes,
-            f"each row's image is named by {id_columns[0]!r}"
-            + (f" followed by {image_identifier_suffix!r}" if image_identifier_suffix else ""),
-        )
+    notes = (
+        *notes,
+        *_identifier_notes(
+            id_columns[0], predict_path, image_identifier_suffix, identifier_feature
+        ),
+    )
     if counters:
         notes = (*notes, f"unnamed columns that count the rows are unused: {len(counters)}")
     if untrained:
@@ -346,6 +359,7 @@ def discover_dataset(root: Path, *, metric_id: str | None = None) -> DatasetMani
         discovery_notes=notes,
         row_identifier_start=row_identifier_start,
         image_identifier_suffix=image_identifier_suffix,
+        identifier_feature=identifier_feature,
     )
 
 
@@ -820,6 +834,62 @@ def _counts_rows(column: str, train: pd.DataFrame, predict: pd.DataFrame) -> boo
         if not bool((np.diff(values.to_numpy()) == 1).all()):
             return False
     return True
+
+
+def _identifier_notes(
+    identifier: str,
+    predict_path: Path,
+    image_identifier_suffix: str | None,
+    identifier_feature: str | None,
+) -> tuple[str, ...]:
+    """Describe what discovery derived from the identifier beyond naming the rows."""
+    notes: tuple[str, ...] = ()
+    if predict_path.name == _LISTED_ROWS_NAME:
+        notes = (
+            "the competition ships no prediction table, so the rows to predict are those "
+            "its sample submission lists",
+        )
+    if image_identifier_suffix is not None:
+        notes = (
+            *notes,
+            f"each row's image is named by {identifier!r}"
+            + (f" followed by {image_identifier_suffix!r}" if image_identifier_suffix else ""),
+        )
+    if identifier_feature is not None:
+        notes = (
+            *notes,
+            f"the identifier {identifier!r} is a date or time, which candidates also read "
+            f"as the feature {identifier_feature!r}",
+        )
+    return notes
+
+
+def _timestamp_identifier(
+    train: pd.DataFrame, predict: pd.DataFrame, id_columns: tuple[str, ...]
+) -> str | None:
+    """Name the feature that repeats an identifier holding dates or times.
+
+    Args:
+        train: Training table as it was read.
+        predict: Prediction table as it was read.
+        id_columns: Identifier columns of a tabular task; none for any other.
+
+    Returns:
+        The identifier's name followed by ``_time``, or nothing when the rows
+        have more than one identifier, it is not a date or time in both
+        tables, or a column already has that name.
+    """
+    # Imported here because the tabular engine imports this module.
+    from .tabular import parse_timestamps
+
+    if len(id_columns) != 1:
+        return None
+    identifier = id_columns[0]
+    for frame in (train, predict):
+        if identifier not in frame.columns or parse_timestamps(frame[identifier]) is None:
+            return None
+    name = f"{identifier}_time"
+    return None if name in train.columns or name in predict.columns else name
 
 
 def _looks_like_id(column: str) -> bool:

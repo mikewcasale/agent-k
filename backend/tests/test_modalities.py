@@ -25,10 +25,13 @@ from agent_k.datasets import DatasetManifest, ProblemType, discover_dataset
 from agent_k.evaluator import (
     CandidateEngine,
     EvaluationRequest,
+    build_candidate_spec,
     build_submission_spec,
     check_submission_template,
     evaluate_candidate,
     learning_rate_factor,
+    materialize_trusted_splits,
+    write_submission,
 )
 from agent_k.hints import profile_training_data
 from agent_k.metrics import MetricId, score_predictions
@@ -815,6 +818,86 @@ def test_tfidf_fits_and_scores_several_yes_no_targets_on_real_documentation(
         )
 
 
+def test_images_named_by_the_identifier_are_scored_and_submitted_without_a_prediction_table(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "dataset"
+    held = _write_identified_images(root, prediction_table=False, suffix_in_identifier=False)
+    settings: dict[str, object] = {
+        "batch_size": 10,
+        "device_policy": "cpu",
+        "epochs": 1,
+        "freeze_backbone": True,
+        "image_size": 32,
+    }
+
+    manifest = discover_dataset(root, metric_id="accuracy")
+    check_submission_template(manifest, metric_id=MetricId.ACCURACY)
+    splits = materialize_trusted_splits(manifest, root, tmp_path / "inputs", tmp_path / "trusted")
+    validation_root = Path(splits.validation.candidate_input_root)
+    validation = build_candidate_spec(
+        splits.validation,
+        candidate_id="identified-validation",
+        engine=CandidateEngine.RESNET18,
+        metric_id=MetricId.ACCURACY,
+        hyperparameters=settings,  # type: ignore[arg-type]
+    )
+    scored = evaluate_candidate(
+        EvaluationRequest(
+            candidate_result=run_vision_candidate(
+                validation, validation_root, tmp_path / "validation"
+            ),
+            metric_id=MetricId.ACCURACY,
+            prediction_root=str(tmp_path / "validation"),
+            trusted_labels_path=splits.validation.trusted_labels_path,
+            id_columns=manifest.id_columns,
+            target_columns=manifest.target_columns,
+            class_labels=manifest.class_labels,
+        )
+    )
+    submission = build_submission_spec(
+        manifest,
+        candidate_id="identified-submission",
+        engine=CandidateEngine.RESNET18,
+        metric_id=MetricId.ACCURACY,
+        hyperparameters=settings,  # type: ignore[arg-type]
+    )
+    result = run_vision_candidate(submission, root, tmp_path / "final")
+    write_submission(
+        tmp_path / "final" / "predictions.csv",
+        manifest,
+        root,
+        tmp_path / "submission.csv",
+        metric_id=MetricId.ACCURACY,
+    )
+
+    assert manifest.problem_type is ProblemType.VISION_CLASSIFICATION
+    assert manifest.id_columns == ("id",) and manifest.target_columns == ("label",)
+    assert manifest.feature_columns == ("image",) and manifest.image_column == "image"
+    assert manifest.image_identifier_suffix == ".png"
+    assert (manifest.train_image_root, manifest.predict_image_root) == ("train", "test")
+    assert manifest.predict.path == "prediction_rows.csv"
+    assert manifest.discovery_notes[-2:] == (
+        "the competition ships no prediction table, so the rows to predict are those "
+        "its sample submission lists",
+        "each row's image is named by 'id' followed by '.png'",
+    )
+    # The written table lists the sample's rows as text and none of its placeholder outputs.
+    listed = pd.read_csv(root / "prediction_rows.csv", dtype=str)
+    assert list(listed.columns) == ["id"] and listed["id"].tolist() == held["id"].tolist()
+    # A trusted split holds the image column the competition's own tables lack.
+    split_rows = pd.read_csv(validation_root / "train.csv", dtype=str)
+    assert (split_rows["image"] == split_rows["id"] + ".png").all()
+    assert "image" not in pd.read_csv(root / "train.csv").columns
+    assert 0.0 <= scored.score <= 1.0 and scored.row_count == 14
+    assert result.row_count == 30
+    written = pd.read_csv(tmp_path / "submission.csv", dtype=str)
+    assert written["id"].tolist() == held["id"].tolist()
+    assert set(written["label"]) <= set(manifest.class_labels)
+    # Discovering again finds the written table and changes nothing.
+    assert discover_dataset(root, metric_id="accuracy") == manifest
+
+
 @pytest.mark.parametrize(
     ("layout", "suffix", "image_root", "prediction_path"),
     [
@@ -829,17 +912,18 @@ def test_tfidf_fits_and_scores_several_yes_no_targets_on_real_documentation(
             "train",
             "test.csv",
         ),
-        ({"prediction_table": True, "suffix_in_identifier": True}, "", "train", "test.csv"),
+        ({"prediction_table": False, "suffix_in_identifier": True}, "", "train", None),
         (
             {
-                "prediction_table": True,
+                "prediction_table": False,
                 "suffix_in_identifier": False,
+                "training_table": "labels.csv",
                 "training_directory": "train/train",
                 "suffix": ".jpg",
             },
             ".jpg",
             "train/train",
-            "test.csv",
+            None,
         ),
     ],
 )
@@ -848,7 +932,7 @@ def test_image_competition_layouts_without_a_column_of_image_files_are_discovere
     layout: dict[str, object],
     suffix: str,
     image_root: str,
-    prediction_path: str,
+    prediction_path: str | None,
 ) -> None:
     root = tmp_path / "dataset"
     _write_identified_images(root, rows=40, **layout)  # type: ignore[arg-type]
@@ -860,7 +944,7 @@ def test_image_competition_layouts_without_a_column_of_image_files_are_discovere
     assert manifest.feature_columns == ("image",) and manifest.image_column == "image"
     assert manifest.image_identifier_suffix == suffix
     assert (manifest.train_image_root, manifest.predict_image_root) == (image_root, "test")
-    assert manifest.predict.path == prediction_path
+    assert manifest.predict.path == (prediction_path or "prediction_rows.csv")
     assert manifest.predict.row_count == 12 and manifest.train.row_count == 28
 
 
@@ -874,3 +958,17 @@ def test_identifiers_that_name_no_image_leave_a_table_without_features_rejected(
 
     with pytest.raises(ValueError, match="no feature columns remain"):
         discover_dataset(root, metric_id="accuracy")
+
+
+def test_a_sample_submission_that_repeats_its_first_column_lists_no_prediction_rows(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "dataset"
+    _write_identified_images(root, prediction_table=False, suffix_in_identifier=False, rows=40)
+    sample = pd.read_csv(root / "sample_submission.csv", dtype=str)
+    sample.loc[1, "id"] = sample.loc[0, "id"]
+    sample.to_csv(root / "sample_submission.csv", index=False)
+
+    with pytest.raises(ValueError, match="could not distinguish training and prediction tables"):
+        discover_dataset(root, metric_id="accuracy")
+    assert not (root / "prediction_rows.csv").exists()

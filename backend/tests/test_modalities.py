@@ -12,6 +12,7 @@ import inspect
 import json
 import os
 import shutil
+import tarfile
 from pathlib import Path
 
 import numpy as np
@@ -35,7 +36,12 @@ from agent_k.evaluator import (
 )
 from agent_k.hints import profile_training_data
 from agent_k.metrics import MetricId, score_predictions
-from agent_k.mission import text_challenger_parameters, vision_challenger_parameters
+from agent_k.mission import (
+    _archive_paths,
+    _extract_checkpoint,
+    text_challenger_parameters,
+    vision_challenger_parameters,
+)
 from agent_k.text import (
     batches_by_length,
     describe_hyperparameters as describe_text_hyperparameters,
@@ -972,3 +978,30 @@ def test_a_sample_submission_that_repeats_its_first_column_lists_no_prediction_r
     with pytest.raises(ValueError, match="could not distinguish training and prediction tables"):
         discover_dataset(root, metric_id="accuracy")
     assert not (root / "prediction_rows.csv").exists()
+
+
+def test_trusted_splits_link_their_images_and_a_checkpoint_stores_each_once(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "work" / "dataset"
+    root.parent.mkdir()
+    manifest = _write_image_data(root, metric_id=MetricId.ACCURACY.value)
+    work = root.parent
+
+    splits = materialize_trusted_splits(manifest, root, work / "inputs", work / "trusted")
+    _archive_paths(tmp_path / "data.tar.gz", work, ("dataset", "inputs", "trusted"))
+    with tarfile.open(tmp_path / "data.tar.gz") as archive:
+        members = archive.getmembers()
+    _extract_checkpoint(tmp_path / "data.tar.gz", tmp_path / "restored")
+
+    split_images = sorted((work / "inputs").rglob("*.png"))
+    # Fifty training images reach both splits: 30 fitted and 10 held in one, 40 and 10 in the other.
+    assert len(split_images) == 90
+    assert all(image.samefile(root / "train_images" / image.name) for image in split_images)
+    stored = [member for member in members if member.name.endswith(".png")]
+    assert sum(member.isfile() for member in stored) == 70
+    assert sum(member.islnk() for member in stored) == 90
+    for split in (splits.validation, splits.acceptance):
+        for image in Path(split.candidate_input_root).rglob("*.png"):
+            restored = tmp_path / "restored" / image.relative_to(work)
+            assert restored.read_bytes() == image.read_bytes()

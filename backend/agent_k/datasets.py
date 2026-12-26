@@ -55,6 +55,9 @@ _WORD_START: Final[re.Pattern[str]] = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 _EXACT_INTEGER_LIMIT: Final[float] = 2.0**53
 """Magnitude below which every whole number is exactly representable as a float."""
 
+_IMAGE_COLUMN_NAMES: Final[tuple[str, ...]] = ("image", "image_file", "image_path")
+"""Names tried, in order, for the image column added to tables that hold none."""
+
 _ID_NAMES: Final[frozenset[str]] = frozenset(
     {"id", "index", "row_id", "image_id", "text_id", "record_id", "sample_id"}
 )
@@ -156,6 +159,15 @@ class DatasetManifest(BaseModel):
     identifies its rows. A table without the column is given it when it is
     loaded, counting from this number.
     """
+    image_identifier_suffix: str | None = None
+    """File suffix that turns a row's identifier into the name of its image.
+
+    Set when the tables hold no column of image names and each image is named
+    after its row's identifier: ``.png`` when the identifier ``0a1b`` names
+    ``0a1b.png``, and empty when the identifier already ends in the suffix.
+    ``image_column`` is then a column the files do not hold. A table without
+    it is given it when it is loaded.
+    """
 
     @model_validator(mode="after")
     def validate_contract(self) -> Self:
@@ -180,6 +192,12 @@ class DatasetManifest(BaseModel):
             raise ValueError("classification manifests require class_labels")
         if self.row_identifier_start is not None and len(self.id_columns) != 1:
             raise ValueError("numbered rows are identified by exactly one column")
+        if self.image_identifier_suffix is not None and (
+            self.image_column is None
+            or len(self.id_columns) != 1
+            or self.row_identifier_start is not None
+        ):
+            raise ValueError("images are named after exactly one identifier the tables hold")
         return self
 
 
@@ -234,20 +252,23 @@ def discover_dataset(root: Path, *, metric_id: str | None = None) -> DatasetMani
     ]
     counters = [column for column in shared if _counts_rows(str(column), table, predict)]
     feature_columns = tuple(column for column in shared if column not in counters)
-    if not feature_columns:
-        raise ValueError("no feature columns remain after identifying IDs and targets")
     untrained = [
         column
         for column in predict.columns
         if column not in train.columns and column not in assigned
     ]
 
-    image_column, train_image_root, predict_image_root = _infer_image_layout(
+    image_column, image_identifier_suffix, train_image_root, predict_image_root = _infer_images(
         dataset_root,
-        train,
-        predict,
+        (train_path, predict_path),
+        (train, predict),
         feature_columns,
+        id_columns if row_identifier_start is None else (),
     )
+    if image_identifier_suffix is not None and image_column is not None:
+        feature_columns = (*feature_columns, image_column)
+    if not feature_columns:
+        raise ValueError("no feature columns remain after identifying IDs and targets")
     text_column = None if image_column is not None else _infer_text_column(train, feature_columns)
     modality = (
         DataModality.VISION
@@ -280,6 +301,12 @@ def discover_dataset(root: Path, *, metric_id: str | None = None) -> DatasetMani
             f"training rows are identified by position, because only the prediction table "
             f"holds {id_columns[0]!r}",
         )
+    if image_identifier_suffix is not None:
+        notes = (
+            *notes,
+            f"each row's image is named by {id_columns[0]!r}"
+            + (f" followed by {image_identifier_suffix!r}" if image_identifier_suffix else ""),
+        )
     if counters:
         notes = (*notes, f"unnamed columns that count the rows are unused: {len(counters)}")
     if untrained:
@@ -308,6 +335,7 @@ def discover_dataset(root: Path, *, metric_id: str | None = None) -> DatasetMani
         metric_id=metric_id,
         discovery_notes=notes,
         row_identifier_start=row_identifier_start,
+        image_identifier_suffix=image_identifier_suffix,
     )
 
 
@@ -732,34 +760,121 @@ def _looks_like_id(column: str) -> bool:
     return normalized in _ID_NAMES or normalized.endswith("_id")
 
 
+def _image_directories(root: Path) -> dict[Path, frozenset[str]]:
+    """Return each directory that holds images, with the suffixes its images are written with.
+
+    Directories are relative to ``root``, which is the empty path for itself.
+    """
+    found: dict[Path, set[str]] = {}
+    for path in root.rglob("*"):
+        if path.is_file() and path.suffix.lower() in _IMAGE_SUFFIXES:
+            found.setdefault(path.parent.relative_to(root), set()).add(path.suffix)
+    return {directory: frozenset(suffixes) for directory, suffixes in found.items()}
+
+
+def _infer_images(
+    root: Path,
+    paths: tuple[Path, Path],
+    frames: tuple[pd.DataFrame, pd.DataFrame],
+    features: tuple[str, ...],
+    id_columns: tuple[str, ...],
+) -> tuple[str | None, str | None, str | None, str | None]:
+    """Find the images of the training and prediction rows, however they are named.
+
+    Args:
+        root: Dataset root the image directories are relative to.
+        paths: Training and prediction tables.
+        frames: The same two tables as they were read.
+        features: Feature columns, any of which may list image files.
+        id_columns: Identifier columns the tables hold; none when rows are numbered.
+
+    Returns:
+        The image column, the suffix that turns an identifier into an image's
+        file name when no column lists the files, and the training and
+        prediction image directories. Every value is nothing for a dataset
+        without images. With a suffix, the image column is a name neither table
+        uses, for the column added when a table is loaded.
+    """
+    directories = _image_directories(root)
+    column, train_root, predict_root = _infer_image_layout(root, *frames, features, directories)
+    if column is not None or not directories:
+        return column, None, train_root, predict_root
+    named = _infer_identifier_images(root, *paths, id_columns, directories)
+    if named is None:
+        return None, None, None, None
+    taken = {str(name) for frame in frames for name in frame.columns}
+    column = next((name for name in _IMAGE_COLUMN_NAMES if name not in taken), None)
+    if column is None:
+        return None, None, None, None
+    return column, *named
+
+
 def _infer_image_layout(
     root: Path,
     train: pd.DataFrame,
     predict: pd.DataFrame,
     features: tuple[str, ...],
+    directories: dict[Path, frozenset[str]],
 ) -> tuple[str | None, str | None, str | None]:
     for column in features:
-        train_root = _infer_image_root(root, train[column])
-        predict_root = _infer_image_root(root, predict[column])
+        train_root = _infer_image_root(root, train[column], directories)
+        predict_root = _infer_image_root(root, predict[column], directories)
         if train_root is not None and predict_root is not None:
             return column, train_root, predict_root
     return None, None, None
 
 
-def _infer_image_root(root: Path, series: pd.Series) -> str | None:
+def _infer_identifier_images(
+    root: Path,
+    train_path: Path,
+    predict_path: Path,
+    id_columns: tuple[str, ...],
+    directories: dict[Path, frozenset[str]],
+) -> tuple[str, str, str] | None:
+    """Recognize images named after the row identifier instead of listed in a column.
+
+    Args:
+        root: Dataset root the image directories are relative to.
+        train_path: Training table.
+        predict_path: Prediction table.
+        id_columns: Inferred identifier columns.
+        directories: Directories that hold images, with their images' suffixes.
+
+    Returns:
+        The suffix that turns an identifier into its image's file name, then the
+        training and prediction image directories. Nothing when the rows have
+        more than one identifier column or their identifiers name no images.
+
+    An image competition usually identifies each row by its image: ``0a1b`` for
+    ``train/0a1b.png``, or ``0a1b.png`` itself. The identifiers are read as
+    text, because a name such as ``00042`` read as a number names no file. The
+    empty suffix is tried first, then each suffix the images are written with.
+    """
+    if len(id_columns) != 1:
+        return None
+    identifier = id_columns[0]
+    names = [
+        read_table(path, text_columns=(identifier,))[identifier].dropna().astype(str)
+        for path in (train_path, predict_path)
+    ]
+    suffixes = sorted({suffix for found in directories.values() for suffix in found})
+    for suffix in ("", *suffixes):
+        train_root = _infer_image_root(root, names[0] + suffix, directories)
+        predict_root = _infer_image_root(root, names[1] + suffix, directories)
+        if train_root is not None and predict_root is not None:
+            return suffix, train_root, predict_root
+    return None
+
+
+def _infer_image_root(
+    root: Path, series: pd.Series, directories: dict[Path, frozenset[str]]
+) -> str | None:
     values = series.dropna().astype(str).head(32)
     if values.empty or not all(value.lower().endswith(tuple(_IMAGE_SUFFIXES)) for value in values):
         return None
-    candidates = [Path("")]
-    image_directories = {
-        path.parent.relative_to(root)
-        for path in root.rglob("*")
-        if path.is_file() and path.suffix.lower() in _IMAGE_SUFFIXES
-    }
-    candidates.extend(sorted(image_directories))
     matches = [
         directory
-        for directory in candidates
+        for directory in sorted({Path(""), *directories})
         if sum((root / directory / value).is_file() for value in values) / len(values) >= 0.8
     ]
     if len(matches) != 1:

@@ -33,7 +33,9 @@ Pydantic Graph defined in `agent_k.lycurgus`:
    lacks is not a feature, and neither is an unnamed column that only counts the rows of each file.
    A sample submission that spells an identifier differently from the tables, such as `ID` for `id`,
    is filled under its own spelling. Classes the training file writes as `0.0` and `1.0` are
-   submitted as `0` and `1` when the sample submission holds whole numbers. The training rows are
+   submitted as `0` and `1` when the sample submission holds whole numbers. An image competition
+   need not list its image files in a column: when each image is named after its row's identifier,
+   as `0a1b` names `train/0a1b.png`, the images are found by that name. The training rows are
    profiled, and the profile's guidance names the controls of the engine that will run: LightGBM's
    for a tabular task, the text engines' for a text task, and ResNet18's for a vision task. The
    research agent can read the pages the host wrote for the competition, such as its evaluation and

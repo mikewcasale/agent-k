@@ -131,6 +131,8 @@ class CandidateSpec(BaseModel):
     offline_assets: dict[str, str] = Field(default_factory=dict)
     row_identifier_start: Literal[0, 1] | None = None
     """First row's number when the tables hold no identifier and rows are numbered instead."""
+    image_identifier_suffix: str | None = None
+    """Suffix that turns an identifier into its image's file name, when no column names images."""
 
     @model_validator(mode="after")
     def validate_engine_and_problem(self) -> Self:
@@ -289,6 +291,7 @@ def build_candidate_spec(
         hyperparameters=hyperparameters or {},
         offline_assets=offline_assets or {},
         row_identifier_start=manifest.row_identifier_start,
+        image_identifier_suffix=manifest.image_identifier_suffix,
     )
 
 
@@ -328,6 +331,7 @@ def build_submission_spec(
         hyperparameters=hyperparameters or {},
         offline_assets=offline_assets or {},
         row_identifier_start=manifest.row_identifier_start,
+        image_identifier_suffix=manifest.image_identifier_suffix,
     )
 
 
@@ -416,6 +420,7 @@ def load_candidate_dataset(spec: CandidateSpec, input_root: Path) -> DatasetBund
         class_labels=spec.class_labels,
         metric_id=spec.metric_id.value,
         row_identifier_start=spec.row_identifier_start,
+        image_identifier_suffix=spec.image_identifier_suffix,
     )
     bundle = load_dataset(manifest, input_root)
     train_rows = len(bundle.train) + bundle.unlabeled_rows

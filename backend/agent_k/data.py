@@ -106,15 +106,21 @@ def read_identified_table(path: Path, manifest: DatasetManifest) -> pd.DataFrame
     prediction row's number is the one the sample submission gives it. A table
     that holds the identifier column keeps it, which is how a prediction table
     is read when only the training table lacks an identifier.
+
+    When the manifest names each row's image after its identifier, a table
+    without the image column is given it: the identifier followed by
+    ``image_identifier_suffix``. A table that holds the column keeps it, as
+    the tables of a trusted split do.
     """
     frame = read_table(path, text_columns=manifest.id_columns)
-    if manifest.row_identifier_start is None:
-        return frame
     column = manifest.id_columns[0]
-    if column in frame.columns:
-        return frame
-    start = manifest.row_identifier_start
-    frame.insert(0, column, pd.RangeIndex(start, start + len(frame)).astype(str))
+    if manifest.row_identifier_start is not None and column not in frame.columns:
+        start = manifest.row_identifier_start
+        frame.insert(0, column, pd.RangeIndex(start, start + len(frame)).astype(str))
+    image = manifest.image_column
+    suffix = manifest.image_identifier_suffix
+    if suffix is not None and image is not None and image not in frame.columns:
+        frame[image] = frame[column].astype(str) + suffix
     return frame
 
 

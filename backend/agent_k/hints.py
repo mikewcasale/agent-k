@@ -271,7 +271,7 @@ def _distinct_text(columns: Sequence[str], frame: pd.DataFrame) -> list[str]:
     """
     import pandas as pd
 
-    from .tabular import parse_timestamps
+    from .datasets import parse_timestamps
 
     described: list[str] = []
     for name in columns:

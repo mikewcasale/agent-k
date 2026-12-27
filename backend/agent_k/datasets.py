@@ -9,6 +9,7 @@ from __future__ import annotations as _annotations
 import hashlib
 import math
 import re
+import warnings
 from collections.abc import Sequence
 from enum import StrEnum
 from pathlib import Path
@@ -29,6 +30,7 @@ __all__ = (
     "discover_dataset",
     "file_sha256",
     "labeled_rows",
+    "parse_timestamps",
     "read_table",
     "sample_spelling",
     "table_format",
@@ -61,6 +63,14 @@ in the sample submission."""
 
 _IMAGE_COLUMN_NAMES: Final[tuple[str, ...]] = ("image", "image_file", "image_path")
 """Names tried, in order, for the image column added to tables that hold none."""
+
+_TIMESTAMP_SAMPLE: Final[int] = 500
+_TIMESTAMP_FRACTION: Final[float] = 0.95
+_TIMESTAMP_PATTERN: Final[str] = (
+    r"\s*(?:\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}[-/.]\d{1,2}[-/.]\d{4})"
+    r"(?:[T\s]+\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?)?\s*(?:Z|[+-]\d{2}:?\d{2})?\s*"
+)
+"""Numeric dates with a four-digit year and an optional time and offset."""
 
 _ID_NAMES: Final[frozenset[str]] = frozenset(
     {"id", "index", "row_id", "image_id", "text_id", "record_id", "sample_id"}
@@ -406,6 +416,34 @@ def labeled_rows(frame: pd.DataFrame, target_columns: Sequence[str]) -> pd.DataF
         ):
             labeled[column] = values.astype("int64")
     return labeled
+
+
+def parse_timestamps(series: pd.Series) -> pd.Series | None:
+    """Parse text that consistently holds dates or times; otherwise return nothing.
+
+    Args:
+        series: Text values, which may include missing entries.
+
+    Returns:
+        Timestamps in UTC when a sample matches a numeric date layout and at
+        least 95% of the values parse, and nothing for any other text.
+    """
+    observed = series.dropna().astype(str)
+    if observed.empty:
+        return None
+    sample = observed.iloc[:: max(1, len(observed) // _TIMESTAMP_SAMPLE)]
+    if not sample.str.fullmatch(_TIMESTAMP_PATTERN).all():
+        return None
+    text = series.astype("string")
+    required = _TIMESTAMP_FRACTION * len(observed)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        # One inferred format is fast; per-value inference covers inconsistent text.
+        for layout in (None, "mixed"):
+            moments = pd.to_datetime(text, errors="coerce", format=layout, utc=True)
+            if moments.notna().sum() >= required:
+                return moments
+    return None
 
 
 def table_format(path: Path) -> Literal["csv", "tsv", "parquet"] | None:
@@ -879,9 +917,6 @@ def _timestamp_identifier(
         have more than one identifier, it is not a date or time in both
         tables, or a column already has that name.
     """
-    # Imported here because the tabular engine imports this module.
-    from .tabular import parse_timestamps
-
     if len(id_columns) != 1:
         return None
     identifier = id_columns[0]

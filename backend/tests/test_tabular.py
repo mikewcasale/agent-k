@@ -1652,3 +1652,82 @@ def test_a_date_that_identifies_each_row_is_also_read_as_a_feature(tmp_path: Pat
         pd.read_csv(tmp_path / "undated" / "predictions.csv")["temp_max"],
     )
     assert dated_error < 0.75 * undated_error
+
+
+def _write_forecast(root: Path, weather: pd.DataFrame, later: pd.DataFrame) -> DatasetManifest:
+    root.mkdir()
+    weather.drop(index=later.index).to_csv(root / "train.csv", index=False)
+    later.drop(columns="temp_max").to_csv(root / "test.csv", index=False)
+    later[["date"]].assign(temp_max=0.0).to_csv(root / "sample_submission.csv", index=False)
+    return discover_dataset(root, metric_id="mae")
+
+
+def test_rows_to_predict_that_come_later_are_validated_on_the_latest_rows(tmp_path: Path) -> None:
+    weather = pd.read_csv(io.StringIO(_SEATTLE_WEATHER))
+    # The file lists its days in order; a competition's training table need not.
+    shuffled = weather.sample(frac=1.0, random_state=7)
+    forecast = tmp_path / "forecast"
+    manifest = _write_forecast(forecast, shuffled, shuffled[shuffled["date"] >= "2015-01-01"])
+    # Every fourth day is asked for instead: the days to predict lie among the training days.
+    interleaved = tmp_path / "interleaved"
+    among = _write_forecast(interleaved, weather, weather.iloc[::4])
+
+    splits = materialize_trusted_splits(
+        manifest, forecast, tmp_path / "inputs", tmp_path / "labels"
+    )
+    drawn = materialize_trusted_splits(among, interleaved, tmp_path / "drawn", tmp_path / "drawn-l")
+
+    assert splits.ordered_by == "date_time" and drawn.ordered_by is None
+    fitted = pd.read_csv(Path(splits.validation.candidate_input_root) / "train.csv")
+    validation = pd.read_csv(splits.validation.trusted_labels_path)
+    developed = pd.read_csv(Path(splits.acceptance.candidate_input_root) / "train.csv")
+    acceptance = pd.read_csv(splits.acceptance.trusted_labels_path)
+    training = pd.read_csv(forecast / "train.csv")
+    assert fitted["date"].max() < validation["date"].min()
+    assert validation["date"].max() < acceptance["date"].min()
+    assert acceptance["date"].max() == training["date"].max()
+    assert sorted(developed["date"]) == sorted([*fitted["date"], *validation["date"]])
+    assert len(fitted) + len(validation) + len(acceptance) == len(training)
+    assert len(validation) == len(acceptance) == round(0.2 * len(training))
+    for split in (splits.validation, splits.acceptance):
+        assert split.manifest.discovery_notes[-1] == (
+            "every prediction row comes after every training row in 'date_time', so each "
+            "holdout is the latest rows"
+        )
+    shuffled_labels = pd.read_csv(drawn.validation.trusted_labels_path)
+    shuffled_fit = pd.read_csv(Path(drawn.validation.candidate_input_root) / "train.csv")
+    assert shuffled_labels["date"].min() < shuffled_fit["date"].max()
+
+
+@pytest.mark.parametrize(("first_year", "ordered"), [(2012, True), (2013, False)])
+def test_rows_that_share_a_moment_stay_on_one_side_of_a_time_ordered_split(
+    tmp_path: Path, first_year: int, ordered: bool
+) -> None:
+    weather = pd.read_csv(io.StringIO(_SEATTLE_WEATHER))
+    # The same days dated only by the first day of their year: one moment for each year.
+    yearly = weather.assign(day=weather["date"].str[:4] + "-01-01")
+    yearly = yearly[yearly["day"] >= f"{first_year}-01-01"]
+    root = tmp_path / "dataset"
+    root.mkdir()
+    later = yearly[yearly["day"] == "2015-01-01"]
+    yearly.drop(index=later.index).to_csv(root / "train.csv", index=False)
+    later.drop(columns="temp_max").to_csv(root / "test.csv", index=False)
+    later[["date"]].assign(temp_max=0.0).to_csv(root / "sample_submission.csv", index=False)
+    manifest = discover_dataset(root, metric_id="mae")
+
+    splits = materialize_trusted_splits(manifest, root, tmp_path / "inputs", tmp_path / "labels")
+
+    assert manifest.id_columns == ("date",) and "day" in manifest.feature_columns
+    fitted = pd.read_csv(Path(splits.validation.candidate_input_root) / "train.csv")
+    validation = pd.read_csv(Path(splits.validation.candidate_input_root) / "predict.csv")
+    accepted = pd.read_csv(Path(splits.acceptance.candidate_input_root) / "predict.csv")
+    if ordered:
+        # Three years of training rows: one fitted, one validated, one accepted.
+        assert splits.ordered_by == "day"
+        assert set(fitted["day"]) == {"2012-01-01"}
+        assert set(validation["day"]) == {"2013-01-01"}
+        assert set(accepted["day"]) == {"2014-01-01"}
+    else:
+        # Two years cannot give a fit and two holdouts, so the rows are drawn at random.
+        assert splits.ordered_by is None
+        assert set(validation["day"]) == {"2013-01-01", "2014-01-01"}

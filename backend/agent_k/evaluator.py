@@ -30,6 +30,7 @@ from .datasets import (
     TaskKind,
     file_sha256,
     labeled_rows,
+    parse_timestamps,
     read_table,
     sample_spelling,
 )
@@ -72,6 +73,9 @@ _HOLDOUT_CLASS_ROWS: Final[int] = 3
 
 _UNSTRATIFIED_FRACTION: Final[float] = 0.1
 """Share of rows, or of rows per combination, past which several class targets are shuffled."""
+
+_Rows = np.ndarray[Any, Any]
+"""Positions of rows in a table."""
 
 LearningRateSchedule = Literal["constant", "linear", "cosine"]
 """How a gradient-trained candidate changes its learning rate after warmup.
@@ -247,6 +251,13 @@ class PreparedSplitSet(BaseModel):
 
     validation: PreparedSplit
     acceptance: PreparedSplit
+    ordered_by: str | None = None
+    """Date or time feature in which every prediction row comes after every training row.
+
+    When set, each holdout is the latest rows of its split by this feature
+    instead of a random draw, so a candidate is scored as the competition
+    scores it: on rows later than any it was fitted on.
+    """
 
 
 class SubmissionArtifact(BaseModel):
@@ -458,6 +469,11 @@ def materialize_trusted_splits(
     Rows of a class with fewer than three rows cannot be stratified across
     training and two holdouts. They are kept in both training partitions, so
     every candidate still sees every class, and neither holdout scores them.
+
+    When every prediction row comes after every training row in a date or time
+    feature, the rows are not drawn at random. The acceptance holdout is the
+    latest training rows, the validation holdout the rows before them, and each
+    candidate is fitted on the rows earlier than its holdout.
     """
     if not 0.0 < validation_fraction < 1.0:
         raise ValueError("validation_fraction must be between zero and one")
@@ -468,39 +484,30 @@ def materialize_trusted_splits(
     _validate_separate_roots(candidate_root, trusted_root)
     table = read_identified_table(_safe_artifact_path(dataset_root, manifest.train.path), manifest)
     source = labeled_rows(table, manifest.target_columns)
-    row_indices = np.arange(len(source))
-    stratify = _stratification_values(source, manifest)
-    retained = np.empty(0, dtype=row_indices.dtype)
-    if stratify is not None:
-        counts = pd.Series(stratify).value_counts()
-        rare = np.isin(stratify, counts.index[counts < _HOLDOUT_CLASS_ROWS].to_numpy())
-        retained, row_indices = row_indices[rare], row_indices[~rare]
-    development, acceptance = train_test_split(
-        row_indices,
-        test_size=acceptance_fraction,
-        random_state=seed,
-        shuffle=True,
-        stratify=stratify[row_indices] if stratify is not None else None,
-    )
-    validation_share = validation_fraction / (1.0 - acceptance_fraction)
-    development_stratify = stratify[development] if stratify is not None else None
-    fit, validation = train_test_split(
-        development,
-        test_size=validation_share,
-        random_state=seed + 1,
-        shuffle=True,
-        stratify=development_stratify,
-    )
-    fit = np.concatenate((fit, retained))
-    development = np.concatenate((development, retained))
     notes: tuple[str, ...] = ()
     if len(source) != len(table):
         notes = (f"{len(table) - len(source)} training rows lack a target and are unused",)
-    if len(retained):
+    ordered = _latest_row_partitions(
+        source, manifest, dataset_root, validation_fraction, acceptance_fraction
+    )
+    if ordered is not None:
+        ordered_by, fit, validation, acceptance = ordered
+        development = np.sort(np.concatenate((fit, validation)))
         notes = (
             *notes,
-            f"{len(retained)} rows of classes with fewer than three rows are kept in training",
+            f"every prediction row comes after every training row in {ordered_by!r}, so each "
+            "holdout is the latest rows",
         )
+    else:
+        ordered_by = None
+        fit, validation, development, acceptance, retained = _shuffled_partitions(
+            source, manifest, validation_fraction, acceptance_fraction, seed
+        )
+        if retained:
+            notes = (
+                *notes,
+                f"{retained} rows of classes with fewer than three rows are kept in training",
+            )
     candidate_root.mkdir(parents=True, exist_ok=True)
     trusted_root.mkdir(parents=True, exist_ok=True)
     validation_split = _materialize_split(
@@ -523,7 +530,9 @@ def materialize_trusted_splits(
         trusted_root,
         notes,
     )
-    return PreparedSplitSet(validation=validation_split, acceptance=acceptance_split)
+    return PreparedSplitSet(
+        validation=validation_split, acceptance=acceptance_split, ordered_by=ordered_by
+    )
 
 
 def evaluate_candidate(request: EvaluationRequest) -> EvaluationResult:
@@ -795,6 +804,144 @@ def write_submission(
         row_count=len(submission),
         columns=tuple(map(str, submission.columns)),
     )
+
+
+def _shuffled_partitions(
+    source: pd.DataFrame,
+    manifest: DatasetManifest,
+    validation_fraction: float,
+    acceptance_fraction: float,
+    seed: int,
+) -> tuple[_Rows, _Rows, _Rows, _Rows, int]:
+    """Draw the fit, validation, development, and acceptance rows at random.
+
+    Returns:
+        The four partitions as row positions in ``source``, and the number of
+        rows kept in both training partitions because their class is too small
+        to stratify.
+    """
+    row_indices = np.arange(len(source))
+    stratify = _stratification_values(source, manifest)
+    retained = np.empty(0, dtype=row_indices.dtype)
+    if stratify is not None:
+        counts = pd.Series(stratify).value_counts()
+        rare = np.isin(stratify, counts.index[counts < _HOLDOUT_CLASS_ROWS].to_numpy())
+        retained, row_indices = row_indices[rare], row_indices[~rare]
+    development, acceptance = train_test_split(
+        row_indices,
+        test_size=acceptance_fraction,
+        random_state=seed,
+        shuffle=True,
+        stratify=stratify[row_indices] if stratify is not None else None,
+    )
+    validation_share = validation_fraction / (1.0 - acceptance_fraction)
+    development_stratify = stratify[development] if stratify is not None else None
+    fit, validation = train_test_split(
+        development,
+        test_size=validation_share,
+        random_state=seed + 1,
+        shuffle=True,
+        stratify=development_stratify,
+    )
+    fit = np.concatenate((fit, retained))
+    development = np.concatenate((development, retained))
+    return fit, validation, development, acceptance, len(retained)
+
+
+def _latest_row_partitions(
+    source: pd.DataFrame,
+    manifest: DatasetManifest,
+    dataset_root: Path,
+    validation_fraction: float,
+    acceptance_fraction: float,
+) -> tuple[str, _Rows, _Rows, _Rows] | None:
+    """Hold out the latest rows when the competition predicts later rows than it trains on.
+
+    A competition that forecasts gives training rows up to some moment and asks
+    for the rows after it. A holdout drawn at random then has training rows on
+    both sides of each of its rows, which the prediction rows never have, and
+    scores a candidate better than the competition will.
+
+    Returns:
+        The feature that orders the rows, and the fit, validation, and
+        acceptance partitions as row positions in ``source``. Nothing when no
+        date or time feature puts every prediction row after every training
+        row, when the moments are too few to cut two holdouts from, or when a
+        class would be missing from the fitted rows or be alone in a holdout.
+
+    Rows sharing a moment stay on one side of a cut, so a holdout can be larger
+    than its fraction. Rows without a moment are fitted on.
+    """
+    moments = _prediction_order(source, manifest, dataset_root)
+    if moments is None:
+        return None
+    column, keys = moments
+    order = np.argsort(keys, kind="stable")
+    ranked = keys[order]
+    rows = len(ranked)
+    acceptance_start = rows - max(1, round(rows * acceptance_fraction))
+    acceptance_start = int(np.searchsorted(ranked, ranked[acceptance_start], side="left"))
+    validation_start = acceptance_start - max(1, round(rows * validation_fraction))
+    if validation_start <= 0:
+        return None
+    validation_start = int(np.searchsorted(ranked, ranked[validation_start], side="left"))
+    if validation_start <= 0:
+        return None
+    fit = np.sort(order[:validation_start])
+    validation = np.sort(order[validation_start:acceptance_start])
+    acceptance = np.sort(order[acceptance_start:])
+    if manifest.problem_type.task is TaskKind.CLASSIFICATION:
+        for target in manifest.target_columns:
+            labels = source[target]
+            if labels.iloc[fit].nunique() < labels.nunique():
+                return None
+            if min(labels.iloc[validation].nunique(), labels.iloc[acceptance].nunique()) < 2:
+                return None
+    return column, fit, validation, acceptance
+
+
+def _prediction_order(
+    source: pd.DataFrame, manifest: DatasetManifest, dataset_root: Path
+) -> tuple[str, _Rows] | None:
+    """Find the date or time feature in which the prediction rows follow the training rows.
+
+    Returns:
+        The first such feature and each training row's moment in it as
+        nanoseconds, with the smallest integer for a row that has none. Nothing
+        when no feature holds dates or times in both tables with every
+        prediction moment later than the latest training moment.
+    """
+    dated = {
+        column: moments
+        for column in manifest.feature_columns
+        if column in source.columns and (moments := _moments(source[column])) is not None
+    }
+    if not dated:
+        return None
+    predict = read_identified_table(
+        _safe_artifact_path(dataset_root, manifest.predict.path), manifest
+    )
+    for column, moments in dated.items():
+        later = _moments(predict[column]) if column in predict.columns else None
+        if later is not None and later.min() > moments.max():
+            return column, moments.to_numpy(dtype="datetime64[ns]").astype("int64")
+    return None
+
+
+def _moments(series: pd.Series) -> pd.Series | None:
+    """Read a column as timezone-free UTC moments, or nothing when it holds no dates or times."""
+    if pd.api.types.is_datetime64_any_dtype(series):
+        moments = pd.to_datetime(series, utc=True)
+    elif pd.api.types.is_object_dtype(series) or pd.api.types.is_string_dtype(series):
+        parsed = parse_timestamps(series)
+        if parsed is None:
+            return None
+        moments = parsed
+    else:
+        return None
+    if moments.notna().sum() == 0:
+        return None
+    return moments.dt.tz_localize(None).astype("datetime64[ns]")
 
 
 def _materialize_split(

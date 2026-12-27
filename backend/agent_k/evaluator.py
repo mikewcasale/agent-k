@@ -68,9 +68,10 @@ __all__ = (
 )
 
 _HOLDOUT_CLASS_ROWS: Final[int] = 3
+"""Fewest rows a class needs to appear in training and in both trusted holdouts."""
+
 _UNSTRATIFIED_FRACTION: Final[float] = 0.1
 """Share of rows, or of rows per combination, past which several class targets are shuffled."""
-"""Fewest rows a class needs to appear in training and in both trusted holdouts."""
 
 LearningRateSchedule = Literal["constant", "linear", "cosine"]
 """How a gradient-trained candidate changes its learning rate after warmup.

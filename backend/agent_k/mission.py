@@ -377,7 +377,9 @@ class MissionContext:
             text_column=manifest.text_column,
             image_column=manifest.image_column,
         )
-        state.training_hints, state.target_profiles = profile.recommendations, profile.targets
+        order_hints = _order_hints(splits)
+        state.training_hints = (*order_hints, *profile.recommendations)
+        state.target_profiles = profile.targets
         modality = manifest.problem_type.modality
         deps = ScientistDeps(
             self.http_client,
@@ -394,6 +396,7 @@ class MissionContext:
                         "competition": competition.model_dump(mode="json"),
                         "problem_type": manifest.problem_type.value,
                         "profile": summarize_profile(profile),
+                        "validation": list(order_hints),
                     }
                 ),
                 deps,
@@ -2007,6 +2010,17 @@ def _feature_description(split: PreparedSplit) -> str | None:
         Path(split.candidate_input_root) / manifest.train.path, text_columns=manifest.id_columns
     )
     return describe_features(profile_training_data(training), manifest.feature_columns) or None
+
+
+def _order_hints(splits: PreparedSplitSet) -> tuple[str, ...]:
+    """State that candidates are scored on later rows, when the trusted splits are ordered."""
+    if splits.ordered_by is None:
+        return ()
+    return (
+        f"Every row to predict comes after every training row in {splits.ordered_by!r}, and "
+        "the validation rows are the latest training rows. A candidate is scored on rows "
+        "later than any it was fitted on, so keep only what still holds for later rows.",
+    )
 
 
 def _evolution_guidance(state: MissionState) -> tuple[str, ...]:

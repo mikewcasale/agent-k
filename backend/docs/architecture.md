@@ -39,8 +39,14 @@ Pydantic Graph defined in `agent_k.lycurgus`:
    no prediction table, the rows to predict are those its sample submission lists, and a table of
    their identifiers is written beside it as `prediction_rows.csv`. When a tabular competition
    identifies each row by a date or time, candidates also read that moment as a feature, so its
-   month, weekday, and hour can be learned from. The training rows are profiled, and the profile's guidance names the controls of the engine that will run: LightGBM's
-   for a tabular task, the text engines' for a text task, and ResNet18's for a vision task. The
+   month, weekday, and hour can be learned from. The trusted splits are drawn at random, except
+   when every prediction row comes after every training row in a date or time feature. The
+   competition then scores a forecast, so the acceptance holdout is the latest training rows, the
+   validation holdout is the rows before them, and each candidate is fitted on the rows earlier
+   than its holdout. Rows sharing a moment stay on one side of a cut. The search and the research
+   agent are told that candidates are scored on later rows. The training rows are profiled, and
+   the profile's guidance names the controls of the engine that will run: LightGBM's for a tabular
+   task, the text engines' for a text task, and ResNet18's for a vision task. The
    research agent can read the pages the host wrote for the competition, such as its evaluation and
    data description, as bounded plain text. A research tool whose service is unavailable twice in
    one run is withdrawn for the rest of it, so the agent reports with what it has instead of

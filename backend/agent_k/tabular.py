@@ -11,7 +11,6 @@ import json
 import os
 import re
 import time
-import warnings
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -24,7 +23,7 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue
 from sklearn.model_selection import KFold, StratifiedKFold, train_test_split
 
 from .data import DatasetBundle
-from .datasets import TaskKind, file_sha256
+from .datasets import TaskKind, file_sha256, parse_timestamps
 from .evaluator import (
     CandidateEngine,
     CandidateResult,
@@ -49,7 +48,6 @@ __all__ = (
     "KumoFile",
     "describe_hyperparameters",
     "main",
-    "parse_timestamps",
     "provision_kumo_assets",
     "run_candidate",
     "run_kumo_candidate",
@@ -74,13 +72,6 @@ _RATING_ROUNDS: Final[int] = 3
 _LINK_LIMIT: Final[float] = 40.0
 """Largest raw output, in either direction, exponentiated under a logarithmic link."""
 
-_TIMESTAMP_SAMPLE: Final[int] = 500
-_TIMESTAMP_FRACTION: Final[float] = 0.95
-_TIMESTAMP_PATTERN: Final[str] = (
-    r"\s*(?:\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}[-/.]\d{1,2}[-/.]\d{4})"
-    r"(?:[T\s]+\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?)?\s*(?:Z|[+-]\d{2}:?\d{2})?\s*"
-)
-"""Numeric dates with a four-digit year and an optional time and offset."""
 
 _UNSAFE_NAME_CHARACTERS: Final[re.Pattern[str]] = re.compile(r"[\s\",:\[\]{}]")
 """Characters LightGBM rejects in a feature name, or rewrites, when it saves a model."""
@@ -674,34 +665,6 @@ def _model_feature_names(columns: Sequence[str]) -> list[str]:
             taken.add(name)
         names.append(name)
     return names
-
-
-def parse_timestamps(series: pd.Series) -> pd.Series | None:
-    """Parse text that consistently holds dates or times; otherwise return nothing.
-
-    Args:
-        series: Text values, which may include missing entries.
-
-    Returns:
-        Timestamps in UTC when a sample matches a numeric date layout and at
-        least 95% of the values parse, and nothing for any other text.
-    """
-    observed = series.dropna().astype(str)
-    if observed.empty:
-        return None
-    sample = observed.iloc[:: max(1, len(observed) // _TIMESTAMP_SAMPLE)]
-    if not sample.str.fullmatch(_TIMESTAMP_PATTERN).all():
-        return None
-    text = series.astype("string")
-    required = _TIMESTAMP_FRACTION * len(observed)
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", UserWarning)
-        # One inferred format is fast; per-value inference covers inconsistent text.
-        for layout in (None, "mixed"):
-            moments = pd.to_datetime(text, errors="coerce", format=layout, utc=True)
-            if moments.notna().sum() >= required:
-                return moments
-    return None
 
 
 def _calendar_parts(moments: pd.Series, name: str) -> dict[str, pd.Series]:

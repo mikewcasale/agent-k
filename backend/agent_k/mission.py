@@ -364,6 +364,7 @@ class MissionContext:
         training = await asyncio.to_thread(
             read_table,
             Path(splits.validation.candidate_input_root) / splits.validation.manifest.train.path,
+            class_columns=manifest.class_columns,
         )
         # Vision candidates read images, so the other columns of their table are not features.
         profiled = manifest.problem_type.modality is not DataModality.VISION

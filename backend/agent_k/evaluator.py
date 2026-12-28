@@ -565,6 +565,9 @@ def evaluate_candidate(request: EvaluationRequest) -> EvaluationResult:
     trusted_frame = pd.read_csv(
         request.trusted_labels_path,
         dtype={column: str for column in request.id_columns},
+        # Only an empty field is missing, so the class ``None`` is read as written.
+        keep_default_na=False,
+        na_values=[""],
     )
     trusted_columns = (*request.id_columns, *request.target_columns)
     _require_exact_columns(prediction_frame, expected_columns, "prediction")
@@ -1033,8 +1036,12 @@ def _copy_image_assets(
 
 
 def _read_evaluation_csv(path: Path) -> pd.DataFrame:
-    """Read a prediction artifact as text so identifiers and labels keep their spelling."""
-    return pd.read_csv(path, dtype=str)
+    """Read a prediction artifact as text so identifiers and labels keep their spelling.
+
+    Only an empty field is read as missing. A label or identifier spelled like
+    a missing value, such as the class ``None``, is read as written.
+    """
+    return pd.read_csv(path, dtype=str, keep_default_na=False, na_values=[""])
 
 
 def _map_submission_outputs(

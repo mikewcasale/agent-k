@@ -44,6 +44,8 @@ from agent_k.tabular import (
     tuned_decision_supported,
 )
 
+from .test_datasets import BIRD_STRIKES
+
 __all__ = ()
 
 
@@ -1731,3 +1733,60 @@ def test_rows_that_share_a_moment_stay_on_one_side_of_a_time_ordered_split(
         # Two years cannot give a fit and two holdouts, so the rows are drawn at random.
         assert splits.ordered_by is None
         assert set(validation["day"]) == {"2013-01-01", "2014-01-01"}
+
+
+def test_a_class_spelled_none_is_fitted_scored_and_submitted(tmp_path: Path) -> None:
+    root = tmp_path / "strikes"
+    root.mkdir()
+    data = pd.read_csv(io.StringIO(BIRD_STRIKES), dtype=str, keep_default_na=False)
+    data.insert(0, "strike_id", [f"strike-{index}" for index in range(len(data))])
+    hidden = data.iloc[::5]
+    data.drop(index=hidden.index).to_csv(root / "train.csv", index=False)
+    hidden.drop(columns="damage").to_csv(root / "test.csv", index=False)
+    hidden[["strike_id"]].assign(damage="Minor").to_csv(root / "sample_submission.csv", index=False)
+
+    manifest = discover_dataset(root, metric_id="accuracy")
+    split = materialize_trusted_splits(
+        manifest, root, tmp_path / "inputs", tmp_path / "trusted"
+    ).validation
+    spec = build_candidate_spec(
+        split,
+        candidate_id="none-class",
+        engine=CandidateEngine.LIGHTGBM,
+        metric_id=MetricId.ACCURACY,
+        hyperparameters={"n_estimators": 20},
+    )
+    result = run_candidate(spec, Path(split.candidate_input_root), tmp_path / "validation")
+    evaluation = evaluate_candidate(
+        EvaluationRequest(
+            candidate_result=result,
+            metric_id=MetricId.ACCURACY,
+            prediction_root=str(tmp_path / "validation"),
+            trusted_labels_path=split.trusted_labels_path,
+            id_columns=manifest.id_columns,
+            target_columns=manifest.target_columns,
+            class_labels=manifest.class_labels,
+        )
+    )
+    final = build_submission_spec(
+        manifest,
+        candidate_id="none-class-final",
+        engine=CandidateEngine.LIGHTGBM,
+        metric_id=MetricId.ACCURACY,
+        hyperparameters={"n_estimators": 20},
+    )
+    run_candidate(final, root, tmp_path / "final")
+    write_submission(
+        tmp_path / "final" / "predictions.csv",
+        manifest,
+        root,
+        tmp_path / "submission.csv",
+        metric_id=MetricId.ACCURACY,
+    )
+
+    written = pd.read_csv(tmp_path / "submission.csv", dtype=str, keep_default_na=False)
+    # Nine strikes in ten did no damage, and the candidate has to be able to say so.
+    assert evaluation.score > 0.7
+    assert written["strike_id"].tolist() == hidden["strike_id"].tolist()
+    assert (written["damage"] == "None").sum() >= 10
+    assert (written["damage"] == hidden["damage"].to_numpy()).mean() > 0.7

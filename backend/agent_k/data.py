@@ -114,7 +114,7 @@ def read_identified_table(path: Path, manifest: DatasetManifest) -> pd.DataFrame
     it too. A table that holds either column keeps it, as the tables of a
     trusted split do.
     """
-    frame = read_table(path, text_columns=manifest.id_columns)
+    frame = read_table(path, text_columns=manifest.id_columns, class_columns=manifest.class_columns)
     column = manifest.id_columns[0]
     if manifest.row_identifier_start is not None and column not in frame.columns:
         start = manifest.row_identifier_start

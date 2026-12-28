@@ -33,7 +33,9 @@ Pydantic Graph defined in `agent_k.lycurgus`:
    lacks is not a feature, and neither is an unnamed column that only counts the rows of each file.
    A sample submission that spells an identifier differently from the tables, such as `ID` for `id`,
    is filled under its own spelling. Classes the training file writes as `0.0` and `1.0` are
-   submitted as `0` and `1` when the sample submission holds whole numbers. An image competition
+   submitted as `0` and `1` when the sample submission holds whole numbers. A class the training
+   file spells `None`, as a table writes "no damage", is read as that class and not as a missing
+   target; `NA` and an empty field are still missing. An image competition
    need not list its image files in a column: when each image is named after its row's identifier,
    as `0a1b` names `train/0a1b.png`, the images are found by that name. When the competition ships
    no prediction table, the rows to predict are those its sample submission lists, and a table of

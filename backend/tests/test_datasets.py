@@ -6,6 +6,7 @@ Licensed under the MIT License.
 
 from __future__ import annotations as _annotations
 
+import io
 import shutil
 import tarfile
 import zipfile
@@ -22,6 +23,113 @@ from agent_k.metrics import MetricId
 from agent_k.mission import _extract_archives
 
 __all__ = ()
+
+BIRD_STRIKES = """phase,wildlife_size,speed_knots,cost_total,damage
+Climb,Large,300,0,None
+Landing Roll,Small,,0,None
+Approach,Small,135,0,None
+Approach,Small,130,0,None
+Landing Roll,Small,,0,None
+Take-off run,Small,117,0,Substantial
+Approach,Medium,170,0,Minor
+Approach,Small,160,0,None
+Climb,Medium,215,0,None
+Approach,Medium,150,0,None
+Take-off run,Medium,130,0,None
+Approach,Small,160,0,None
+Landing Roll,Medium,,0,None
+Landing Roll,Small,120,0,None
+Landing Roll,Medium,,0,None
+Approach,Medium,120,0,None
+Take-off run,Medium,,0,None
+Take-off run,Medium,120,0,Minor
+Landing Roll,Small,100,0,None
+Climb,Medium,150,0,None
+Landing Roll,Medium,,0,None
+Climb,Medium,150,0,None
+Approach,Medium,160,0,None
+Approach,Medium,140,0,None
+Landing Roll,Medium,,0,None
+Climb,Medium,,0,None
+Climb,Small,160,0,None
+Landing Roll,Small,,0,None
+Take-off run,Medium,100,0,None
+Approach,Small,140,0,None
+Take-off run,Medium,,0,Medium
+Approach,Medium,160,0,None
+Approach,Medium,130,0,None
+Approach,Medium,135,0,Medium
+Approach,Small,130,0,None
+Approach,Medium,140,0,None
+Approach,Medium,220,0,None
+Take-off run,Small,135,0,None
+Approach,Small,150,0,None
+Approach,Small,135,0,None
+Approach,Medium,130,0,None
+Approach,Small,140,0,None
+Approach,Medium,,0,None
+Climb,Medium,210,0,Minor
+Climb,Small,130,0,None
+Approach,Medium,,0,None
+Climb,Small,170,0,None
+Descent,Small,210,0,None
+Landing Roll,Small,100,0,None
+Take-off run,Medium,,0,None
+Descent,Medium,230,0,None
+Approach,Small,160,0,None
+Approach,Small,,0,None
+Approach,Small,,0,None
+Landing Roll,Large,,0,None
+Landing Roll,Small,125,0,None
+Climb,Medium,150,0,None
+Approach,Small,140,0,None
+Climb,Medium,,0,Minor
+Climb,Medium,,0,Substantial
+Approach,Medium,,0,None
+Take-off run,Small,130,0,None
+Landing Roll,Large,50,23244,Substantial
+Landing Roll,Small,135,0,None
+Approach,Medium,135,0,None
+Approach,Medium,240,0,None
+Approach,Small,140,137,None
+Take-off run,Small,152,0,None
+Take-off run,Medium,130,0,None
+Approach,Small,130,0,None
+Approach,Small,160,0,None
+Approach,Medium,,0,None
+Climb,Medium,150,0,None
+Climb,Small,,0,None
+Climb,Large,250,0,Minor
+Climb,Medium,160,0,None
+Climb,Medium,250,0,None
+Landing Roll,Small,,0,None
+Climb,Medium,160,0,None
+Approach,Small,125,0,None
+Approach,Small,,0,None
+Take-off run,Small,90,0,None
+Climb,Small,150,0,None
+Approach,Medium,145,0,None
+Landing Roll,Medium,125,0,None
+Take-off run,Medium,,0,None
+Landing Roll,Small,100,0,None
+Climb,Medium,,0,None
+Climb,Medium,,0,None
+Take-off run,Small,130,0,None
+Approach,Small,145,0,None
+Take-off run,Medium,,0,None
+Approach,Small,200,0,None
+Approach,Small,150,0,None
+Take-off run,Small,,0,None
+Approach,Medium,120,0,None
+Descent,Small,210,0,None
+Approach,Small,,0,None
+Approach,Small,150,0,None
+Landing Roll,Medium,140,0,None
+"""
+# Real records: every hundredth row of the bird strike table the vega-datasets project
+# publishes from the FAA wildlife strike database. Columns are the phase of flight, the size
+# of the animal, the indicated airspeed in knots where it was recorded, the total cost in
+# dollars, and the damage to the aircraft, which the table spells ``None`` for 90 of the rows.
 
 
 def _write_competition(root: Path, frame: pd.DataFrame, target: str) -> None:
@@ -474,3 +582,65 @@ def test_an_unnamed_column_of_measurements_stays_a_feature(tmp_path: Path) -> No
     _write_competition(root, frame.rename(columns={"mean radius": "Unnamed: 0"}), "target")
 
     assert "Unnamed: 0" in discover_dataset(root, metric_id="auc").feature_columns
+
+
+def _write_bird_strikes(root: Path, table: str = BIRD_STRIKES) -> pd.DataFrame:
+    """Write the bird strike rows as a competition and return the rows it hides."""
+    root.mkdir()
+    data = pd.read_csv(io.StringIO(table), dtype=str, keep_default_na=False)
+    data.insert(0, "strike_id", [f"strike-{index}" for index in range(len(data))])
+    hidden = data.iloc[::5]
+    data.drop(index=hidden.index).to_csv(root / "train.csv", index=False)
+    hidden.drop(columns="damage").to_csv(root / "test.csv", index=False)
+    hidden[["strike_id"]].assign(damage="Minor").to_csv(root / "sample_submission.csv", index=False)
+    return hidden
+
+
+def test_a_class_spelled_none_is_a_class_and_its_rows_are_trained_on(tmp_path: Path) -> None:
+    root = tmp_path / "strikes"
+    hidden = _write_bird_strikes(root)
+
+    manifest = discover_dataset(root, metric_id="accuracy")
+    bundle = load_dataset(manifest, root)
+    splits = materialize_trusted_splits(manifest, root, tmp_path / "inputs", tmp_path / "trusted")
+    split = splits.validation
+    fitted = load_dataset(split.manifest, Path(split.candidate_input_root)).train
+
+    assert manifest.class_labels == ("Medium", "Minor", "None", "Substantial")
+    assert manifest.class_columns == ("damage",)
+    assert not any("lack a target" in note for note in manifest.discovery_notes)
+    assert len(bundle.train) == 100 - len(hidden) and bundle.unlabeled_rows == 0
+    assert (bundle.train["damage"] == "None").sum() == 90 - (hidden["damage"] == "None").sum()
+    # The rows of the class reach the candidate's split and the trusted labels as well.
+    assert (fitted["damage"] == "None").sum() > 30
+    assert split.manifest.class_columns == ("damage",)
+    assert "None" in Path(split.trusted_labels_path).read_text(encoding="utf-8")
+    # A feature keeps the reading it had: a strike without a recorded speed has none.
+    unrecorded = BIRD_STRIKES.count(",,") - int((hidden["speed_knots"] == "").sum())
+    assert bundle.train["speed_knots"].isna().sum() == unrecorded > 0
+
+
+def test_other_spellings_of_a_missing_target_stay_missing(tmp_path: Path) -> None:
+    root = tmp_path / "strikes"
+    # R writes a missing value as NA, so a target spelled that way is still unlabeled.
+    hidden = _write_bird_strikes(root, BIRD_STRIKES.replace(",Minor\n", ",NA\n"))
+    unlabeled = 5 - int((hidden["damage"] == "NA").sum())
+
+    manifest = discover_dataset(root, metric_id="accuracy")
+    bundle = load_dataset(manifest, root)
+
+    assert manifest.class_labels == ("Medium", "None", "Substantial")
+    assert bundle.unlabeled_rows == unlabeled > 0
+    assert f"{unlabeled} training rows lack a target and are unused" in manifest.discovery_notes
+
+
+def test_none_in_a_column_of_numbers_is_a_missing_number(tmp_path: Path) -> None:
+    path = tmp_path / "strikes.csv"
+    path.write_text(BIRD_STRIKES.replace(",,", ",None,"), encoding="utf-8")
+
+    table = read_table(path, class_columns=("speed_knots", "damage", "absent"))
+
+    assert pd.api.types.is_float_dtype(table["speed_knots"])
+    assert table["speed_knots"].isna().sum() == BIRD_STRIKES.count(",,") > 0
+    assert (table["damage"] == "None").sum() == 90
+    assert read_table(path)["damage"].isna().sum() == 90

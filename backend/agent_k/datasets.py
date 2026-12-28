@@ -48,6 +48,13 @@ _SAMPLE_NAMES: Final[tuple[str, ...]] = ("sample_submission", "submission", "sam
 _DECIMAL_COMMA: Final[str] = r"[+-]?\d+(?:,\d+)?(?:[eE][+-]?\d+)?"
 """A number as a spreadsheet writes it where the comma is the decimal mark."""
 
+_LITERAL_CLASSES: Final[frozenset[str]] = frozenset({"None"})
+"""Class spellings a table reader takes for a missing value and no common writer uses for one.
+
+Spreadsheets, R, NumPy, and SQL exports write a missing value as an empty
+field or as ``NA``, ``NaN``, ``NULL``, or ``N/A``, so those stay missing.
+"""
+
 _UNNAMED_COLUMN: Final[re.Pattern[str]] = re.compile(r"Unnamed: \d+")
 """Name pandas gives a column whose header is blank."""
 
@@ -192,6 +199,17 @@ class DatasetManifest(BaseModel):
     without it is given it when it is loaded.
     """
 
+    @property
+    def class_columns(self) -> tuple[str, ...]:
+        """Target columns in which ``None`` is read as the class it spells.
+
+        They are the target columns when a class of the manifest is spelled
+        ``None``, and no column otherwise. Every reader of the manifest's
+        tables passes them to ``read_table``, so the training rows of that
+        class are not taken for rows that lack a target.
+        """
+        return self.target_columns if _LITERAL_CLASSES & set(self.class_labels) else ()
+
     @model_validator(mode="after")
     def validate_contract(self) -> Self:
         """Reject ambiguous or internally inconsistent manifests."""
@@ -262,6 +280,9 @@ def discover_dataset(root: Path, *, metric_id: str | None = None) -> DatasetMani
     sample = frames[sample_path] if sample_path is not None else None
 
     target_columns = _infer_targets(table, predict, sample)
+    if table.loc[:, list(target_columns)].isna().any(axis=None):
+        # A class spelled ``None`` was read as a missing target; read it as written.
+        table = read_table(train_path, class_columns=target_columns)
     train = labeled_rows(table, target_columns)
     if train.empty:
         raise ValueError("training data has no row with a value for every target")
@@ -465,13 +486,17 @@ def table_format(path: Path) -> Literal["csv", "tsv", "parquet"] | None:
     return "tsv" if suffix == ".tsv" else None
 
 
-def read_table(path: Path, *, text_columns: Sequence[str] = ()) -> pd.DataFrame:
+def read_table(
+    path: Path, *, text_columns: Sequence[str] = (), class_columns: Sequence[str] = ()
+) -> pd.DataFrame:
     """Read a supported tabular asset without guessing its format.
 
     Args:
         path: Table file whose suffix names its format.
         text_columns: Delimited-text columns to keep exactly as written instead
             of inferring a type; names the file lacks are ignored.
+        class_columns: Delimited-text columns of class labels in which ``None``
+            is a class; names the file lacks are ignored.
 
     Returns:
         The table, with the named delimited-text columns as text.
@@ -493,6 +518,12 @@ def read_table(path: Path, *, text_columns: Sequence[str] = ()) -> pd.DataFrame:
     decimal mark. Its columns of numbers written that way, such as ``7,4``,
     are read as numbers. Spaces around a column name are removed when the
     names stay distinct, so ``" Age"`` in one file is ``Age`` in another.
+
+    A delimited-text field that holds ``None`` is read as missing, like an
+    empty field. In a class column that holds text it is read as the class
+    ``None`` instead, the way a table writes "no damage" or "no disease". A
+    column of numbers keeps it missing, as do the other spellings of a missing
+    value, such as ``NA``.
     """
     kind = table_format(path)
     if kind is None:
@@ -500,13 +531,17 @@ def read_table(path: Path, *, text_columns: Sequence[str] = ()) -> pd.DataFrame:
     if kind == "parquet":
         return pd.read_parquet(path)
     try:
-        return _read_delimited(path, _SEPARATORS[kind], text_columns, "utf-8")
+        return _read_delimited(path, _SEPARATORS[kind], text_columns, class_columns, "utf-8")
     except UnicodeDecodeError:
-        return _read_delimited(path, _SEPARATORS[kind], text_columns, "latin-1")
+        return _read_delimited(path, _SEPARATORS[kind], text_columns, class_columns, "latin-1")
 
 
 def _read_delimited(
-    path: Path, separator: str, text_columns: Sequence[str], encoding: str
+    path: Path,
+    separator: str,
+    text_columns: Sequence[str],
+    class_columns: Sequence[str],
+    encoding: str,
 ) -> pd.DataFrame:
     """Read one delimited-text table, settling its separator and names from its header."""
     header = pd.read_csv(path, sep=separator, nrows=0, encoding=encoding)
@@ -529,7 +564,30 @@ def _read_delimited(
     frame.columns = pd.Index(names)
     if semicolons:
         _parse_decimal_commas(frame, exclude=kept)
+    positions = [
+        position
+        for position, name in enumerate(names)
+        if name in class_columns and _holds_text(frame[name]) and frame[name].isna().any()
+    ]
+    if positions:
+        written_classes = pd.read_csv(
+            path,
+            sep=separator,
+            usecols=positions,
+            dtype=str,
+            keep_default_na=False,
+            encoding=encoding,
+        )
+        for position, column in zip(positions, written_classes.columns, strict=True):
+            classes = written_classes[column]
+            name = names[position]
+            frame[name] = frame[name].where(~classes.isin(_LITERAL_CLASSES), classes)
     return frame
+
+
+def _holds_text(values: pd.Series) -> bool:
+    """Tell whether a column was read as text instead of as numbers, dates, or truth values."""
+    return pd.api.types.is_object_dtype(values) or pd.api.types.is_string_dtype(values)
 
 
 def _parse_decimal_commas(frame: pd.DataFrame, *, exclude: set[str]) -> None:
@@ -541,9 +599,7 @@ def _parse_decimal_commas(frame: pd.DataFrame, *, exclude: set[str]) -> None:
     """
     for column in frame.columns:
         values = frame[column]
-        if column in exclude or not (
-            pd.api.types.is_object_dtype(values) or pd.api.types.is_string_dtype(values)
-        ):
+        if column in exclude or not _holds_text(values):
             continue
         observed = values.dropna().astype(str).str.strip()
         if (

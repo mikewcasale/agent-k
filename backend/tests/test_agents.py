@@ -894,7 +894,25 @@ def test_search_fitness_stays_above_invalid_runs_without_a_usable_baseline() -> 
     assert search_fitness(1.0, minimize) == pytest.approx(0.65)
     assert search_fitness(1.0, minimize, baseline=0.0) == pytest.approx(0.65)
     assert 0.3 < search_fitness(1e12, minimize, baseline=1.0) < 0.31
-    assert search_fitness(-0.5, MetricDirection.MAXIMIZE) == pytest.approx(0.3)
+    assert search_fitness(0.0, MetricDirection.MAXIMIZE) == pytest.approx(0.3)
+
+
+def test_search_fitness_orders_candidates_whose_maximized_metric_is_below_zero() -> None:
+    maximize = MetricDirection.MAXIMIZE
+    # R2 of three LightGBM settings on the latest fifth of the S&P 500's monthly level from
+    # 2000 to 2008, which the vega-datasets project publishes: the plain baseline, small
+    # trees, and linear leaves. Trees cannot follow a level they have not seen.
+    baseline, small, linear = -22.35176, -6.29779, -3.71482
+
+    fitness = [search_fitness(score, maximize, baseline=baseline) for score in (baseline, small)]
+    fitness.append(search_fitness(linear, maximize, baseline=baseline))
+
+    assert fitness == sorted(fitness) and len(set(fitness)) == 3
+    assert fitness[1] - fitness[0] > 0.02
+    # Every scored candidate still ranks above a program that only parsed, and below zero.
+    assert 0.05 < search_fitness(-1e9, maximize) < fitness[0]
+    assert fitness[2] < search_fitness(-1e-9, maximize) < search_fitness(0.0, maximize)
+    assert search_fitness(-1.0, maximize) == pytest.approx(0.175)
 
 
 def test_leaderboard_evidence_withholds_competitor_chosen_team_names() -> None:

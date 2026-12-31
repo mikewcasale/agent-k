@@ -144,7 +144,8 @@ Research profiles the training rows, including the class balance or skewness of 
 and derives recommendations that name only these controls. The recommendations are measured on
 training data alone and lead the evolution prompt ahead of model-authored research. Evolution
 ranks minimized metrics relative to the measured baseline, so a relative improvement moves search
-fitness by the same amount at any metric scale.
+fitness by the same amount at any metric scale. A maximized metric below zero, such as the R2 of a
+candidate worse than a constant prediction, still ranks above a lower one.
 
 A competition is entered only when its metric is one the host can score: accuracy, balanced
 accuracy, F1, Matthews correlation, quadratic weighted kappa, AUC, and log loss for classification,

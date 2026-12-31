@@ -70,6 +70,12 @@ _REQUEST_RETRIES: Final[int] = 2
 _VERIFICATION_ATTEMPTS: Final[int] = 3
 _PHASE_RESERVE_FRACTION: Final[float] = 0.25
 _CHECKPOINT_RESERVE_SECONDS: Final[float] = 120.0
+_PARTIAL_FITNESS: Final[float] = 0.05
+"""Fitness of a program that parses and has not been run; every scored one ranks above it."""
+
+_ZERO_FITNESS: Final[float] = 0.3
+"""Fitness of a scored candidate whose maximized metric is zero."""
+
 _REUSED_NOTICE: Final[str] = (
     "This program differs from an earlier candidate only in comments or formatting, so that "
     "candidate's score was reused and nothing was run. Change what the program computes."
@@ -379,7 +385,7 @@ def evaluate_stage1(program_path: str) -> dict[str, float]:
         ast.parse(code)
     except (OSError, SyntaxError, ValueError):
         return {"combined_score": -1.0, "valid": 0.0, "full_evaluation": 0.0}
-    return {"combined_score": 0.05, "valid": 0.0, "full_evaluation": 0.0}
+    return {"combined_score": _PARTIAL_FITNESS, "valid": 0.0, "full_evaluation": 0.0}
 
 
 def evaluate_stage2(program_path: str) -> NativeEvaluationResult:
@@ -733,21 +739,29 @@ def search_fitness(
         baseline: Trusted baseline score for the same metric and split, when known.
 
     Returns:
-        A value in ``[0.3, 1.0]``, above every invalid or partial evaluation, that
-        increases strictly as the metric improves.
+        A value above every invalid or partial evaluation and at most 1.0 that
+        increases strictly as the metric improves: in ``[0.3, 1.0]`` for a
+        metric value of zero or more, and between 0.05 and 0.3 for one below zero.
 
     Minimized metrics are unbounded, so their fitness is measured relative to the
     baseline: the baseline maps to 0.65 and a 1% improvement moves fitness by the
     same amount whether the metric is a 0.4 log loss or a 30,000 RMSE. Without a
     positive baseline the scale falls back to ``1 / (1 + score)``.
+
+    R2, MCC, and quadratic weighted kappa are maximized and fall below zero for
+    a candidate worse than a constant or chance prediction. Such a value maps to
+    ``0.05 + 0.25 / (1 - score)``, which meets 0.3 at zero and still orders two
+    candidates that are both below it.
     """
     if direction is MetricDirection.MAXIMIZE:
+        if score < 0.0:
+            return _PARTIAL_FITNESS + (_ZERO_FITNESS - _PARTIAL_FITNESS) / (1.0 - score)
         quality = score
     elif baseline is not None and baseline > 0:
         quality = baseline / (baseline + max(score, 0.0))
     else:
         quality = 1 / (1 + max(score, 0.0))
-    return 0.3 + 0.7 * max(0.0, min(1.0, quality))
+    return _ZERO_FITNESS + (1.0 - _ZERO_FITNESS) * max(0.0, min(1.0, quality))
 
 
 def search_shape(iterations: int) -> tuple[int, int]:

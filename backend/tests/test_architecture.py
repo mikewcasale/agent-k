@@ -40,6 +40,21 @@ def test_package_is_flat_and_documents_public_boundaries() -> None:
         assert not any(isinstance(node, ast.TypeAlias) for node in ast.walk(tree)), path
 
 
+def test_test_modules_follow_the_module_layout() -> None:
+    for path in sorted(Path(__file__).resolve().parent.glob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        documentation = ast.get_docstring(tree)
+        assert documentation and "MIT License" in documentation, path
+        future = tree.body[1]
+        assert isinstance(future, ast.ImportFrom) and future.module == "__future__", path
+        assert future.names[0].asname == "_annotations", path
+        assert any(
+            isinstance(node, ast.Assign)
+            and any(isinstance(name, ast.Name) and name.id == "__all__" for name in node.targets)
+            for node in tree.body
+        ), path
+
+
 def test_all_modules_import_without_provider_or_storage_credentials() -> None:
     environment = {
         name: value

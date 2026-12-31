@@ -73,11 +73,22 @@ _IMAGE_COLUMN_NAMES: Final[tuple[str, ...]] = ("image", "image_file", "image_pat
 
 _TIMESTAMP_SAMPLE: Final[int] = 500
 _TIMESTAMP_FRACTION: Final[float] = 0.95
+_MONTH_NAME: Final[str] = (
+    r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?"
+    r"|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?"
+)
+"""An English month, whole or shortened to three letters, in either letter case."""
+
 _TIMESTAMP_PATTERN: Final[str] = (
-    r"\s*(?:\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}[-/.]\d{1,2}[-/.]\d{4})"
+    r"(?i)\s*(?:\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}[-/.]\d{1,2}[-/.]\d{4}"
+    rf"|{_MONTH_NAME}[-\s]+\d{{1,2}},?[-\s]+\d{{4}}|\d{{1,2}}[-\s]+{_MONTH_NAME},?[-\s]+\d{{4}})"
     r"(?:[T\s]+\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?)?\s*(?:Z|[+-]\d{2}:?\d{2})?\s*"
 )
-"""Numeric dates with a four-digit year and an optional time and offset."""
+"""Dates with a four-digit year and an optional time and offset.
+
+The month is a number, as in ``2015-06-12`` and ``12/06/2015``, or an English
+name beside the day, as in ``Jun 12 2015``, ``June 12, 2015``, and ``12-Jun-2015``.
+"""
 
 _ID_NAMES: Final[frozenset[str]] = frozenset(
     {"id", "index", "row_id", "image_id", "text_id", "record_id", "sample_id"}
@@ -446,8 +457,12 @@ def parse_timestamps(series: pd.Series) -> pd.Series | None:
         series: Text values, which may include missing entries.
 
     Returns:
-        Timestamps in UTC when a sample matches a numeric date layout and at
-        least 95% of the values parse, and nothing for any other text.
+        Timestamps in UTC when a sample matches a date layout and at least
+        95% of the values parse, and nothing for any other text.
+
+    A date is recognized with its month as a number or as an English name,
+    and always with a four-digit year, because a two-digit year does not say
+    which century it is in.
     """
     observed = series.dropna().astype(str)
     if observed.empty:

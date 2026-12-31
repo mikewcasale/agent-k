@@ -17,7 +17,13 @@ import pytest
 from sklearn.datasets import load_breast_cancer, load_diabetes, load_wine
 
 from agent_k.data import load_dataset
-from agent_k.datasets import ProblemType, discover_dataset, read_table, table_format
+from agent_k.datasets import (
+    ProblemType,
+    discover_dataset,
+    parse_timestamps,
+    read_table,
+    table_format,
+)
 from agent_k.evaluator import check_submission_template, materialize_trusted_splits
 from agent_k.metrics import MetricId
 from agent_k.mission import _extract_archives
@@ -644,3 +650,34 @@ def test_none_in_a_column_of_numbers_is_a_missing_number(tmp_path: Path) -> None
     assert table["speed_knots"].isna().sum() == BIRD_STRIKES.count(",,") > 0
     assert (table["damage"] == "None").sum() == 90
     assert read_table(path)["damage"].isna().sum() == 90
+
+
+@pytest.mark.parametrize(
+    "written",
+    [
+        "Jun 12 1998",
+        "June 12, 1998",
+        "12 Jun 1998",
+        "12-Jun-1998",
+        "JUN 12 1998",
+        "Jun. 12, 1998",
+        "Jun 12 1998 14:30:05",
+        "1998-06-12",
+        "1998/06/12 14:30",
+    ],
+)
+def test_a_date_is_read_with_its_month_as_a_number_or_a_name(written: str) -> None:
+    moments = parse_timestamps(pd.Series([written, None, written]))
+
+    assert moments is not None
+    assert (moments.dt.year[0], moments.dt.month[0], moments.dt.day[0]) == (1998, 6, 12)
+    assert moments.isna().tolist() == [False, True, False]
+
+
+@pytest.mark.parametrize(
+    "written",
+    # A two-digit year, no day, a weekday, and titles and tickets that hold a month or a year.
+    ["12-Jun-98", "Jun 1998", "Friday, June 12, 1998", "12 Monkeys 1995", "Mayhem 12 1998", "June"],
+)
+def test_text_that_only_resembles_a_date_stays_text(written: str) -> None:
+    assert parse_timestamps(pd.Series([written, written])) is None

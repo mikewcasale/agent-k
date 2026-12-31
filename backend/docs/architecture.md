@@ -128,7 +128,8 @@ as shares. These diagnostics are written by candidate code and never affect fitn
 
 Feature columns are encoded before training. Date and timestamp columns, including text that
 consistently parses as dates with a four-digit year, become numeric calendar parts: elapsed days,
-year, month, day, weekday, and hour, omitting any part that never varies. Other text columns stay
+year, month, day, weekday, and hour, omitting any part that never varies. The month may be written
+as a number or as an English name, as in `Jun 12 2015` and `12-Jun-2015`. Other text columns stay
 LightGBM categories.
 
 The seed program also carries an `engineer_features(train, predict, targets)` function that

@@ -130,6 +130,54 @@ _SEATTLE_WEATHER = """date,precipitation,temp_max,wind
 # in millimetres, the day's highest temperature in degrees Celsius, and wind in metres a second.
 
 
+_STOCK_PRICES = """symbol,date,price
+MSFT,Jan 1 2000,39.81
+MSFT,Jul 1 2000,28.4
+MSFT,Jan 1 2001,24.84
+MSFT,Jul 1 2001,26.93
+MSFT,Jan 1 2002,25.92
+MSFT,Jul 1 2002,19.52
+MSFT,Jan 1 2003,19.31
+MSFT,Jul 1 2003,21.56
+MSFT,Jan 1 2004,22.69
+MSFT,Jul 1 2004,23.38
+MSFT,Jan 1 2005,24.11
+MSFT,Jul 1 2005,23.64
+MSFT,Jan 1 2006,26.14
+MSFT,Jul 1 2006,22.51
+MSFT,Jan 1 2007,29.07
+MSFT,Jul 1 2007,27.5
+MSFT,Jan 1 2008,31.13
+MSFT,Jul 1 2008,24.75
+MSFT,Jan 1 2009,16.63
+MSFT,Jul 1 2009,23.18
+MSFT,Jan 1 2010,28.05
+AAPL,Apr 1 2000,31.01
+AAPL,Oct 1 2000,9.78
+AAPL,Apr 1 2001,12.74
+AAPL,Oct 1 2001,8.78
+AAPL,Apr 1 2002,12.14
+AAPL,Oct 1 2002,8.03
+AAPL,Apr 1 2003,7.11
+AAPL,Oct 1 2003,11.44
+AAPL,Apr 1 2004,12.89
+AAPL,Oct 1 2004,26.2
+AAPL,Apr 1 2005,36.06
+AAPL,Oct 1 2005,57.59
+AAPL,Apr 1 2006,70.39
+AAPL,Oct 1 2006,81.08
+AAPL,Apr 1 2007,99.8
+AAPL,Oct 1 2007,189.95
+AAPL,Apr 1 2008,173.95
+AAPL,Oct 1 2008,107.59
+AAPL,Apr 1 2009,125.83
+AAPL,Oct 1 2009,188.5
+"""
+# Real prices: Microsoft's in each January and July and Apple's in each April and October
+# from 2000 to 2010, as the vega-datasets project publishes them. The file writes each month
+# by name.
+
+
 def _write_data(
     root: Path, frame: pd.DataFrame, metric: str | None = None
 ) -> tuple[DatasetManifest, Path]:
@@ -1699,6 +1747,40 @@ def test_rows_to_predict_that_come_later_are_validated_on_the_latest_rows(tmp_pa
     shuffled_labels = pd.read_csv(drawn.validation.trusted_labels_path)
     shuffled_fit = pd.read_csv(Path(drawn.validation.candidate_input_root) / "train.csv")
     assert shuffled_labels["date"].min() < shuffled_fit["date"].max()
+
+
+def test_dates_that_name_their_month_are_read_as_dates(tmp_path: Path) -> None:
+    prices = pd.read_csv(io.StringIO(_STOCK_PRICES))
+    prices.insert(0, "id", range(len(prices)))
+    later = prices["date"].str[-4:].astype(int) >= 2008
+    root = tmp_path / "prices"
+    root.mkdir()
+    # The file lists each company's months in order; a competition's table need not.
+    prices[~later].sample(frac=1.0, random_state=3).to_csv(root / "train.csv", index=False)
+    prices[later].drop(columns="price").to_csv(root / "test.csv", index=False)
+    prices.loc[later, ["id"]].assign(price=0.0).to_csv(root / "sample_submission.csv", index=False)
+    manifest = discover_dataset(root, metric_id="mae")
+
+    train, predict, categorical = _prepare_lightgbm_features(
+        prices.loc[~later, ["symbol", "date"]], prices.loc[later, ["symbol", "date"]]
+    )
+    splits = materialize_trusted_splits(manifest, root, tmp_path / "inputs", tmp_path / "labels")
+
+    assert categorical == ["symbol"]
+    assert list(train.columns) == [
+        "symbol",
+        "date__elapsed_days",
+        "date__year",
+        "date__month",
+        "date__weekday",
+    ]
+    # Microsoft's first price is dated ``Jan 1 2000``, a Saturday 10,957 days after 1970.
+    assert train.iloc[0].tolist()[1:] == [10957.0, 2000.0, 1.0, 5.0]
+    assert predict["date__year"].min() == 2008.0
+    assert splits.ordered_by == "date"
+    fitted = pd.read_csv(Path(splits.validation.candidate_input_root) / "train.csv")
+    validation = pd.read_csv(Path(splits.validation.candidate_input_root) / "predict.csv")
+    assert fitted["date"].str[-4:].max() < validation["date"].str[-4:].min()
 
 
 @pytest.mark.parametrize(("first_year", "ordered"), [(2012, True), (2013, False)])

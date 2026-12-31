@@ -198,6 +198,8 @@ class _CompetitionPayload(BaseModel):
     url: str | None = None
     is_kernels_submissions_only: bool = False
     submissions_disabled: bool = False
+    user_has_entered: bool = False
+    """Whether the account has joined the competition, which is when it accepts the rules."""
 
     @property
     def accepts_file_submissions(self) -> bool:
@@ -975,6 +977,7 @@ def _parse_competition(payload: _CompetitionPayload) -> Competition:
         tags=tags,
         url=payload.url,
         accepts_file_submissions=payload.accepts_file_submissions,
+        user_has_entered=payload.user_has_entered,
     )
 
 

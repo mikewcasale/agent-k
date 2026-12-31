@@ -132,6 +132,10 @@ class Competition(BaseModel):
         default=True,
         description="Whether a prediction file can be uploaded, as opposed to a notebook",
     )
+    user_has_entered: bool = Field(
+        default=False,
+        description="Whether the platform reports that the account has joined the competition",
+    )
 
     @computed_field  # type: ignore[prop-decorator]
     @property

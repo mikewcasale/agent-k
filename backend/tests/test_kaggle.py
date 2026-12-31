@@ -183,6 +183,11 @@ def test_listing_payloads_accept_camel_and_snake_case_fields() -> None:
     )
 
     assert camel == snake and camel.max_team_size == 3
+    # Kaggle omits the flag for a competition the account has not joined.
+    assert not _parse_competition(camel).user_has_entered
+    for name in ("userHasEntered", "user_has_entered"):
+        joined = _CompetitionPayload.model_validate({**camel.model_dump(), name: True})
+        assert _parse_competition(joined).user_has_entered
     assert submission.has_public_score and submission.public_score == 0.91
 
 

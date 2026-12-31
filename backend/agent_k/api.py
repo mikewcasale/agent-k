@@ -30,6 +30,7 @@ from pydantic.alias_generators import to_camel
 from .events import AgentKEvent, ModelFamily, ModelSize, WorkerEvent, parse_last_event_id
 from .exceptions import AuthenticationError, CompetitionNotFoundError, RateLimitError
 from .intent import MissionCriteriaInput, parse_mission_intent
+from .models import EvolutionModelSpec
 from .version import __version__
 
 __all__ = (
@@ -203,7 +204,7 @@ class MissionStartRequest(_WireModel):
 
     schema_version: str = "1.0.0"
     criteria: MissionCriteriaInput
-    evolution_models: list[str] | None = None
+    evolution_models: list[EvolutionModelSpec] | None = None
     user_prompt: str | None = Field(default=None, max_length=20_000)
     competition_id: str | None = Field(default=None, min_length=1, max_length=200)
     competition_url: str | None = Field(default=None, min_length=10, max_length=2_000)

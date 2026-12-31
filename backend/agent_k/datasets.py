@@ -68,6 +68,10 @@ _LISTED_ROWS_NAME: Final[str] = "prediction_rows.csv"
 """Prediction table written for a competition that lists its prediction rows only
 in the sample submission."""
 
+_JOINED_ROWS_NAME: Final[str] = "training_rows.csv"
+"""Training table written for a competition that ships its training targets in a
+table of their own, apart from the training features."""
+
 _IMAGE_COLUMN_NAMES: Final[tuple[str, ...]] = ("image", "image_file", "image_path")
 """Names tried, in order, for the image column added to tables that hold none."""
 
@@ -368,8 +372,8 @@ def discover_dataset(root: Path, *, metric_id: str | None = None) -> DatasetMani
         )
     notes = (
         *notes,
-        *_identifier_notes(
-            id_columns[0], predict_path, image_identifier_suffix, identifier_feature
+        *_layout_notes(
+            id_columns[0], train_path, predict_path, image_identifier_suffix, identifier_feature
         ),
     )
     if counters:
@@ -652,6 +656,10 @@ def _load_role_tables(
     to predict only in its sample submission, as image competitions do when
     each row is one image. The prediction table is then written from the
     sample's identifier column, beside the sample.
+
+    A competition can ship its training targets in a table of their own, such
+    as ``train_labels.csv`` beside ``train_features.csv``. The training table
+    is then written from the two, beside the features.
     """
     sample_path = _best_named_path(paths, _SAMPLE_NAMES)
     train_path = _best_named_path(paths, _TRAIN_NAMES)
@@ -660,7 +668,9 @@ def _load_role_tables(
         roles = dict.fromkeys(
             path for path in (train_path, predict_path, sample_path) if path is not None
         )
-        return {path: read_table(path) for path in roles}, train_path, predict_path, sample_path
+        frames = {path: read_table(path) for path in roles}
+        joined = _join_training_targets(paths, frames, train_path, predict_path, sample_path)
+        return frames, joined or train_path, predict_path, sample_path
 
     frames = {path: read_table(path) for path in paths}
     eligible = [path for path in frames if path != sample_path]
@@ -685,6 +695,98 @@ def _load_role_tables(
         key=lambda item: (item[1], -item[0], len(frames[item[2]])),
     )
     return frames, train_path, predict_path, sample_path
+
+
+def _join_training_targets(
+    paths: list[Path],
+    frames: dict[Path, pd.DataFrame],
+    train_path: Path,
+    predict_path: Path,
+    sample_path: Path | None,
+) -> Path | None:
+    """Write the training table of a competition that ships its targets apart from its features.
+
+    Args:
+        paths: Every table file found beneath the dataset root.
+        frames: The tables that were read, by path; those read here and the
+            written table are added.
+        train_path: Training table chosen by its file name.
+        predict_path: Prediction table chosen by its file name.
+        sample_path: Sample submission, when the competition ships one.
+
+    Returns:
+        The written training table, or nothing when the competition ships its
+        targets in the table that holds its training features.
+
+    Raises:
+        ValueError: A file named like the written table already holds other rows.
+
+    The layout is accepted only when nothing else can be meant. The table
+    chosen by its name must be unusable alone: it holds no column the
+    prediction table lacks, or at most one column of the prediction table.
+    Among the tables whose file names state the training role, one holds the features:
+    the one with the most columns of the prediction table, at least two, and
+    no column of its own. Exactly one other holds the targets: every output
+    column of the sample submission, or with no sample a column the
+    prediction table lacks, beside one or more columns of the features table
+    that give each of its rows a distinct value. Those shared columns are
+    compared as text, and each training row is given the targets of the row
+    they match. A training row that matches none has no target and is left
+    out of training like any other unlabeled row.
+    """
+    predicted = [str(column) for column in frames[predict_path].columns]
+
+    def shared(path: Path) -> int:
+        return sum(str(column) in predicted for column in frames[path].columns)
+
+    if 2 <= shared(train_path) < frames[train_path].shape[1]:
+        return None
+    # A table this function wrote on an earlier discovery is written again, not read.
+    named = [
+        path
+        for path in paths
+        if path not in {predict_path, sample_path}
+        and path.name != _JOINED_ROWS_NAME
+        and _states_role(path, _TRAIN_NAMES) is not None
+    ]
+    if len(named) < 2:
+        return None
+    for path in named:
+        if path not in frames:
+            frames[path] = read_table(path)
+    features_path = max(named, key=lambda path: (shared(path), -len(path.parts), str(path)))
+    features = frames[features_path]
+    if shared(features_path) < 2 or shared(features_path) != features.shape[1]:
+        return None
+    outputs: list[str] = []
+    if sample_path is not None:
+        outputs = [str(column) for column in frames[sample_path] if str(column) not in predicted]
+    labeled: list[tuple[Path, list[str], list[str]]] = []
+    for path in named:
+        if path == features_path:
+            continue
+        columns = [str(column) for column in frames[path].columns]
+        keys = [column for column in columns if column in features.columns]
+        targets = outputs or [column for column in columns if column not in predicted]
+        if keys and targets and set(targets) <= set(columns) and not set(targets) & set(keys):
+            labeled.append((path, keys, targets))
+    if len(labeled) != 1:
+        return None
+    labels_path, keys, targets = labeled[0]
+    labels = read_table(labels_path, text_columns=keys, class_columns=targets)
+    labels = labels.loc[:, [*keys, *targets]]
+    if labels[keys].isna().any(axis=None) or labels.duplicated(subset=keys).any():
+        return None
+    rows = read_table(features_path, text_columns=keys).merge(labels, on=keys, how="left")
+    path = features_path.with_name(_JOINED_ROWS_NAME)
+    temporary = path.with_name(f".{path.name}.tmp")
+    rows.to_csv(temporary, index=False)
+    if path.exists() and file_sha256(path) != file_sha256(temporary):
+        temporary.unlink()
+        raise ValueError(f"{path.name} already exists and is not the joined training table")
+    temporary.replace(path)
+    frames[path] = read_table(path)
+    return path
 
 
 def _list_sample_rows(
@@ -744,14 +846,21 @@ def _best_named_path(paths: list[Path], names: tuple[str, ...]) -> Path | None:
     name the same role. The stem excludes the format and compression suffixes,
     so ``train.csv.gz`` names the training role as ``train.csv`` does.
     """
-    ranked: list[tuple[int, int, Path]] = []
-    for path in paths:
-        stem = _WORD_START.sub("_", _table_stem(path)).lower().replace("-", "_")
-        for position, name in enumerate(names):
-            if stem == name or stem.startswith(f"{name}_") or stem.endswith(f"_{name}"):
-                ranked.append((position, len(path.parts), path))
-                break
+    ranked = [
+        (position, len(path.parts), path)
+        for path in paths
+        if (position := _states_role(path, names)) is not None
+    ]
     return min(ranked)[2] if ranked else None
+
+
+def _states_role(path: Path, names: tuple[str, ...]) -> int | None:
+    """Return the position of the first role name a table's file name states, or nothing."""
+    stem = _WORD_START.sub("_", _table_stem(path)).lower().replace("-", "_")
+    for position, name in enumerate(names):
+        if stem == name or stem.startswith(f"{name}_") or stem.endswith(f"_{name}"):
+            return position
+    return None
 
 
 def _table_stem(path: Path) -> str:
@@ -945,16 +1054,23 @@ def _counts_rows(column: str, train: pd.DataFrame, predict: pd.DataFrame) -> boo
     return True
 
 
-def _identifier_notes(
+def _layout_notes(
     identifier: str,
+    train_path: Path,
     predict_path: Path,
     image_identifier_suffix: str | None,
     identifier_feature: str | None,
 ) -> tuple[str, ...]:
-    """Describe what discovery derived from the identifier beyond naming the rows."""
+    """Describe the tables discovery wrote and what it derived from the identifier."""
     notes: tuple[str, ...] = ()
+    if train_path.name == _JOINED_ROWS_NAME:
+        notes = (
+            "the competition ships its training targets in a table of their own, so each "
+            "training row was given the targets of the row it matches there",
+        )
     if predict_path.name == _LISTED_ROWS_NAME:
         notes = (
+            *notes,
             "the competition ships no prediction table, so the rows to predict are those "
             "its sample submission lists",
         )

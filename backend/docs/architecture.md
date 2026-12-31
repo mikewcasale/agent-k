@@ -35,26 +35,28 @@ Pydantic Graph defined in `agent_k.lycurgus`:
    is filled under its own spelling. Classes the training file writes as `0.0` and `1.0` are
    submitted as `0` and `1` when the sample submission holds whole numbers. A class the training
    file spells `None`, as a table writes "no damage", is read as that class and not as a missing
-   target; `NA` and an empty field are still missing. An image competition
-   need not list its image files in a column: when each image is named after its row's identifier,
-   as `0a1b` names `train/0a1b.png`, the images are found by that name. When the competition ships
-   no prediction table, the rows to predict are those its sample submission lists, and a table of
-   their identifiers is written beside it as `prediction_rows.csv`. When a tabular competition
-   identifies each row by a date or time, candidates also read that moment as a feature, so its
-   month, weekday, and hour can be learned from. The trusted splits are drawn at random, except
-   when every prediction row comes after every training row in a date or time feature. The
-   competition then scores a forecast, so the acceptance holdout is the latest training rows, the
-   validation holdout is the rows before them, and each candidate is fitted on the rows earlier
-   than its holdout. Rows sharing a moment stay on one side of a cut. The search and the research
-   agent are told that candidates are scored on later rows. The training rows are profiled, and
-   the profile's guidance names the controls of the engine that will run: LightGBM's for a tabular
-   task, the text engines' for a text task, and ResNet18's for a vision task. The
-   research agent can read the pages the host wrote for the competition, such as its evaluation and
-   data description, as bounded plain text. A research tool whose service is unavailable twice in
-   one run is withdrawn for the rest of it, so the agent reports with what it has instead of
-   spending its tool calls on a service that is down. The agent is advisory: when its provider or
-   tools fail, the mission continues with guidance derived from the training profile and records
-   why.
+   target; `NA` and an empty field are still missing. An image competition need not list its image
+   files in a column: when each image is named after its row's identifier, as `0a1b` names
+   `train/0a1b.png`, the images are found by that name. When the competition ships no prediction
+   table, the rows to predict are those its sample submission lists, and a table of their
+   identifiers is written beside it as `prediction_rows.csv`. When the competition ships its
+   training targets in a table of their own, such as `train_labels.csv` beside `train_features.csv`,
+   each training row is given the targets of the row it matches there, and the joined table is
+   written beside the features as `training_rows.csv`. When a tabular competition identifies each
+   row by a date or time, candidates also read that moment as a feature, so its month, weekday, and
+   hour can be learned from. The trusted splits are drawn at random, except when every prediction
+   row comes after every training row in a date or time feature. The competition then scores a
+   forecast, so the acceptance holdout is the latest training rows, the validation holdout is the
+   rows before them, and each candidate is fitted on the rows earlier than its holdout. Rows sharing
+   a moment stay on one side of a cut. The search and the research agent are told that candidates
+   are scored on later rows. The training rows are profiled, and the profile's guidance names the
+   controls of the engine that will run: LightGBM's for a tabular task, the text engines' for a text
+   task, and ResNet18's for a vision task. The research agent can read the pages the host wrote for
+   the competition, such as its evaluation and data description, as bounded plain text. A research
+   tool whose service is unavailable twice in one run is withdrawn for the rest of it, so the agent
+   reports with what it has instead of spending its tool calls on a service that is down. The agent
+   is advisory: when its provider or tools fail, the mission continues with guidance derived from
+   the training profile and records why.
 3. Prototype evaluates a generic baseline, preferring LightGBM for tabular problems. A
    fold-averaged, early-stopped LightGBM is measured on the same validation rows when the baseline's
    duration shows it fits the budget, and evolution starts from whichever scores better. That

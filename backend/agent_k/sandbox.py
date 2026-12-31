@@ -417,7 +417,8 @@ def _validate_rootless_docker_info(output: str) -> None:
     if missing:
         names = ", ".join(missing)
         raise SandboxError(
-            f"rootless Docker lacks delegated cgroup controllers required by sandbox limits: {names}"
+            "rootless Docker lacks delegated cgroup controllers required by sandbox limits: "
+            f"{names}"
         )
 
 

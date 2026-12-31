@@ -1,6 +1,10 @@
-"""Real PostgreSQL contract tests for runtime leases and durable resume."""
+"""Real PostgreSQL contract tests for runtime leases and durable resume.
 
-from __future__ import annotations
+(c) Mike Casale 2026.
+Licensed under the MIT License.
+"""
+
+from __future__ import annotations as _annotations
 
 import asyncio
 import hashlib
@@ -30,6 +34,8 @@ from agent_k.stores import (
     PostgresRuntimeStore,
     WorkerEvent,
 )
+
+__all__ = ()
 
 pytestmark = pytest.mark.skipif(
     "AGENT_K_TEST_DATABASE_URL" not in os.environ,

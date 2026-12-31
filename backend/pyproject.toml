@@ -79,6 +79,7 @@ extend-select = [
     "D",        # pydocstyle
     "TID251",   # banned imports
     "PLW1514",  # unspecified encoding
+    "E501",     # line too long
 ]
 flake8-quotes = { inline-quotes = "double", multiline-quotes = "double" }
 mccabe = { max-complexity = 15 }

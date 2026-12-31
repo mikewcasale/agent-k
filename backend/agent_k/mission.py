@@ -1182,7 +1182,8 @@ class MissionContext:
                 {
                     "taskId": "legacy-validation",
                     "error": str(exc),
-                    "message": "Legacy program did not pass the current prediction contract; using the validated baseline",
+                    "message": "Legacy program did not pass the current prediction contract; "
+                    "using the validated baseline",
                 },
             )
         else:
@@ -1907,7 +1908,8 @@ async def _restore_legacy(context: MissionContext, migration: dict[str, Any]) ->
     findings = legacy.get("research_findings")
     if isinstance(findings, dict) and findings.get("strategy_recommendations"):
         state.research = ResearchReport(
-            summary="Imported research recommendations; measurements are revalidated independently.",
+            summary="Imported research recommendations; measurements are revalidated "
+            "independently.",
             recommendations=tuple(findings["strategy_recommendations"]),
         )
     code = legacy.get("prototype_code")

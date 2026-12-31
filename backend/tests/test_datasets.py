@@ -681,3 +681,115 @@ def test_a_date_is_read_with_its_month_as_a_number_or_a_name(written: str) -> No
 )
 def test_text_that_only_resembles_a_date_stays_text(written: str) -> None:
     assert parse_timestamps(pd.Series([written, written])) is None
+
+
+def _write_separate_targets(
+    root: Path,
+    frame: pd.DataFrame,
+    targets: list[str],
+    names: tuple[str, str, str] = ("train_features.csv", "train_labels.csv", "test_features.csv"),
+) -> pd.DataFrame:
+    """Lay a table out with its training targets in a file of their own; return those rows."""
+    root.mkdir()
+    data = frame.copy()
+    data.insert(0, "sample", [f"{index:05d}" for index in range(len(data))])
+    split = int(len(data) * 0.8)
+    training, later = data.iloc[:split], data.iloc[split:]
+    features, labels, predict = names
+    training.drop(columns=targets).to_csv(root / features, index=False)
+    # The targets list the training rows in another order than the features do.
+    training[["sample", *targets]].sample(frac=1.0, random_state=5).to_csv(
+        root / labels, index=False
+    )
+    later.drop(columns=targets).to_csv(root / predict, index=False)
+    later[["sample", *targets]].to_csv(root / "sample_submission.csv", index=False)
+    return training
+
+
+@pytest.mark.parametrize(
+    "names",
+    [
+        ("train_features.csv", "train_labels.csv", "test_features.csv"),
+        # Here the name of the targets sorts before the name of the features.
+        ("train_values.csv", "train_labels.csv", "test_values.csv"),
+        ("training_set_values.csv", "training_set_labels.csv", "test_set_values.csv"),
+    ],
+)
+def test_training_targets_in_a_table_of_their_own_are_joined_to_their_rows(
+    tmp_path: Path, names: tuple[str, str, str]
+) -> None:
+    root = tmp_path / "competition"
+    cancer = load_breast_cancer(as_frame=True).frame
+    training = _write_separate_targets(root, cancer, ["target"], names)
+
+    manifest = discover_dataset(root, metric_id="auc")
+    bundle = load_dataset(manifest, root)
+
+    assert manifest.train.path == "training_rows.csv"
+    assert manifest.predict.path == names[2]
+    assert manifest.id_columns == ("sample",) and manifest.target_columns == ("target",)
+    assert len(manifest.feature_columns) == cancer.shape[1] - 1
+    assert manifest.class_labels == ("0", "1")
+    assert manifest.discovery_notes[-1] == (
+        "the competition ships its training targets in a table of their own, so each "
+        "training row was given the targets of the row it matches there"
+    )
+    # Each row keeps its own target and its identifier as written, zeros included.
+    assert bundle.train["sample"].tolist() == training["sample"].tolist()
+    assert bundle.train["target"].tolist() == training["target"].tolist()
+    assert bundle.train["mean radius"].tolist() == training["mean radius"].tolist()
+    check_submission_template(manifest, metric_id=MetricId.AUC)
+    # Discovering again, as a resumed mission does, describes the same files.
+    assert discover_dataset(root, metric_id="auc") == manifest
+
+
+def test_only_the_scored_targets_are_joined_and_unmatched_rows_stay_unlabeled(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "competition"
+    wine = load_wine(as_frame=True).frame
+    indicators = wine.drop(columns="target").assign(
+        first=(wine["target"] == 0).astype(int), second=(wine["target"] == 1).astype(int)
+    )
+    indicators = indicators.sample(frac=1.0, random_state=11).reset_index(drop=True)
+    training = _write_separate_targets(root, indicators, ["first", "second"])
+    labels = pd.read_csv(root / "train_labels.csv", dtype={"sample": str})
+    # A second table of targets the sample submission does not ask for, and three
+    # training rows the scored targets leave out.
+    labels[["sample"]].assign(third=1).to_csv(root / "train_labels_unscored.csv", index=False)
+    labels.iloc[3:].to_csv(root / "train_labels.csv", index=False)
+
+    manifest = discover_dataset(root, metric_id="auc")
+    bundle = load_dataset(manifest, root)
+
+    assert manifest.train.path == "training_rows.csv"
+    assert manifest.target_columns == ("first", "second")
+    assert "third" not in manifest.train.columns
+    assert bundle.unlabeled_rows == 3 and len(bundle.train) == len(training) - 3
+    assert "3 training rows lack a target and are unused" in manifest.discovery_notes
+    expected = training.set_index("sample").loc[bundle.train["sample"], "first"]
+    assert bundle.train["first"].tolist() == expected.tolist()
+
+
+def test_a_training_table_that_holds_its_targets_is_not_joined_to_another(tmp_path: Path) -> None:
+    root = tmp_path / "competition"
+    wine = load_wine(as_frame=True).frame
+    _write_competition(root, wine, "target")
+    # More rows of the same features, without a target, in a file also named for training.
+    extra = pd.read_csv(root / "test.csv").assign(row_id=lambda rows: "extra-" + rows["row_id"])
+    extra.to_csv(root / "train_extra.csv", index=False)
+
+    manifest = discover_dataset(root, metric_id="accuracy")
+
+    assert manifest.train.path == "train.csv"
+    assert not (root / "training_rows.csv").exists()
+
+
+def test_targets_that_two_tables_hold_are_not_joined(tmp_path: Path) -> None:
+    root = tmp_path / "competition"
+    _write_separate_targets(root, load_breast_cancer(as_frame=True).frame, ["target"])
+    shutil.copy(root / "train_labels.csv", root / "train_labels_corrected.csv")
+
+    with pytest.raises(ValueError, match="no target column absent from prediction data"):
+        discover_dataset(root, metric_id="auc")
+    assert not (root / "training_rows.csv").exists()

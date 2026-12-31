@@ -9,10 +9,10 @@ export type EvolutionModelOption = {
 
 export const evolutionModels: EvolutionModelOption[] = [
   {
-    id: "anthropic:claude-sonnet-4-5",
+    id: "openrouter:anthropic/claude-sonnet-4.5",
     label: "Claude Sonnet 4.5",
     description: "High-accuracy generalist for complex strategy.",
-    provider: "Anthropic",
+    provider: "OpenRouter",
     icon: "sparkles",
   },
   {

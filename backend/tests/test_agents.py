@@ -7,6 +7,7 @@ Licensed under the MIT License.
 from __future__ import annotations as _annotations
 
 import asyncio
+import re
 import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -16,7 +17,7 @@ import httpx
 import numpy as np
 import pandas as pd
 import pytest
-from pydantic import JsonValue, SecretStr
+from pydantic import JsonValue, SecretStr, ValidationError
 from pydantic_ai import (
     Agent,
     ModelMessage,
@@ -34,6 +35,7 @@ from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.toolsets import FunctionToolset
 from sklearn.datasets import load_breast_cancer, load_diabetes, load_wine
 
+from agent_k.api import MissionStartRequest
 from agent_k.config import Settings
 from agent_k.datasets import DataModality, discover_dataset
 from agent_k.evaluator import (
@@ -820,6 +822,26 @@ def test_unreachable_evolution_models_fail_before_the_mission_starts(
         validate_model_specs(("anthropic:claude-sonnet-4-6",))
     with pytest.raises(ValueError, match="At least one"):
         validate_model_specs(())
+
+
+def test_every_evolution_model_the_browser_offers_is_one_the_search_can_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-example")
+    options = Path(__file__).resolve().parents[2] / "frontend" / "lib" / "ai" / "agent-k-models.ts"
+    offered = re.findall(r'^\s+(?:id: )?"((?:[a-z]+):[^"]+)",$', options.read_text("utf-8"), re.M)
+
+    assert len(offered) >= 5 and "devstral:local" in offered
+    criteria = MissionCriteria.model_validate({"evolutionModels": offered})
+    validate_model_specs(criteria.evolution_models)
+    # A provider the search has no endpoint for is refused when the mission is requested.
+    for spec in ("anthropic:claude-sonnet-4-5", "openrouter:", "gpt-5.2", "openai: gpt-5.2"):
+        with pytest.raises(ValidationError):
+            MissionCriteria.model_validate({"evolutionModels": [spec]})
+        with pytest.raises(ValidationError):
+            MissionStartRequest.model_validate({"criteria": {}, "evolutionModels": [spec]})
+    started = MissionStartRequest.model_validate({"criteria": {}, "evolution_models": offered})
+    assert started.evolution_models == offered
 
 
 def test_search_budget_reserves_the_end_of_the_phase_for_revalidation() -> None:

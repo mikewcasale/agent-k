@@ -29,6 +29,12 @@ during rotation and checks issuer, audience, clock skew, and maximum lifetime.
 
 Kaggle routes return `503` when credentials are not configured; they never invent competitions.
 
+`POST /api/mission/start` accepts `evolutionModels`, the models the evolution search mutates with.
+Each is a provider, a colon, and a model name. The search calls an OpenAI-compatible chat endpoint,
+so the provider is `openrouter`, `openai`, or `devstral`; a model of another provider is named
+through OpenRouter, as in `openrouter:anthropic/claude-sonnet-4.5`. Any other value is rejected
+with `422` when the mission is requested.
+
 A chat message that links to a Kaggle competition, as `kaggle.com/competitions/<slug>` or
 `kaggle.com/c/<slug>`, enqueues the mission for that competition. A number it states outside a
 criteria limit enqueues the mission at the limit.

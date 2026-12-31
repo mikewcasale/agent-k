@@ -8,9 +8,17 @@ from __future__ import annotations as _annotations
 
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Final, Literal, Self
+from typing import Annotated, Final, Literal, Self
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, computed_field, model_validator
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    computed_field,
+    model_validator,
+)
 from pydantic.alias_generators import to_camel
 
 from .config import MAX_MISSION_EVOLUTION_ROUNDS
@@ -21,6 +29,7 @@ __all__ = (
     "CompetitionPage",
     "CompetitionType",
     "EvaluationMetric",
+    "EvolutionModelSpec",
     "LeaderboardEntry",
     "MissionCriteria",
     "SubjectDomain",
@@ -29,6 +38,18 @@ __all__ = (
 
 
 SCHEMA_VERSION: Final[str] = "1.0.0"
+
+EvolutionModelSpec = Annotated[
+    str, StringConstraints(pattern=r"^(?:devstral|openai|openrouter):\S+$", max_length=300)
+]
+"""Model the evolution search mutates with: a provider, a colon, and a model name.
+
+The search calls an OpenAI-compatible chat endpoint, so the provider is one
+that serves one: ``openrouter``, ``openai``, or ``devstral``. Another
+provider's model is reached through OpenRouter, as in
+``openrouter:anthropic/claude-sonnet-4.5``. A plain alias keeps the pattern
+inline in the request schema, where a violation is reported to the caller.
+"""
 
 
 class CompetitionType(StrEnum):
@@ -227,7 +248,7 @@ class MissionCriteria(BaseModel):
     target_leaderboard_percentile: float = Field(
         default=0.10, ge=0.0, le=1.0, description="Target top N percentile on leaderboard"
     )
-    evolution_models: tuple[str, ...] = Field(
+    evolution_models: tuple[EvolutionModelSpec, ...] = Field(
         default_factory=tuple, description="Ordered model specs to rotate during evolution"
     )
     enable_kumo: bool = True

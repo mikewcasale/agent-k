@@ -335,7 +335,7 @@ class MissionContext:
                     "taskId": "discovery-score",
                     "error": reason,
                     "message": "Discovery agent failed; selected "
-                    f"{state.competition.id} by time remaining and prize pool",
+                    f"{state.competition.id} by entry, time remaining, and prize pool",
                 },
             )
             return
@@ -1732,12 +1732,22 @@ def rank_candidates(candidates: Sequence[Competition]) -> list[Competition]:
         candidates: Competitions that already satisfy the mission's hard constraints.
 
     Returns:
-        Candidates with the most time remaining first, then the largest prize
-        pool, then identifier order, using only observed metadata.
+        Candidates the account has joined first, then the most time remaining,
+        then the largest prize pool, then identifier order, using only observed
+        metadata.
+
+    The data of a competition the account has not joined cannot be downloaded
+    until its rules are accepted on Kaggle by hand, so a mission that selects
+    one stops in research.
     """
     return sorted(
         candidates,
-        key=lambda item: (-item.days_remaining, -(item.prize_pool or 0), item.id),
+        key=lambda item: (
+            not item.user_has_entered,
+            -item.days_remaining,
+            -(item.prize_pool or 0),
+            item.id,
+        ),
     )
 
 

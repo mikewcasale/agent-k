@@ -36,6 +36,9 @@ LOBBYIST_SYSTEM_PROMPT = """Discover real, active competitions using the search 
 Respect the supplied mission criteria. Select only competition IDs returned by the
 tool. Explain the choice using observed metadata. Subject tags do not establish
 support for an ML task; dataset discovery later verifies the problem type.
+The account has already joined a competition whose `entered` is true, so its
+data can be downloaded. Any other needs its rules accepted on Kaggle by hand
+before a mission can read its data, so prefer an entered competition that fits.
 Never invent competitions, scores, accepted rules, or download permissions.
 """
 
@@ -71,6 +74,8 @@ class CompetitionSummary(BaseModel):
     days_remaining: int
     prize_pool: int | None
     max_team_size: int
+    entered: bool
+    """Whether Kaggle reports that the account has joined the competition."""
     tags: tuple[str, ...]
     description: str | None
 
@@ -168,6 +173,7 @@ def _summarize(competition: Competition) -> CompetitionSummary:
         days_remaining=competition.days_remaining,
         prize_pool=competition.prize_pool,
         max_team_size=competition.max_team_size,
+        entered=competition.user_has_entered,
         tags=tuple(sorted(competition.tags)),
         description=description,
     )

@@ -75,6 +75,7 @@ from agent_k.exceptions import RateLimitError
 from agent_k.hints import describe_features, profile_training_data, summarize_profile
 from agent_k.kaggle import KaggleAdapter, KaggleSettings
 from agent_k.lobbyist import (
+    LOBBYIST_SYSTEM_PROMPT,
     CompetitionSummary,
     DiscoveryResult,
     LobbyistDeps,
@@ -172,7 +173,9 @@ def test_agent_run_budgets_are_validated_settings(monkeypatch: pytest.MonkeyPatc
         Settings(_env_file=None, agent_run_timeout_seconds=5)  # type: ignore[call-arg]
 
 
-def _competition(slug: str, *, days: int, prize: int | None = None) -> Competition:
+def _competition(
+    slug: str, *, days: int, prize: int | None = None, entered: bool = False
+) -> Competition:
     return Competition(
         id=slug,
         title=slug,
@@ -180,6 +183,7 @@ def _competition(slug: str, *, days: int, prize: int | None = None) -> Competiti
         metric=EvaluationMetric.AUC,
         deadline=datetime.now(UTC) + timedelta(days=days, hours=1),
         prize_pool=prize,
+        user_has_entered=entered,
     )
 
 
@@ -238,6 +242,21 @@ def test_candidates_rank_by_time_remaining_then_prize_then_identifier() -> None:
     )
 
     assert [item.id for item in ranked] == ["long-rich", "long-a", "long-b", "short"]
+
+
+def test_a_competition_the_account_has_joined_ranks_ahead_of_any_it_has_not() -> None:
+    ranked = rank_candidates(
+        [
+            _competition("long-rich", days=40, prize=25_000),
+            _competition("joined-short", days=10, entered=True),
+            _competition("joined-long", days=20, entered=True),
+        ]
+    )
+
+    # Only a joined competition's data can be downloaded without accepting rules by hand.
+    assert [item.id for item in ranked] == ["joined-long", "joined-short", "long-rich"]
+    assert [_summarize(item).entered for item in ranked] == [True, True, False]
+    assert "prefer an entered competition" in LOBBYIST_SYSTEM_PROMPT
 
 
 def test_toolsets_carry_the_retry_budget_their_agents_declare() -> None:

@@ -16,7 +16,7 @@ from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from importlib.resources import files
 from pathlib import Path, PurePosixPath
-from typing import Any, Literal, Self
+from typing import Any, Final, Literal, Self
 
 from pydantic import (
     AwareDatetime,
@@ -414,6 +414,12 @@ class JobFailure(WireModel):
     retryable: bool
     category: str | None = Field(default=None, max_length=100)
     details: dict[str, Any] | None = None
+
+
+_SOURCE_MISMATCH: Final[JobFailure] = JobFailure(
+    code="source_mismatch", message="Uploaded source metadata did not match", retryable=False
+)
+"""Failure recorded for a legacy upload whose digest or size is not the one it declared."""
 
 
 class JobFailureRequest(WireModel):
@@ -1678,7 +1684,21 @@ class PostgresRuntimeStore:
         sha256: str,
         size_bytes: int,
     ) -> MigrationRecord:
-        """Queue a verified legacy upload exactly once."""
+        """Queue a verified legacy upload exactly once.
+
+        Args:
+            migration_id: Upload record the worker created.
+            worker_id: Worker that owns the record.
+            sha256: Digest of the bytes the worker uploaded.
+            size_bytes: Size of the bytes the worker uploaded.
+
+        Returns:
+            The record, queued when the digest and size are the ones it declared
+            and failed with ``source_mismatch`` otherwise.
+
+        Raises:
+            KeyError: The worker has no record by that identifier awaiting an upload.
+        """
         pool = self._require_pool()
         async with pool.connection() as connection:
             row = await (
@@ -1691,7 +1711,7 @@ class PostgresRuntimeStore:
                         END,
                         error = CASE
                             WHEN source_sha256 = %s AND size_bytes = %s THEN NULL
-                            ELSE '{"code":"source_mismatch","message":"Uploaded source metadata did not match","retryable":false}'::jsonb
+                            ELSE %s::jsonb
                         END,
                         queued_at = CASE
                             WHEN source_sha256 = %s AND size_bytes = %s THEN NOW()
@@ -1706,6 +1726,7 @@ class PostgresRuntimeStore:
                         size_bytes,
                         sha256,
                         size_bytes,
+                        _SOURCE_MISMATCH.model_dump_json(exclude_none=True),
                         sha256,
                         size_bytes,
                         migration_id,

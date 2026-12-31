@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import os
 import uuid
 from datetime import UTC, datetime
@@ -21,6 +22,9 @@ from agent_k.stores import (
     JobFailureRequest,
     JobWorkspace,
     LeaseFenceError,
+    MigrationCreateRequest,
+    MigrationSource,
+    MigrationSourceKind,
     MissionRunResult,
     MissionSnapshot,
     PostgresRuntimeStore,
@@ -231,3 +235,46 @@ async def test_terminal_failure_is_appended_atomically(
     assert [event.type for event in events] == ["error-occurred", "mission-complete"]
     assert isinstance(events[-1].data, dict)
     assert events[-1].data["success"] is False
+
+
+@pytest.mark.parametrize("uploaded_bytes", [0, 1])
+async def test_a_legacy_upload_is_queued_only_when_it_is_the_source_it_declared(
+    runtime_store: PostgresRuntimeStore, uploaded_bytes: int
+) -> None:
+    migration_id = uuid.uuid4()
+    worker_id = f"worker-{migration_id}"
+    declared = hashlib.sha256(migration_id.bytes).hexdigest()
+    await runtime_store.create_migration_record(
+        MigrationCreateRequest(
+            worker_id=worker_id,
+            idempotency_key=f"migration:{migration_id}",
+            source=MigrationSource(
+                kind=MigrationSourceKind.MISSION_STATE,
+                schema_version="1.0.0",
+                sha256=declared,
+                size_bytes=1,
+            ),
+            content_type="application/json",
+        ),
+        migration_id=migration_id,
+        bucket="legacy-sources",
+        object_key=f"migrations/mission-state/{declared}/{migration_id}.json",
+    )
+
+    record = await runtime_store.complete_migration_upload(
+        migration_id, worker_id, declared, uploaded_bytes
+    )
+
+    assert record.migration_id == migration_id
+    if uploaded_bytes == 1:
+        assert record.status == "queued" and record.error is None
+    else:
+        # An empty object is not the one-byte source the record declared.
+        assert record.status == "failed" and record.error is not None
+        assert record.error.model_dump(exclude_none=True) == {
+            "code": "source_mismatch",
+            "message": "Uploaded source metadata did not match",
+            "retryable": False,
+        }
+    with pytest.raises(KeyError):
+        await runtime_store.complete_migration_upload(migration_id, "another-worker", declared, 1)

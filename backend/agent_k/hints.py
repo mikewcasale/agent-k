@@ -178,6 +178,16 @@ def profile_training_data(
             "engineer_features to derive columns from them, such as flags for frequent "
             "tokens, lengths, and counts of repeated values, and keep what improves validation."
         )
+    written = _number_text([column for column in feature_columns if column in frame], frame)
+    if written:
+        hints.append(
+            "Text columns hold numbers: "
+            + ", ".join(written[:_NAMED_COLUMNS])
+            + (f", and {len(written) - _NAMED_COLUMNS} more" if written[_NAMED_COLUMNS:] else "")
+            + ". LightGBM is given them as numbers, and any other value in them as missing. "
+            "engineer_features receives them as the text the file holds, so convert a "
+            "column before doing arithmetic on it."
+        )
     return DatasetProfile(
         rows=len(frame), columns=columns, recommendations=tuple(hints), targets=targets
     )
@@ -266,12 +276,12 @@ def summarize_profile(profile: DatasetProfile, *, max_columns: int = 60) -> dict
 def _distinct_text(columns: Sequence[str], frame: pd.DataFrame) -> list[str]:
     """Describe text features whose values are mostly distinct across training rows.
 
-    Text the tabular engine expands into calendar parts is omitted, because it
-    never becomes a category.
+    Text the tabular engine expands into calendar parts or reads as numbers is
+    omitted, because it never becomes a category.
     """
     import pandas as pd
 
-    from .datasets import parse_timestamps
+    from .datasets import parse_numbers, parse_timestamps
 
     described: list[str] = []
     for name in columns:
@@ -282,11 +292,25 @@ def _distinct_text(columns: Sequence[str], frame: pd.DataFrame) -> list[str]:
         unique = int(observed.nunique())
         if len(observed) < _DISTINCT_TEXT_ROWS or unique <= _DISTINCT_TEXT_FRACTION * len(observed):
             continue
-        if parse_timestamps(series) is not None:
+        if parse_timestamps(series) is not None or parse_numbers(series) is not None:
             continue
         label = str(name)[:_NAME_CHARACTERS]
         described.append(f"{label!r} ({unique} distinct in {len(observed)} rows)")
     return described
+
+
+def _number_text(columns: Sequence[str], frame: pd.DataFrame) -> list[str]:
+    """Name the text features the tabular engine reads as numbers."""
+    import pandas as pd
+
+    from .datasets import parse_numbers
+
+    return [
+        repr(str(name)[:_NAME_CHARACTERS])
+        for name in columns
+        if (pd.api.types.is_object_dtype(frame[name]) or pd.api.types.is_string_dtype(frame[name]))
+        and parse_numbers(frame[name]) is not None
+    ]
 
 
 def _text_hints(

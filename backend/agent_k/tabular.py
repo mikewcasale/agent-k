@@ -23,7 +23,7 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue
 from sklearn.model_selection import KFold, StratifiedKFold, train_test_split
 
 from .data import DatasetBundle
-from .datasets import TaskKind, file_sha256, parse_timestamps
+from .datasets import TaskKind, file_sha256, parse_numbers, parse_timestamps
 from .evaluator import (
     CandidateEngine,
     CandidateResult,
@@ -326,8 +326,9 @@ def describe_hyperparameters(engine: CandidateEngine) -> str:
         "new (train, predict) frames with identical columns and unchanged row order; "
         "targets holds training labels only, so fit encodings, aggregates, and "
         "out-of-fold target statistics on train. Text columns become LightGBM "
-        "categories and date or timestamp text becomes numeric calendar parts "
-        "unless the function replaces them."
+        "categories, date or timestamp text becomes numeric calendar parts, and text "
+        "that holds numbers, such as '25,649', '$12.50', or a column with a word for "
+        "an unknown value, becomes those numbers, unless the function replaces them."
     )
 
 
@@ -604,7 +605,9 @@ def _prepare_lightgbm_features(
     """Encode candidate-visible features into numeric and categorical LightGBM inputs.
 
     Timestamp columns, including text that consistently parses as dates, become
-    numeric calendar parts a tree can split on. Other text stays categorical.
+    numeric calendar parts a tree can split on. Text that consistently holds
+    numbers, such as ``25,649`` or a column with ``Unknown`` among its values,
+    becomes those numbers. Other text stays categorical.
     """
     training: dict[str, pd.Series] = {}
     prediction: dict[str, pd.Series] = {}
@@ -623,8 +626,11 @@ def _prepare_lightgbm_features(
             or pd.api.types.is_bool_dtype(combined)
         ):
             moments = parse_timestamps(combined)
+            numbers = parse_numbers(combined) if moments is None else None
             if moments is not None:
                 parts = _calendar_parts(moments, name)
+            elif numbers is not None:
+                parts = {name: numbers}
             else:
                 categories = pd.Index(pd.unique(combined.dropna().astype(str)))
                 parts = {name: pd.Series(pd.Categorical(combined.astype("string"), categories))}

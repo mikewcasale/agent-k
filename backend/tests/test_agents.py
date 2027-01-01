@@ -7,6 +7,7 @@ Licensed under the MIT License.
 from __future__ import annotations as _annotations
 
 import asyncio
+import io
 import re
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -128,6 +129,8 @@ from agent_k.scientist import (
     scientist_toolset,
     summarize_pages,
 )
+
+from .test_datasets import COUNTY_LABOR
 
 __all__ = ()
 
@@ -553,6 +556,22 @@ def test_profile_names_text_too_distinct_to_split_as_a_category() -> None:
     # LightGBM guidance belongs to tabular profiles, which are the ones given targets.
     assert any("LightGBM custom gradient" in item for item in unchecked.recommendations)
     assert not any("LightGBM" in item for item in profile_training_data(passengers).recommendations)
+
+
+def test_profile_names_text_that_lightgbm_reads_as_numbers() -> None:
+    counties = pd.read_csv(io.StringIO(COUNTY_LABOR))
+    features = ("county", "labor_force", "employed")
+
+    profile = profile_training_data(
+        counties, target_columns=("unemployment_rate",), feature_columns=features, metric_id="mae"
+    )
+
+    (hint,) = [item for item in profile.recommendations if "hold numbers" in item]
+    assert "'labor_force', 'employed'" in hint and "'county'" not in hint
+    assert "engineer_features receives them as the text" in hint
+    # A county's name is distinct in every row; a number written as text is not a category.
+    (distinct,) = [item for item in profile.recommendations if "mostly distinct" in item]
+    assert "'county'" in distinct and "labor_force" not in distinct
 
 
 def test_profile_report_claims_no_external_evidence() -> None:

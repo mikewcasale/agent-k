@@ -44,7 +44,7 @@ from agent_k.tabular import (
     tuned_decision_supported,
 )
 
-from .test_datasets import BIRD_STRIKES
+from .test_datasets import BIRD_STRIKES, COUNTY_LABOR
 
 __all__ = ()
 
@@ -1872,6 +1872,31 @@ def test_a_class_spelled_none_is_fitted_scored_and_submitted(tmp_path: Path) -> 
     assert written["strike_id"].tolist() == hidden["strike_id"].tolist()
     assert (written["damage"] == "None").sum() >= 10
     assert (written["damage"] == hidden["damage"].to_numpy()).mean() > 0.7
+
+
+def test_numbers_written_as_text_train_as_numbers(tmp_path: Path) -> None:
+    written = pd.read_csv(io.StringIO(COUNTY_LABOR)).rename(columns={"unemployment_rate": "target"})
+    numeric = pd.read_csv(io.StringIO(COUNTY_LABOR), thousands=",").rename(
+        columns={"unemployment_rate": "target"}
+    )
+    features = ["county", "labor_force", "employed"]
+
+    train, predict, categorical = _prepare_lightgbm_features(
+        written.loc[:71, features], written.loc[72:, features]
+    )
+    score, diagnostics, predictions = _score(tmp_path, "written", written, MetricId.MAE, {})
+    _, _, expected = _score(tmp_path, "numeric", numeric, MetricId.MAE, {})
+
+    assert written["labor_force"].dtype == object and numeric["labor_force"].dtype == "int64"
+    assert categorical == ["county"]
+    assert train["labor_force"].tolist()[:2] == [25649.0, 310908.0]
+    # Quitman County, Georgia: its figures hold no comma, and are numbers all the same.
+    assert (train["labor_force"][14], train["employed"][14]) == (801.0, 742.0)
+    assert predict["employed"].tolist()[-1] == 8880.0
+    assert diagnostics["categorical_feature_count"] == 1
+    # The file's own numbers and the same numbers read from text fit the same model.
+    assert predictions["target"].tolist() == expected["target"].tolist()
+    assert score < 3.0
 
 
 def test_a_date_written_without_separators_becomes_calendar_parts() -> None:

@@ -134,8 +134,11 @@ Feature columns are encoded before training. Date and timestamp columns, includi
 consistently parses as dates with a four-digit year, become numeric calendar parts: elapsed days,
 year, month, day, weekday, and hour, omitting any part that never varies. The month may be written
 as a number or as an English name, as in `Jun 12 2015` and `12-Jun-2015`, and a date may be
-written without separators when its time follows, as in `20150612T143000`. Other text columns stay
-LightGBM categories.
+written without separators when its time follows, as in `20150612T143000`. Text that consistently
+holds numbers becomes those numbers: with commas between its thousands, as in `25,649`, with a
+currency symbol or a percent sign, or in a column where a word such as `Unknown` stands for a value
+that is not known, which becomes a missing number. At least 95% of a column's values must be
+numbers. Other text columns stay LightGBM categories.
 
 The seed program also carries an `engineer_features(train, predict, targets)` function that
 evolution may rewrite. It receives copies of the training features, prediction features, and

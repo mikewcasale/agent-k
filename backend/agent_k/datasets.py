@@ -30,6 +30,7 @@ __all__ = (
     "discover_dataset",
     "file_sha256",
     "labeled_rows",
+    "parse_numbers",
     "parse_timestamps",
     "read_table",
     "sample_spelling",
@@ -97,6 +98,25 @@ name beside the day, as in ``Jun 12 2015``, ``June 12, 2015``, and ``12-Jun-2015
 A date written without separators is recognized only with its time after a
 ``T``, as in ``20150612T143000``, because eight digits alone are a number.
 """
+
+_NUMBER_FRACTION: Final[float] = 0.95
+"""Share of a text column's values that must be numbers for it to be read as numbers."""
+
+_NUMBER_SAMPLE_FRACTION: Final[float] = 0.5
+"""Share of a sample of a text column below which the column is not matched in full."""
+
+_NUMBER_PATTERN: Final[str] = (
+    r"\s*[-+]?[$€£¥]?\s*(?:\d{1,3}(?:,\d{3})+(?:\.\d*)?|\d+(?:\.\d*)?|\.\d+)"
+    r"(?:[eE][-+]?\d+)?\s*%?\s*"
+)
+"""A number as text: plain, or with commas between its thousands, a currency
+symbol before it, or a percent sign after it."""
+
+_UNGROUPED_THOUSANDS: Final[str] = r"^[^.\d]*\d{4}"
+"""A written number whose whole part has four digits or more and no comma."""
+
+_NUMBER_DECORATION: Final[str] = r"[$€£¥,%\s]"
+"""Characters of a written number that are not part of its value."""
 
 _ID_NAMES: Final[frozenset[str]] = frozenset(
     {"id", "index", "row_id", "image_id", "text_id", "record_id", "sample_id"}
@@ -489,6 +509,46 @@ def parse_timestamps(series: pd.Series) -> pd.Series | None:
             if moments.notna().sum() >= required:
                 return moments
     return None
+
+
+def parse_numbers(series: pd.Series) -> pd.Series | None:
+    """Read text that consistently holds numbers as numbers; otherwise return nothing.
+
+    Args:
+        series: Text values, which may include missing entries.
+
+    Returns:
+        The values as floating point when at least 95% of them are numbers,
+        with every other value missing, and nothing for any other text.
+
+    A file can write a number in a way type inference leaves as text: with
+    commas between its thousands, as ``25,649``, with a currency symbol or a
+    percent sign, as ``$1,200.50`` and ``45%``, or in a column where a word
+    such as ``Unknown`` or a dash stands for a value that is not known. Read
+    as a category, such a column has about one level for each row, and a model
+    cannot order them.
+
+    A comma is read as separating thousands only when three digits follow each
+    one and no value of four digits or more goes without, so a column of
+    decimal commas, as in ``12,5``, stays text.
+    """
+    observed = series.dropna().astype(str)
+    if observed.empty:
+        return None
+    sample = observed.iloc[:: max(1, len(observed) // _TIMESTAMP_SAMPLE)]
+    if sample.str.fullmatch(_NUMBER_PATTERN).mean() < _NUMBER_SAMPLE_FRACTION:
+        # Ordinary text is told apart from a sample, without matching every value.
+        return None
+    written = observed.str.fullmatch(_NUMBER_PATTERN)
+    if written.sum() < _NUMBER_FRACTION * len(observed):
+        return None
+    numbers = observed[written]
+    grouped = numbers.str.contains(",", regex=False)
+    if grouped.any() and numbers[~grouped].str.contains(_UNGROUPED_THOUSANDS).any():
+        return None
+    text = series.astype("string").str.replace(_NUMBER_DECORATION, "", regex=True)
+    parsed = pd.to_numeric(text, errors="coerce").astype("float64")
+    return parsed.where(written.reindex(series.index, fill_value=False))
 
 
 def table_format(path: Path) -> Literal["csv", "tsv", "parquet"] | None:

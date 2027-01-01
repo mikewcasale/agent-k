@@ -20,6 +20,7 @@ from agent_k.data import load_dataset
 from agent_k.datasets import (
     ProblemType,
     discover_dataset,
+    parse_numbers,
     parse_timestamps,
     read_table,
     table_format,
@@ -136,6 +137,103 @@ Landing Roll,Medium,140,0,None
 # publishes from the FAA wildlife strike database. Columns are the phase of flight, the size
 # of the animal, the indicated airspeed in knots where it was recorded, the total cost in
 # dollars, and the damage to the aircraft, which the table spells ``None`` for 90 of the rows.
+
+COUNTY_LABOR = """county,labor_force,employed,unemployment_rate
+"Autauga County, AL","25,649","24,297",5.3
+"Jefferson County, AL","310,908","292,697",5.9
+"Denali Borough, AK","1,107","1,012",8.6
+"Santa Cruz County, AZ","19,288","17,377",9.9
+"Jackson County, AR","6,099","5,718",6.2
+"Union County, AR","16,407","15,501",5.5
+"Placer County, CA","179,819","171,836",4.4
+"Chaffee County, CO","8,779","8,542",2.7
+"Morgan County, CO","14,975","14,445",3.5
+"Brevard County, FL","262,026","248,452",5.2
+"Marion County, FL","132,670","124,939",5.8
+"Berrien County, GA","7,176","6,730",6.2
+"Dooly County, GA","5,010","4,718",5.8
+"Jenkins County, GA","3,161","2,921",7.6
+"Quitman County, GA",801,742,7.4
+"White County, GA","14,467","13,801",4.6
+"Jerome County, ID","11,581","11,220",3.1
+"DeKalb County, IL","54,759","51,828",5.4
+"McDonough County, IL","13,955","13,078",6.3
+"Union County, IL","7,498","6,942",7.4
+"Fulton County, IN","9,814","9,350",4.7
+"Parke County, IN","7,241","6,860",5.3
+"Audubon County, IA","3,319","3,209",3.3
+"Hancock County, IA","6,460","6,283",2.7
+"Polk County, IA","258,529","249,472",3.5
+"Clay County, KS","3,998","3,818",4.5
+"Labette County, KS","10,747","10,138",5.7
+"Scott County, KS","2,879","2,805",2.6
+"Caldwell County, KY","5,397","5,112",5.3
+"Hickman County, KY","2,010","1,898",5.6
+"Muhlenberg County, KY","11,581","10,770",7.0
+"Avoyelles Parish, LA","15,720","14,610",7.1
+"Red River Parish, LA","3,800","3,567",6.1
+"Somerset County, ME","23,574","22,201",5.8
+"Middlesex County, MA","866,322","840,255",3.0
+"Houghton County, MI","16,447","15,478",5.9
+"Osceola County, MI","10,490","9,911",5.5
+"Dodge County, MN","11,474","11,043",3.8
+"Otter Tail County, MN","31,146","29,778",4.4
+"Benton County, MS","3,027","2,824",6.7
+"Lee County, MS","41,100","39,117",4.8
+"Wayne County, MS","7,561","7,006",7.3
+"Daviess County, MO","4,176","4,017",3.8
+"Mississippi County, MO","6,285","5,872",6.6
+"Stoddard County, MO","13,513","12,649",6.4
+"Lake County, MT","13,161","12,538",4.7
+"Banner County, NE",418,402,3.8
+"Hall County, NE","31,498","30,292",3.8
+"Saline County, NE","7,325","7,087",3.2
+"Carroll County, NH","23,586","22,879",3.0
+"De Baca County, NM",816,776,4.9
+"Clinton County, NY","35,784","33,870",5.3
+"Saratoga County, NY","117,060","112,619",3.8
+"Cherokee County, NC","11,134","10,506",5.6
+"McDowell County, NC","21,161","20,148",4.8
+"Wake County, NC","558,950","535,269",4.2
+"McLean County, ND","5,044","4,862",3.6
+"Champaign County, OH","19,833","18,950",4.5
+"Lorain County, OH","150,470","141,573",5.9
+"Warren County, OH","113,310","108,686",4.1
+"Haskell County, OK","4,499","4,119",8.4
+"Seminole County, OK","9,401","8,735",7.1
+"Multnomah County, OR","446,379","427,251",4.3
+"Fayette County, PA","58,805","53,997",8.2
+"Warren County, PA","19,767","18,671",5.5
+"Horry County, SC","139,212","131,442",5.6
+"Custer County, SD","3,952","3,800",3.8
+"Pennington County, SD","54,724","53,136",2.9
+"Dickson County, TN","24,885","23,784",4.4
+"Marion County, TN","12,033","11,267",6.4
+"Williamson County, TN","111,585","107,712",3.5
+"Castro County, TX","3,502","3,394",3.1
+"El Paso County, TX","349,468","332,216",4.9
+"Henderson County, TX","35,199","33,540",4.7
+"Lavaca County, TX","8,699","8,325",4.3
+"Ochiltree County, TX","4,680","4,429",5.4
+"Stephens County, TX","3,979","3,770",5.3
+"Yoakum County, TX","3,739","3,562",4.7
+"Chittenden County, VT","95,198","92,845",2.5
+"Dickenson County, VA","4,535","4,084",9.9
+"New Kent County, VA","11,325","10,942",3.4
+"Buena Vista city, VA","3,262","3,095",5.1
+"Adams County, WA","8,699","8,107",6.8
+"Whatcom County, WA","107,690","101,212",6.0
+"Nicholas County, WV","9,507","8,671",8.8
+"Door County, WI","15,494","14,700",5.1
+"Price County, WI","6,961","6,654",4.4
+"Park County, WY","16,027","15,276",4.7
+"Florida Municipio, PR","3,375","2,887",14.5
+"San German Municipio, PR","10,464","8,880",15.1
+"""
+# Real figures: every thirty-sixth county of the Bureau of Labor Statistics' local area
+# unemployment statistics for 2016, as the plotly datasets project publishes them. The file
+# writes the labor force and the employed with a comma between their thousands, so a reader
+# of comma-separated text takes both columns for text. The rate is in percent.
 
 
 def _write_competition(root: Path, frame: pd.DataFrame, target: str) -> None:
@@ -638,6 +736,86 @@ def test_other_spellings_of_a_missing_target_stay_missing(tmp_path: Path) -> Non
     assert manifest.class_labels == ("Medium", "None", "Substantial")
     assert bundle.unlabeled_rows == unlabeled > 0
     assert f"{unlabeled} training rows lack a target and are unused" in manifest.discovery_notes
+
+
+@pytest.mark.parametrize(
+    ("written", "value"),
+    [
+        ("25,649", 25649.0),
+        ("25,649     ", 25649.0),
+        ("1,310,908", 1310908.0),
+        ("$1,200.50", 1200.5),
+        ("-$85", -85.0),
+        ("45%", 45.0),
+        ("3.5 %", 3.5),
+        ("1e5", 100000.0),
+        (".5", 0.5),
+    ],
+)
+def test_a_number_written_with_decoration_is_read_as_its_value(written: str, value: float) -> None:
+    numbers = parse_numbers(pd.Series([written, None, written]))
+
+    assert numbers is not None
+    assert numbers.tolist()[::2] == [value, value]
+    assert numbers.isna().tolist() == [False, True, False]
+
+
+def test_a_word_for_an_unknown_value_is_a_missing_number() -> None:
+    # The Guardian's count of people killed by police in 2015, as FiveThirtyEight publishes
+    # it: the ages of its first thirty rows, and the share of white residents in the census
+    # tract of rows 161 to 190. The file writes ``Unknown`` for an age and ``-`` for a share.
+    ages = pd.Series(
+        "16 27 26 25 29 29 22 35 44 31 76 40 Unknown 31 23 39 25 54 24 57 21 42 21 36 26 49 "
+        "54 26 48 33".split()
+    )
+    shares = pd.Series(
+        "63.1 46.4 66.2 70.2 39.3 21.2 34.2 0.1 56.7 66.2 90 86.9 69.1 80.6 96.3 82.8 57.8 "
+        "74.2 61.4 84.3 89 99.6 - 4 33.1 97.3 94.2 44.1 4.6 33.2".split()
+    )
+
+    read_ages, read_shares = parse_numbers(ages), parse_numbers(shares)
+
+    assert read_ages is not None and read_shares is not None
+    assert str(read_ages.dtype) == "float64"
+    assert read_ages.isna().tolist() == [index == 12 for index in range(30)]
+    assert (read_ages[11], read_ages[13]) == (40.0, 31.0)
+    assert read_shares.isna().tolist() == [index == 22 for index in range(30)]
+    assert (read_shares[21], read_shares[23]) == (99.6, 4.0)
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        # Decimal commas, a comma that groups no thousands, and thousands only sometimes grouped.
+        ["12,5", "7,4", "1,234"],
+        ["1,23,456", "2,34,567"],
+        ["1,234", "12345"],
+        # Tickets, grades, and ranges that hold digits; words; and more words than numbers.
+        ["A/5 21171", "113803", "PC 17599"],
+        ["5+", "4", "3"],
+        ["10-20", "20-30", "30-40"],
+        ["Yes", "No", "Yes"],
+        ["16", "Unknown", "27", "Unknown"],
+        [None, None],
+    ],
+)
+def test_text_that_is_not_consistently_numbers_stays_text(values: list[str | None]) -> None:
+    assert parse_numbers(pd.Series(values, dtype=object)) is None
+
+
+def test_thousands_written_with_commas_are_read_from_a_real_table() -> None:
+    table = pd.read_csv(io.StringIO(COUNTY_LABOR))
+
+    labor_force, employed = parse_numbers(table["labor_force"]), parse_numbers(table["employed"])
+
+    assert table["labor_force"].dtype == object
+    assert labor_force is not None and employed is not None
+    # Autauga County, Alabama, and Quitman County, Georgia, whose figures hold no comma.
+    assert (labor_force[0], employed[0]) == (25649.0, 24297.0)
+    assert (labor_force[14], employed[14]) == (801.0, 742.0)
+    assert labor_force.max() == 866322.0
+    assert bool((employed < labor_force).all())
+    assert parse_numbers(table["county"]) is None
 
 
 def test_none_in_a_column_of_numbers_is_a_missing_number(tmp_path: Path) -> None:

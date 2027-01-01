@@ -664,6 +664,9 @@ def test_none_in_a_column_of_numbers_is_a_missing_number(tmp_path: Path) -> None
         "Jun 12 1998 14:30:05",
         "1998-06-12",
         "1998/06/12 14:30",
+        "19980612T143005",
+        "19980612T1430",
+        "19980612T143005Z",
     ],
 )
 def test_a_date_is_read_with_its_month_as_a_number_or_a_name(written: str) -> None:
@@ -676,8 +679,18 @@ def test_a_date_is_read_with_its_month_as_a_number_or_a_name(written: str) -> No
 
 @pytest.mark.parametrize(
     "written",
-    # A two-digit year, no day, a weekday, and titles and tickets that hold a month or a year.
-    ["12-Jun-98", "Jun 1998", "Friday, June 12, 1998", "12 Monkeys 1995", "Mayhem 12 1998", "June"],
+    # A two-digit year, no day, a weekday, titles and tickets that hold a month or a year,
+    # and digits that are a number or name no month.
+    [
+        "12-Jun-98",
+        "Jun 1998",
+        "Friday, June 12, 1998",
+        "12 Monkeys 1995",
+        "Mayhem 12 1998",
+        "June",
+        "19980612",
+        "19981312T143005",
+    ],
 )
 def test_text_that_only_resembles_a_date_stays_text(written: str) -> None:
     assert parse_timestamps(pd.Series([written, written])) is None

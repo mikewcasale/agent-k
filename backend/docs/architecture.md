@@ -51,14 +51,20 @@ Pydantic Graph defined in `agent_k.lycurgus`:
    forecast, so the acceptance holdout is the latest training rows, the validation holdout is the
    rows before them, and each candidate is fitted on the rows earlier than its holdout. Rows sharing
    a moment stay on one side of a cut. The search and the research agent are told that candidates
-   are scored on later rows. The training rows are profiled, and the profile's guidance names the
-   controls of the engine that will run: LightGBM's for a tabular task, the text engines' for a text
-   task, and ResNet18's for a vision task. The research agent can read the pages the host wrote for
-   the competition, such as its evaluation and data description, as bounded plain text. A research
-   tool whose service is unavailable twice in one run is withdrawn for the rest of it, so the agent
-   reports with what it has instead of spending its tool calls on a service that is down. The agent
-   is advisory: when its provider or tools fail, the mission continues with guidance derived from
-   the training profile and records why.
+   are scored on later rows. Otherwise, when a feature groups the training rows and no prediction
+   row shares a group with any of them, as when a competition asks for patients, sites, or products
+   it gives no training rows of, each holdout is whole groups drawn at random and each candidate is
+   fitted on the other groups. Such a feature holds text or whole numbers, at least ten distinct
+   values among the training rows, and two rows for each on average; of several, the one with the
+   fewest groups is used. The search and the research agent are told that candidates are scored on
+   groups they were not fitted on. The training rows are profiled, and the profile's guidance names
+   the controls of the engine that will run: LightGBM's for a tabular task, the text engines' for a
+   text task, and ResNet18's for a vision task. The research agent can read the pages the host wrote
+   for the competition, such as its evaluation and data description, as bounded plain text. A
+   research tool whose service is unavailable twice in one run is withdrawn for the rest of it, so
+   the agent reports with what it has instead of spending its tool calls on a service that is down.
+   The agent is advisory: when its provider or tools fail, the mission continues with guidance
+   derived from the training profile and records why.
 3. Prototype evaluates a generic baseline, preferring LightGBM for tabular problems. A
    fold-averaged, early-stopped LightGBM is measured on the same validation rows when the baseline's
    duration shows it fits the budget, and evolution starts from whichever scores better. That

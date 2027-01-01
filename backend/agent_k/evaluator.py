@@ -74,6 +74,18 @@ _HOLDOUT_CLASS_ROWS: Final[int] = 3
 _UNSTRATIFIED_FRACTION: Final[float] = 0.1
 """Share of rows, or of rows per combination, past which several class targets are shuffled."""
 
+_GROUP_COUNT: Final[int] = 10
+"""Fewest training groups from which two holdouts of whole groups are drawn."""
+
+_GROUP_ROWS: Final[float] = 2.0
+"""Fewest training rows a group holds on average for its column to name groups."""
+
+_EXACT_INTEGER_LIMIT: Final[float] = 2.0**53
+"""Magnitude below which every whole number is exactly representable as a float."""
+
+_GROUP_DRAWS: Final[int] = 20
+"""Orders of the groups tried before a class target is split at random instead."""
+
 _Rows = np.ndarray[Any, Any]
 """Positions of rows in a table."""
 
@@ -257,6 +269,13 @@ class PreparedSplitSet(BaseModel):
     When set, each holdout is the latest rows of its split by this feature
     instead of a random draw, so a candidate is scored as the competition
     scores it: on rows later than any it was fitted on.
+    """
+    grouped_by: str | None = None
+    """Feature whose values no prediction row shares with any training row.
+
+    When set, each holdout is whole groups of training rows that share a value
+    of this feature, so a candidate is scored as the competition scores it: on
+    groups it was not fitted on.
     """
 
 
@@ -474,6 +493,10 @@ def materialize_trusted_splits(
     feature, the rows are not drawn at random. The acceptance holdout is the
     latest training rows, the validation holdout the rows before them, and each
     candidate is fitted on the rows earlier than its holdout.
+
+    Otherwise, when a feature groups the training rows and no prediction row
+    shares a group with any of them, each holdout is whole groups drawn at
+    random, and each candidate is fitted on the other groups.
     """
     if not 0.0 < validation_fraction < 1.0:
         raise ValueError("validation_fraction must be between zero and one")
@@ -490,6 +513,15 @@ def materialize_trusted_splits(
     ordered = _latest_row_partitions(
         source, manifest, dataset_root, validation_fraction, acceptance_fraction
     )
+    grouped = (
+        _unseen_group_partitions(
+            source, manifest, dataset_root, validation_fraction, acceptance_fraction, seed
+        )
+        if ordered is None
+        else None
+    )
+    ordered_by: str | None = None
+    grouped_by: str | None = None
     if ordered is not None:
         ordered_by, fit, validation, acceptance = ordered
         development = np.sort(np.concatenate((fit, validation)))
@@ -498,8 +530,15 @@ def materialize_trusted_splits(
             f"every prediction row comes after every training row in {ordered_by!r}, so each "
             "holdout is the latest rows",
         )
+    elif grouped is not None:
+        grouped_by, fit, validation, acceptance = grouped
+        development = np.sort(np.concatenate((fit, validation)))
+        notes = (
+            *notes,
+            f"no prediction row shares a value of {grouped_by!r} with a training row, so each "
+            "holdout is whole groups of it",
+        )
     else:
-        ordered_by = None
         fit, validation, development, acceptance, retained = _shuffled_partitions(
             source, manifest, validation_fraction, acceptance_fraction, seed
         )
@@ -531,7 +570,10 @@ def materialize_trusted_splits(
         notes,
     )
     return PreparedSplitSet(
-        validation=validation_split, acceptance=acceptance_split, ordered_by=ordered_by
+        validation=validation_split,
+        acceptance=acceptance_split,
+        ordered_by=ordered_by,
+        grouped_by=grouped_by,
     )
 
 
@@ -901,6 +943,129 @@ def _latest_row_partitions(
             if min(labels.iloc[validation].nunique(), labels.iloc[acceptance].nunique()) < 2:
                 return None
     return column, fit, validation, acceptance
+
+
+def _unseen_group_partitions(
+    source: pd.DataFrame,
+    manifest: DatasetManifest,
+    dataset_root: Path,
+    validation_fraction: float,
+    acceptance_fraction: float,
+    seed: int,
+) -> tuple[str, _Rows, _Rows, _Rows] | None:
+    """Hold out whole groups when the competition predicts groups it gives no training rows of.
+
+    A competition can ask for the rows of patients, sites, or products that
+    its training table does not hold. A holdout drawn at random then shares its
+    groups with the rows a candidate is fitted on, which the prediction rows
+    never do, and scores a candidate better than the competition will: what the
+    candidate learned about each group carries over to the holdout and not to
+    the prediction rows.
+
+    Returns:
+        The feature that groups the rows, and the fit, validation, and
+        acceptance partitions as row positions in ``source``. Nothing when no
+        feature groups the training rows apart from the prediction rows, or
+        when no order of the groups tried leaves every class in the fitted
+        rows and two classes in each holdout.
+
+    The groups are put in a random order. The acceptance holdout takes groups
+    from its start until it holds its fraction of the rows, and the validation
+    holdout takes the groups after them the same way, so a holdout can be
+    larger than its fraction. Rows without a group are fitted on.
+    """
+    found = _prediction_groups(source, manifest, dataset_root)
+    if found is None:
+        return None
+    column, codes = found
+    sizes = np.bincount(codes[codes >= 0])
+    rows = len(codes)
+    generator = np.random.default_rng(seed)
+    classes = (
+        [source[target].to_numpy() for target in manifest.target_columns]
+        if manifest.problem_type.task is TaskKind.CLASSIFICATION
+        else []
+    )
+    for _ in range(_GROUP_DRAWS):
+        order = generator.permutation(len(sizes))
+        held = np.cumsum(sizes[order])
+        acceptance_groups = int(np.searchsorted(held, rows * acceptance_fraction, side="left")) + 1
+        target = held[acceptance_groups - 1] + rows * validation_fraction
+        validation_groups = int(np.searchsorted(held, target, side="left")) + 1
+        if validation_groups >= len(order):
+            continue
+        part = np.full(len(sizes) + 1, 0)
+        part[order[:acceptance_groups]] = 2
+        part[order[acceptance_groups:validation_groups]] = 1
+        # A row without a group has the code -1, which reads the last entry: fitted on.
+        assigned = part[codes]
+        fit, validation, acceptance = (np.flatnonzero(assigned == role) for role in range(3))
+        if all(
+            len(np.unique(labels[fit])) == len(np.unique(labels))
+            and min(len(np.unique(labels[validation])), len(np.unique(labels[acceptance]))) >= 2
+            for labels in classes
+        ):
+            return column, fit, validation, acceptance
+    return None
+
+
+def _prediction_groups(
+    source: pd.DataFrame, manifest: DatasetManifest, dataset_root: Path
+) -> tuple[str, _Rows] | None:
+    """Find the feature whose groups of training rows the prediction rows share none of.
+
+    Returns:
+        The feature and each training row's group as a number from zero, with
+        -1 for a row that has none. Nothing when no feature qualifies.
+
+    A feature names groups when it holds text or whole numbers, at least ten
+    distinct values among the training rows, and two training rows for each
+    on average. It qualifies when the prediction table holds the feature too
+    and none of its values there is a training value. Of several, the one with
+    the fewest groups is taken, because the groups of any other lie inside it
+    or would be split by it.
+    """
+    predict: pd.DataFrame | None = None
+    chosen: tuple[int, str] | None = None
+    for column in manifest.feature_columns:
+        groups = _group_keys(source[column]) if column in source.columns else None
+        if groups is None or len(groups) < _GROUP_COUNT:
+            continue
+        if source[column].notna().sum() < _GROUP_ROWS * len(groups):
+            continue
+        if predict is None:
+            predict = read_identified_table(
+                _safe_artifact_path(dataset_root, manifest.predict.path), manifest
+            )
+        asked = _group_keys(predict[column]) if column in predict.columns else None
+        if asked is None or asked.empty or asked.isin(groups).any():
+            continue
+        if chosen is None or len(groups) < chosen[0]:
+            chosen = len(groups), column
+    if chosen is None:
+        return None
+    codes, _ = pd.factorize(source[chosen[1]], use_na_sentinel=True)
+    return chosen[1], np.asarray(codes, dtype=np.int64)
+
+
+def _group_keys(series: pd.Series) -> pd.Index | None:
+    """Read a column's distinct values as text, or nothing when it cannot name groups.
+
+    Text is read as written and whole numbers as their digits, so ``7`` in one
+    table is ``7`` in another that holds it as ``7.0`` beside a missing value.
+    Truth values, dates, and numbers with a fraction name no groups.
+    """
+    if pd.api.types.is_bool_dtype(series):
+        return None
+    distinct = pd.Series(series.dropna().unique())
+    if pd.api.types.is_object_dtype(series) or pd.api.types.is_string_dtype(series):
+        return pd.Index(distinct.astype(str))
+    if not pd.api.types.is_numeric_dtype(series):
+        return None
+    numbers = distinct.astype("float64")
+    if not bool(((numbers % 1 == 0) & (numbers.abs() < _EXACT_INTEGER_LIMIT)).all()):
+        return None
+    return pd.Index(numbers.astype("int64").astype(str))
 
 
 def _prediction_order(

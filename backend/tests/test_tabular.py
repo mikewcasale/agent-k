@@ -21,6 +21,7 @@ from agent_k.datasets import DatasetManifest, ProblemType, discover_dataset
 from agent_k.evaluator import (
     CandidateEngine,
     EvaluationRequest,
+    _group_keys,
     build_candidate_spec,
     build_submission_spec,
     check_submission_template,
@@ -30,7 +31,7 @@ from agent_k.evaluator import (
 )
 from agent_k.evolution import write_seed_program
 from agent_k.metrics import MetricId, _confusion_score, score_predictions, tune_cutoff
-from agent_k.mission import _RESAMPLED_LIGHTGBM
+from agent_k.mission import _RESAMPLED_LIGHTGBM, _order_hints
 from agent_k.tabular import (
     FeatureTransform,
     _model_feature_names,
@@ -176,6 +177,109 @@ AAPL,Oct 1 2009,188.5
 # Real prices: Microsoft's in each January and July and Apple's in each April and October
 # from 2000 to 2010, as the vega-datasets project publishes them. The file writes each month
 # by name.
+
+
+_LIFE_EXPECTANCY = """country,year,fertility,pop,life_expect
+Afghanistan,1955,7.42,7971931,43.88
+Afghanistan,1965,7.35,9565147,46.13
+Afghanistan,1975,7.54,12157386,47.55
+Afghanistan,1985,7.52,10512221,42.03
+Afghanistan,1995,7.71,16418912,54.33
+Afghanistan,2005,6.91,24411191,57.63
+Bahamas,1955,4.50,92444,60.03
+Bahamas,1965,4.48,144849,63.28
+Bahamas,1975,3.26,201881,68.21
+Bahamas,1985,2.63,245935,70.21
+Bahamas,1995,2.50,299554,70.77
+Bahamas,2005,2.05,347804,73.18
+Bolivia,1955,6.47,3357923,40.53
+Bolivia,1965,6.26,4115511,46.17
+Bolivia,1975,5.79,5127776,53.66
+Bolivia,1985,5.19,6385630,59.14
+Bolivia,1995,4.41,7841471,64.02
+Bolivia,2005,3.56,9377388,68.97
+China,1955,6.16,603320147,53.92
+China,1965,6.53,723846349,58.47
+China,1975,3.57,915124661,62.81
+China,1985,2.63,1060239979,66.59
+China,1995,1.59,1218144426,69.75
+China,2005,1.62,1304887562,72.98
+Cuba,1955,3.82,6559586,67.12
+Cuba,1965,4.48,8067651,69.81
+Cuba,1975,2.85,9514305,73.15
+Cuba,1985,1.76,10149044,74.15
+Cuba,1995,1.47,10926703,75.39
+Cuba,2005,1.47,11246114,77.68
+El Salvador,1955,6.47,2448633,48.83
+El Salvador,1965,6.65,3179506,56.44
+El Salvador,1975,5.68,4076751,62.42
+El Salvador,1985,4.35,4876757,65.59
+El Salvador,1995,3.58,5748195,71.59
+El Salvador,2005,2.46,6037817,73.58
+Germany,1955,2.18,71222628,68.53
+Germany,1965,2.49,76037469,70.68
+Germany,1975,1.48,78513511,71.67
+Germany,1985,1.39,77638808,74.83
+Germany,1995,1.25,81123262,76.87
+Germany,2005,1.34,81212168,79.64
+"Hong Kong, China",1955,4.50,2490487,62.97
+"Hong Kong, China",1965,4.87,3602029,69.63
+"Hong Kong, China",1975,2.70,4451220,73.61
+"Hong Kong, China",1985,1.50,5411680,76.60
+"Hong Kong, China",1995,1.30,6243859,79.15
+"Hong Kong, China",2005,0.96,6936874,81.77
+Iran,1955,6.99,18873864,41.21
+Iran,1965,7.07,24667026,48.71
+Iran,1975,6.01,32856976,61.47
+Iran,1985,6.26,47266160,66.31
+Iran,1995,2.89,60794809,70.37
+Iran,2005,1.78,70182594,73.55
+Italy,1955,2.31,48130728,68.43
+Italy,1965,2.59,51452854,70.87
+Italy,1975,2.17,55093989,72.86
+Italy,1985,1.42,56636465,75.79
+Italy,1995,1.19,56885126,78.22
+Italy,2005,1.34,58199876,80.99
+Lebanon,1955,5.78,1556327,62.08
+Lebanon,1965,5.63,2087445,66.56
+Lebanon,1975,4.56,2691586,62.04
+Lebanon,1985,3.59,3226750,65.13
+Lebanon,1995,2.78,3959640,73.15
+Lebanon,2005,2.20,4643044,75.44
+Nigeria,1955,6.38,40839223,45.86
+Nigeria,1965,6.36,49925799,48.15
+Nigeria,1975,6.77,62851312,52.01
+Nigeria,1985,6.62,83585251,54.91
+Nigeria,1995,6.27,108187610,54.63
+Nigeria,2005,6.07,140490722,56.63
+Peru,1955,6.92,8825897,43.67
+Peru,1965,6.75,11781581,54.12
+Peru,1975,5.71,15441497,63.40
+Peru,1985,4.46,19746610,65.94
+Peru,1995,3.32,24449055,71.49
+Peru,2005,2.69,28147267,77.16
+Rwanda,1955,8.09,2537919,38.94
+Rwanda,1965,8.20,3348631,42.85
+Rwanda,1975,8.22,4515756,45.02
+Rwanda,1985,7.73,6266752,51.49
+Rwanda,1995,6.32,5686897,46.41
+Rwanda,2005,5.44,9026299,58.22
+Spain,1955,2.56,29095374,66.66
+Spain,1965,2.88,32112015,70.94
+Spain,1975,2.77,35760431,73.59
+Spain,1985,1.64,38471920,76.45
+Spain,1995,1.16,39814573,78.09
+Spain,2005,1.33,43685374,80.58
+United States,1955,3.47,161136449,69.86
+United States,1965,2.87,189703283,70.37
+United States,1975,1.77,211274535,72.73
+United States,1985,1.84,235146182,74.91
+United States,1995,1.97,265660556,76.08
+United States,2005,2.06,296842670,77.73
+"""
+# Real figures: every fourth country of the Gapminder table the vega-datasets project
+# publishes, in every second of its years. Columns are the children born to each woman, the
+# population, and the years a newborn is expected to live.
 
 
 def _write_data(
@@ -1928,3 +2032,67 @@ def test_a_date_written_without_separators_becomes_calendar_parts() -> None:
     # 16 September 2014 was a Tuesday, 16,329 days after 1970.
     assert train.iloc[0].tolist() == [16329.0, 2014.0, 9.0, 16.0, 1.0]
     assert predict["Date__month"].tolist() == [4.0, 3.0]
+
+
+def _write_countries(root: Path, table: pd.DataFrame, asked: pd.Series) -> DatasetManifest:
+    root.mkdir()
+    table[~asked].to_csv(root / "train.csv", index=False)
+    table[asked].drop(columns="life_expect").to_csv(root / "test.csv", index=False)
+    table.loc[asked, ["id"]].assign(life_expect=0.0).to_csv(
+        root / "sample_submission.csv", index=False
+    )
+    return discover_dataset(root, metric_id="rmse")
+
+
+def test_groups_the_training_rows_hold_none_of_are_validated_on_whole_groups(
+    tmp_path: Path,
+) -> None:
+    table = pd.read_csv(io.StringIO(_LIFE_EXPECTANCY))
+    table.insert(0, "id", range(len(table)))
+    unseen = table["country"].isin(["Cuba", "Iran", "Peru", "Spain"])
+    apart = tmp_path / "apart"
+    manifest = _write_countries(apart, table, unseen)
+    # The latest year of every country is asked for instead: each is also trained on.
+    shared = tmp_path / "shared"
+    among = _write_countries(shared, table, table["year"] == 2005)
+
+    splits = materialize_trusted_splits(manifest, apart, tmp_path / "inputs", tmp_path / "labels")
+    drawn = materialize_trusted_splits(among, shared, tmp_path / "drawn", tmp_path / "drawn-l")
+
+    assert splits.grouped_by == "country" and splits.ordered_by is None
+    assert drawn.grouped_by is None
+    fitted = pd.read_csv(Path(splits.validation.candidate_input_root) / "train.csv")
+    validation = pd.read_csv(Path(splits.validation.candidate_input_root) / "predict.csv")
+    developed = pd.read_csv(Path(splits.acceptance.candidate_input_root) / "train.csv")
+    acceptance = pd.read_csv(Path(splits.acceptance.candidate_input_root) / "predict.csv")
+    held = [set(validation["country"]), set(acceptance["country"])]
+    assert not held[0] & held[1] and not (held[0] | held[1]) & set(fitted["country"])
+    assert set(developed["country"]) == set(fitted["country"]) | held[0]
+    # Twelve countries of six rows are trained on; a holdout of a fifth is three of them.
+    assert [len(countries) for countries in held] == [3, 3]
+    assert len(fitted) + len(validation) + len(acceptance) == 72
+    for split in (splits.validation, splits.acceptance):
+        assert split.manifest.discovery_notes[-1] == (
+            "no prediction row shares a value of 'country' with a training row, so each "
+            "holdout is whole groups of it"
+        )
+    shuffled = pd.read_csv(Path(drawn.validation.candidate_input_root) / "predict.csv")
+    shuffled_fit = pd.read_csv(Path(drawn.validation.candidate_input_root) / "train.csv")
+    assert set(shuffled["country"]) <= set(shuffled_fit["country"])
+    (hint,) = _order_hints(splits)
+    assert "'country'" in hint and "groups it was not fitted on" in hint
+    assert _order_hints(drawn) == ()
+
+
+def test_groups_are_compared_as_text_and_as_whole_numbers() -> None:
+    table = pd.read_csv(io.StringIO(_LIFE_EXPECTANCY))
+    years = table["year"]
+    # A column of whole numbers that lacks a value is read as floating point.
+    lacking = years.astype("float64").mask(years.index == 0)
+
+    assert sorted(_group_keys(years)) == ["1955", "1965", "1975", "1985", "1995", "2005"]
+    assert sorted(_group_keys(lacking)) == sorted(_group_keys(years))
+    assert len(_group_keys(table["country"])) == 16
+    # A number with a fraction measures something, and a truth value names no group.
+    assert _group_keys(table["fertility"]) is None
+    assert _group_keys(table["year"] > 1980) is None

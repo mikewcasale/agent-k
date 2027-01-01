@@ -2026,7 +2026,15 @@ def _feature_description(split: PreparedSplit) -> str | None:
 
 
 def _order_hints(splits: PreparedSplitSet) -> tuple[str, ...]:
-    """State that candidates are scored on later rows, when the trusted splits are ordered."""
+    """State how the trusted splits were drawn, when they were not drawn row by row."""
+    if splits.grouped_by is not None:
+        return (
+            f"No row to predict shares a value of {splits.grouped_by!r} with a training row, "
+            "and the validation rows are whole groups of it held out of training. A candidate "
+            "is scored on groups it was not fitted on, so a feature that identifies a group, "
+            f"or a statistic of the target for each value of {splits.grouped_by!r}, does not "
+            "carry over; keep what describes a group it has not seen.",
+        )
     if splits.ordered_by is None:
         return ()
     return (

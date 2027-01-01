@@ -1872,3 +1872,34 @@ def test_a_class_spelled_none_is_fitted_scored_and_submitted(tmp_path: Path) -> 
     assert written["strike_id"].tolist() == hidden["strike_id"].tolist()
     assert (written["damage"] == "None").sum() >= 10
     assert (written["damage"] == hidden["damage"].to_numpy()).mean() > 0.7
+
+
+def test_a_date_written_without_separators_becomes_calendar_parts() -> None:
+    # Real sale dates: six homes from King County's 2014 to 2015 sales records,
+    # which write each date as ISO 8601 allows, without separators and with its time.
+    sold = pd.DataFrame(
+        {
+            "Date": [
+                "20140916T000000",
+                "20150422T000000",
+                "20140508T000000",
+                "20140811T000000",
+                "20150401T000000",
+                "20150319T000000",
+            ]
+        }
+    )
+
+    train, predict, categorical = _prepare_lightgbm_features(sold.iloc[:4], sold.iloc[4:])
+
+    assert categorical == []
+    assert list(train.columns) == [
+        "Date__elapsed_days",
+        "Date__year",
+        "Date__month",
+        "Date__day",
+        "Date__weekday",
+    ]
+    # 16 September 2014 was a Tuesday, 16,329 days after 1970.
+    assert train.iloc[0].tolist() == [16329.0, 2014.0, 9.0, 16.0, 1.0]
+    assert predict["Date__month"].tolist() == [4.0, 3.0]

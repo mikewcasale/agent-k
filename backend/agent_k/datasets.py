@@ -84,14 +84,18 @@ _MONTH_NAME: Final[str] = (
 """An English month, whole or shortened to three letters, in either letter case."""
 
 _TIMESTAMP_PATTERN: Final[str] = (
-    r"(?i)\s*(?:\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}[-/.]\d{1,2}[-/.]\d{4}"
+    r"(?i)\s*(?:(?:\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}[-/.]\d{1,2}[-/.]\d{4}"
     rf"|{_MONTH_NAME}[-\s]+\d{{1,2}},?[-\s]+\d{{4}}|\d{{1,2}}[-\s]+{_MONTH_NAME},?[-\s]+\d{{4}})"
-    r"(?:[T\s]+\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?)?\s*(?:Z|[+-]\d{2}:?\d{2})?\s*"
+    r"(?:[T\s]+\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?)?"
+    r"|(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])T[0-2]\d[0-5]\d(?:[0-5]\d)?)"
+    r"\s*(?:Z|[+-]\d{2}:?\d{2})?\s*"
 )
 """Dates with a four-digit year and an optional time and offset.
 
 The month is a number, as in ``2015-06-12`` and ``12/06/2015``, or an English
 name beside the day, as in ``Jun 12 2015``, ``June 12, 2015``, and ``12-Jun-2015``.
+A date written without separators is recognized only with its time after a
+``T``, as in ``20150612T143000``, because eight digits alone are a number.
 """
 
 _ID_NAMES: Final[frozenset[str]] = frozenset(
@@ -466,7 +470,8 @@ def parse_timestamps(series: pd.Series) -> pd.Series | None:
 
     A date is recognized with its month as a number or as an English name,
     and always with a four-digit year, because a two-digit year does not say
-    which century it is in.
+    which century it is in. ISO 8601 also writes a date and its time without
+    separators, as in ``20150612T143000``, and that is recognized too.
     """
     observed = series.dropna().astype(str)
     if observed.empty:

@@ -178,7 +178,9 @@ export function ToolCallCard({ toolCall }: ToolCallCardProps) {
                     Code
                   </p>
                   <CodeBlock
-                    code={(toolCall as any).code ?? ""}
+                    code={
+                      typeof toolCall.code === "string" ? toolCall.code : ""
+                    }
                     language="python"
                   />
                 </div>

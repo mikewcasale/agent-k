@@ -90,11 +90,15 @@ export interface CodeExecutorCall extends ToolCall {
   memoryUsageMb?: number;
 }
 
+export const MEMORY_SCOPES = ["session", "persistent", "global"] as const;
+
+export type MemoryScope = (typeof MEMORY_SCOPES)[number];
+
 export interface MemoryCall extends ToolCall {
   type: "memory";
   operation: MemoryOperation;
   key: string;
-  scope?: "session" | "persistent" | "global";
+  scope?: MemoryScope;
   valuePreview?: string;
 }
 
@@ -298,7 +302,7 @@ export type ErrorEvent = {
 
 export type MemoryEntry = {
   key: string;
-  scope: "session" | "persistent" | "global";
+  scope: MemoryScope;
   category: string;
   valuePreview: string;
   createdAt: string;

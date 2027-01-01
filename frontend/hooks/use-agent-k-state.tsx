@@ -18,12 +18,14 @@ import type {
   ErrorEvent,
   GenerationMetrics,
   LeaderboardSubmission,
+  MemoryScope,
   MissionPhase,
   MissionState,
   PhasePlan,
   PlannedTask,
   ToolCall,
 } from "@/lib/types/agent-k";
+import { MEMORY_SCOPES } from "@/lib/types/agent-k";
 import {
   bestResultFromMission,
   upsertBestResult,
@@ -385,6 +387,10 @@ type AgentKAction =
 
 const AgentKStateContext = createContext<AgentKContextValue | null>(null);
 
+function toMemoryScope(scope: string | undefined): MemoryScope {
+  return MEMORY_SCOPES.find((known) => known === scope) ?? "session";
+}
+
 function cloneMissionState(state: MissionState): MissionState {
   if (typeof structuredClone === "function") {
     return structuredClone(state);
@@ -701,7 +707,7 @@ function agentKReducer(state: AgentKState, action: AgentKAction): AgentKState {
       } else {
         mission.memory.entries.push({
           key: action.payload.key,
-          scope: (action.payload.scope as any) ?? "session",
+          scope: toMemoryScope(action.payload.scope),
           category: action.payload.category ?? "general",
           valuePreview: "",
           createdAt: now,

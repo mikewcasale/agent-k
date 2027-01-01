@@ -8,7 +8,6 @@ from __future__ import annotations as _annotations
 
 import asyncio
 import contextlib
-import json
 import os
 import re
 import shutil
@@ -17,7 +16,7 @@ import uuid
 from pathlib import Path, PurePosixPath
 from typing import Self
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 __all__ = (
     "SandboxError",
@@ -61,11 +60,34 @@ _DOCKER_RESOURCE_INFO_FORMAT = (
     '"MemoryLimit":{{json .MemoryLimit}},'
     '"PidsLimit":{{json .PidsLimit}}}'
 )
-_REQUIRED_CGROUP_CONTROLLERS = (
-    ("cpu", ("CpuCfsPeriod", "CpuCfsQuota")),
-    ("memory", ("MemoryLimit",)),
-    ("pids", ("PidsLimit",)),
-)
+
+
+class _DockerInfo(BaseModel):
+    """What ``docker info`` reports of the engine capabilities every sandbox limit needs.
+
+    Each field is optional, so an engine that leaves one out is refused for the
+    capability it lacks and not for the shape of its answer.
+    """
+
+    model_config = ConfigDict(frozen=True, strict=True)
+
+    security_options: tuple[str, ...] | None = Field(default=None, alias="SecurityOptions")
+    cgroup_driver: str | None = Field(default=None, alias="CgroupDriver")
+    cgroup_version: str | None = Field(default=None, alias="CgroupVersion")
+    cpu_cfs_period: bool | None = Field(default=None, alias="CpuCfsPeriod")
+    cpu_cfs_quota: bool | None = Field(default=None, alias="CpuCfsQuota")
+    memory_limit: bool | None = Field(default=None, alias="MemoryLimit")
+    pids_limit: bool | None = Field(default=None, alias="PidsLimit")
+
+    @property
+    def missing_controllers(self) -> tuple[str, ...]:
+        """Cgroup controllers the engine cannot enforce a sandbox limit with."""
+        delegated = {
+            "cpu": self.cpu_cfs_period and self.cpu_cfs_quota,
+            "memory": self.memory_limit,
+            "pids": self.pids_limit,
+        }
+        return tuple(name for name, enforced in delegated.items() if not enforced)
 
 
 def _lease_owner_from_environment() -> uuid.UUID:
@@ -395,27 +417,19 @@ def _docker_create_command(
 def _validate_rootless_docker_info(output: str) -> None:
     """Require the Docker Engine capabilities used by every sandbox limit."""
     try:
-        info: dict[str, object] = json.loads(output)
-    except (json.JSONDecodeError, TypeError) as exc:
+        info = _DockerInfo.model_validate_json(output)
+    except ValidationError as exc:
         raise SandboxError("docker info returned invalid capability metadata") from exc
-    if not isinstance(info, dict):
-        raise SandboxError("docker info returned invalid capability metadata")
-    security_options = info.get("SecurityOptions")
-    if not isinstance(security_options, list) or "name=rootless" not in security_options:
+    if "name=rootless" not in (info.security_options or ()):
         raise SandboxError("candidate execution requires a rootless Docker daemon")
-    if info.get("CgroupVersion") != "2":
+    if info.cgroup_version != "2":
         raise SandboxError("rootless Docker requires cgroup v2 for enforceable resource limits")
-    if info.get("CgroupDriver") != "systemd":
+    if info.cgroup_driver != "systemd":
         raise SandboxError(
             "rootless Docker requires the systemd cgroup driver for delegated resource limits"
         )
-    missing = [
-        controller
-        for controller, fields in _REQUIRED_CGROUP_CONTROLLERS
-        if any(info.get(field) is not True for field in fields)
-    ]
-    if missing:
-        names = ", ".join(missing)
+    if info.missing_controllers:
+        names = ", ".join(info.missing_controllers)
         raise SandboxError(
             "rootless Docker lacks delegated cgroup controllers required by sandbox limits: "
             f"{names}"

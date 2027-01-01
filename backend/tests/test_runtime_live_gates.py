@@ -266,6 +266,36 @@ def test_rootless_resource_info_rejects_unenforceable_limits(
         _validate_rootless_docker_info(_docker_info(**overrides))
 
 
+@pytest.mark.parametrize(
+    "output",
+    # Not JSON, not an object, a capability that is not a truth value, and options
+    # that are not a list: an answer in another shape says nothing of the engine.
+    (
+        "",
+        "Cannot connect to the Docker daemon",
+        "[]",
+        json.dumps({**_DOCUMENTED_DOCKER_INFO, "MemoryLimit": "true"}),
+        json.dumps({**_DOCUMENTED_DOCKER_INFO, "SecurityOptions": "name=rootless"}),
+    ),
+)
+def test_rootless_resource_info_rejects_an_answer_in_another_shape(output: str) -> None:
+    with pytest.raises(SandboxError, match="invalid capability metadata"):
+        _validate_rootless_docker_info(output)
+
+
+def test_rootless_resource_info_names_each_capability_an_engine_leaves_out() -> None:
+    reported = {
+        key: value
+        for key, value in _DOCUMENTED_DOCKER_INFO.items()
+        if key not in {"CpuCfsPeriod", "PidsLimit"}
+    }
+
+    with pytest.raises(SandboxError, match="controllers required by sandbox limits: cpu, pids$"):
+        _validate_rootless_docker_info(json.dumps(reported))
+    with pytest.raises(SandboxError, match="rootless Docker daemon"):
+        _validate_rootless_docker_info(json.dumps({"CgroupVersion": "2"}))
+
+
 def test_sandbox_contract_rejects_mutable_images_and_secrets(tmp_path: Path) -> None:
     input_root = tmp_path / "input"
     output_root = tmp_path / "output"

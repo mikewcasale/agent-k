@@ -919,6 +919,12 @@ def test_none_in_a_column_of_numbers_is_a_missing_number(tmp_path: Path) -> None
         "19980612T143005",
         "19980612T1430",
         "19980612T143005Z",
+        "June 12th, 1998",
+        "12th June 1998",
+        "12-Jun-98",
+        "6/12/1998 2:30:05 PM",
+        "6/12/1998 12:00:00 AM",
+        "1998-06-12 14:30:05 UTC",
     ],
 )
 def test_a_date_is_read_with_its_month_as_a_number_or_a_name(written: str) -> None:
@@ -931,12 +937,15 @@ def test_a_date_is_read_with_its_month_as_a_number_or_a_name(written: str) -> No
 
 @pytest.mark.parametrize(
     "written",
-    # A two-digit year, no day, a weekday, titles and tickets that hold a month or a year,
-    # and digits that are a number or name no month.
+    # A two-digit year without a month name, a weekday, titles and tickets that hold a
+    # month or a year, a season, and digits that are a number or name no month.
     [
-        "12-Jun-98",
-        "Jun 1998",
+        "6/12/98",
+        "Jun 12 98",
         "Friday, June 12, 1998",
+        "1998-99",
+        "1998-06",
+        "1998",
         "12 Monkeys 1995",
         "Mayhem 12 1998",
         "June",
@@ -946,6 +955,60 @@ def test_a_date_is_read_with_its_month_as_a_number_or_a_name(written: str) -> No
 )
 def test_text_that_only_resembles_a_date_stays_text(written: str) -> None:
     assert parse_timestamps(pd.Series([written, written])) is None
+
+
+def test_a_month_and_its_year_are_read_as_the_first_day_of_the_month() -> None:
+    # Real values: the months Townsville City Council dates its animal complaints by.
+    moments = parse_timestamps(pd.Series(["June 2020", "April 2018", "July 2016", "Feb. 2014"]))
+
+    assert moments is not None
+    assert moments.dt.strftime("%Y-%m-%d").tolist() == [
+        "2020-06-01",
+        "2018-04-01",
+        "2016-07-01",
+        "2014-02-01",
+    ]
+
+
+def test_a_time_after_noon_is_read_from_a_twelve_hour_clock() -> None:
+    moments = parse_timestamps(pd.Series(["1/1/1994 12:00:00 AM", "7/4/1971 1:30:00 PM"]))
+
+    assert moments is not None
+    assert moments.dt.hour.tolist() == [0, 13]
+    assert moments.dt.minute.tolist() == [0, 30]
+
+
+def test_a_few_values_that_are_not_dates_do_not_make_a_column_of_dates_text() -> None:
+    # Real values: match dates of one-day internationals, a few of which took two days.
+    played = ["Jan 1, 1996", "Jan 3, 1996", "Jan 5, 1996", "Jan 6, 1996", "Jan 7, 1996"] * 8
+    column = pd.Series([*played, "May 23-24, 1996", None])
+
+    moments = parse_timestamps(column)
+
+    assert moments is not None
+    assert moments.isna().tolist() == [False] * 40 + [True, True]
+    assert moments.dt.day[:5].tolist() == [1, 3, 5, 6, 7]
+    # One value in eight is more than a column of dates leaves unread.
+    assert parse_timestamps(pd.Series([*played[:7], "May 23-24, 1996"])) is None
+
+
+def test_a_year_or_month_among_whole_dates_is_read_as_its_first_moment() -> None:
+    # Real values: album release dates as Spotify reports them, to the day, month, or year.
+    released = pd.Series(["2019-06-14", "2019-12-13", "2012", "1998", "2019-07-05", "2001-05"])
+
+    moments = parse_timestamps(released)
+
+    assert moments is not None
+    assert moments.dt.strftime("%Y-%m-%d").tolist() == [
+        "2019-06-14",
+        "2019-12-13",
+        "2012-01-01",
+        "1998-01-01",
+        "2019-07-05",
+        "2001-05-01",
+    ]
+    # Where most values are years, the column holds numbers, not dates.
+    assert parse_timestamps(pd.Series(["2012", "1998", "2019-06-14", "1996"])) is None
 
 
 def _write_separate_targets(

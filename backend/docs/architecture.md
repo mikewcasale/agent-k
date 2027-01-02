@@ -138,10 +138,14 @@ scored best, that model's held-out score, and the twenty features that carried t
 as shares. These diagnostics are written by candidate code and never affect fitness.
 
 Feature columns are encoded before training. Date and timestamp columns, including text that
-consistently parses as dates with a four-digit year, become numeric calendar parts: elapsed days,
-year, month, day, weekday, and hour, omitting any part that never varies. The month may be written
-as a number or as an English name, as in `Jun 12 2015` and `12-Jun-2015`, and a date may be
-written without separators when its time follows, as in `20150612T143000`. Text that consistently
+consistently parses as dates, become numeric calendar parts: elapsed days, year, month, day,
+weekday, and hour, omitting any part that never varies. The month may be written as a number or as
+an English name, as in `Jun 12 2015`, `June 12th, 2015`, and `12-Jun-2015`, or with its year
+alone, as in `June 2015`. The year has four digits, except after a day and a month name, as in
+`12-Jun-15`. A time may end in `AM` or `PM`, and a date may be written without separators when its
+time follows, as in `20150612T143000`. At least 95% of a column's values must be dates, and any
+other value is a missing moment. Where most values are whole dates, a year alone or with its month,
+as in `2015` and `2015-06`, is the first moment of that year or month. Text that consistently
 holds numbers becomes those numbers: with commas between its thousands, as in `25,649`, with a
 currency symbol or a percent sign, or in a column where a word such as `Unknown` stands for a value
 that is not known, which becomes a missing number. At least 95% of a column's values must be

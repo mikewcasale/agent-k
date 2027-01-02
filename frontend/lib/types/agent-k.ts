@@ -413,6 +413,9 @@ export type AgentKState = {
 // =============================================================================
 
 export type AgentKPatchOp =
+  // Mission status, sent when a worker acknowledges a pause
+  | { op: "replace"; path: "/status"; value: MissionState["status"] }
+
   // Phase updates
   | { op: "replace"; path: `/phases/${number}/status`; value: TaskStatus }
   | { op: "replace"; path: `/phases/${number}/progress`; value: number }

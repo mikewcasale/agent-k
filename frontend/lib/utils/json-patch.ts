@@ -6,6 +6,21 @@ import type {
   ToolCall,
 } from "@/lib/types/agent-k";
 
+const MISSION_STATUSES: ReadonlySet<string> = new Set<MissionState["status"]>([
+  "idle",
+  "planning",
+  "executing",
+  "pausing",
+  "paused",
+  "cancelling",
+  "completed",
+  "failed",
+]);
+
+function isMissionStatus(value: unknown): value is MissionState["status"] {
+  return typeof value === "string" && MISSION_STATUSES.has(value);
+}
+
 function cloneMissionState(state: MissionState): MissionState {
   if (typeof structuredClone === "function") {
     return structuredClone(state);
@@ -34,9 +49,20 @@ export function applyPatches(
   const next = cloneMissionState(state);
 
   for (const op of operations) {
+    // The operations arrive from an event stream, so their shape is checked here.
+    if (typeof op?.path !== "string") {
+      continue;
+    }
     const pathParts = op.path.split("/").filter(Boolean);
 
     if (!pathParts.length) {
+      continue;
+    }
+
+    if (op.op === "replace" && op.path === "/status") {
+      if (isMissionStatus(op.value)) {
+        next.status = op.value;
+      }
       continue;
     }
 
@@ -123,7 +149,7 @@ export function applyPatches(
       if (op.op === "add" && op.path === "/evolution/generationHistory/-") {
         next.evolution.generationHistory = [
           ...next.evolution.generationHistory,
-          op.value as any,
+          op.value,
         ];
         continue;
       }
@@ -138,7 +164,7 @@ export function applyPatches(
       }
 
       if (op.op === "replace" && op.path === "/evolution/bestSolution") {
-        next.evolution.bestSolution = op.value as any;
+        next.evolution.bestSolution = op.value;
         continue;
       }
 
@@ -148,7 +174,7 @@ export function applyPatches(
       ) {
         next.evolution.leaderboardSubmissions = [
           ...(next.evolution.leaderboardSubmissions ?? []),
-          op.value as any,
+          op.value,
         ];
         continue;
       }
@@ -157,11 +183,11 @@ export function applyPatches(
     // Memory updates
     if (pathParts[0] === "memory") {
       if (op.op === "add" && op.path === "/memory/entries/-") {
-        next.memory.entries = [...next.memory.entries, op.value as any];
+        next.memory.entries = [...next.memory.entries, op.value];
         continue;
       }
       if (op.op === "add" && op.path === "/memory/checkpoints/-") {
-        next.memory.checkpoints = [...next.memory.checkpoints, op.value as any];
+        next.memory.checkpoints = [...next.memory.checkpoints, op.value];
         continue;
       }
     }
@@ -169,7 +195,7 @@ export function applyPatches(
     // Error events
     if (pathParts[0] === "errors") {
       if (op.op === "add" && op.path === "/errors/-") {
-        next.errors = [...next.errors, op.value as any];
+        next.errors = [...next.errors, op.value];
         continue;
       }
 

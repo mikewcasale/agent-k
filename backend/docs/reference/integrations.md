@@ -4,8 +4,6 @@
 
 ::: agent_k.providers
 
-::: agent_k.search
-
 ::: agent_k.memory
 
 ::: agent_k.interfaces

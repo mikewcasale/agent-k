@@ -2003,6 +2003,22 @@ def test_numbers_written_as_text_train_as_numbers(tmp_path: Path) -> None:
     assert score < 3.0
 
 
+def test_numbers_written_with_a_unit_train_as_numbers() -> None:
+    # Real observations: six horror films with the rating and running time IMDb lists.
+    films = pd.DataFrame(
+        {
+            "movie_rating": ["NOT RATED", "R", "NOT RATED", "R", "PG-13", "R"],
+            "movie_run_time": ["91 min", "82 min", "80 min", "93 min", "90 min", "104 min"],
+        }
+    )
+
+    train, predict, categorical = _prepare_lightgbm_features(films.iloc[:4], films.iloc[4:])
+
+    assert categorical == ["movie_rating"]
+    assert train["movie_run_time"].tolist() == [91.0, 82.0, 80.0, 93.0]
+    assert predict["movie_run_time"].tolist() == [90.0, 104.0]
+
+
 def test_times_of_day_train_as_numbers() -> None:
     # Real observations: six quarter hours of 1 May 2021 at one counting site on
     # the A64, from National Highways' traffic flow reports, and kick-off times

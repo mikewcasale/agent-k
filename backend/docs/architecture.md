@@ -149,8 +149,10 @@ as in `2015` and `2015-06`, is the first moment of that year or month. Text that
 holds numbers becomes those numbers: with commas between its thousands, as in `25,649`, with a
 currency symbol or a percent sign, or in a column where a word such as `Unknown` stands for a value
 that is not known, which becomes a missing number. A time of day or a duration counted in sixties,
-as in `14:30`, `2:05:09 PM`, and `1:18.133`, becomes its number of seconds. At least 95% of a
-column's values must be numbers. Other text columns stay LightGBM categories.
+as in `14:30`, `2:05:09 PM`, and `1:18.133`, becomes its number of seconds. A number followed by
+its unit, as in `91 min`, `60 kg`, and `3rd`, becomes the number when the column's values carry
+that one unit, and a value in another unit is missing. At least 95% of a column's values must be
+numbers. Other text columns stay LightGBM categories.
 
 The seed program also carries an `engineer_features(train, predict, targets)` function that
 evolution may rewrite. It receives copies of the training features, prediction features, and

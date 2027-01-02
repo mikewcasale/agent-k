@@ -154,6 +154,16 @@ _CLOCK_TIME: Final[str] = (
 and ``1:18.133``. Its groups are the first count, the second, an optional third, an
 optional fraction, and the first letter of ``AM`` or ``PM``."""
 
+_MEASURE: Final[str] = (
+    r"^\s*([-+]?(?:\d{1,3}(?:,\d{3})+(?:\.\d*)?|\d+(?:\.\d*)?|\.\d+))"
+    r"\s*([^\W\d_°]|°)([^\d,;:|]{0,11}?)\s*$"
+)
+"""A number followed by its unit, as in ``91 min``, ``60 kg``, ``4.5 lbs``, and ``3rd``.
+Its groups are the number, the first character of the unit, and the rest of it."""
+
+_ORDINAL_UNITS: Final[frozenset[str]] = frozenset({"st", "nd", "rd", "th"})
+"""Endings of a counted position, which are one unit however the number ends."""
+
 _ID_NAMES: Final[frozenset[str]] = frozenset(
     {"id", "index", "row_id", "image_id", "text_id", "record_id", "sample_id"}
 )
@@ -587,6 +597,12 @@ def parse_numbers(series: pd.Series) -> pd.Series | None:
     one and no value of four digits or more goes without, so a column of
     decimal commas, as in ``12,5``, stays text.
 
+    A number followed by its unit, as in ``91 min``, ``60 kg``, and ``3rd``,
+    is read as the number when at least 95% of the column's values carry that
+    one unit, whatever its letter case and whether or not it ends in ``s``.
+    A value in another unit, or in none, is missing, because it is not known
+    to count the same thing.
+
     A time of day or a duration counted in sixties, as in ``14:30``,
     ``2:05:09 PM``, and ``1:18.133``, is read as its number of seconds, so the
     afternoon comes after the morning and a longer lap after a shorter one.
@@ -597,7 +613,7 @@ def parse_numbers(series: pd.Series) -> pd.Series | None:
     if observed.empty:
         return None
     sample = observed.iloc[:: max(1, len(observed) // _TIMESTAMP_SAMPLE)]
-    for read in (_written_numbers, _clock_seconds):
+    for read in (_written_numbers, _clock_seconds, _measured_numbers):
         values = read(series, observed, sample)
         if values is not None:
             return values
@@ -639,6 +655,23 @@ def _clock_seconds(series: pd.Series, observed: pd.Series, sample: pd.Series) ->
         third.notna(), (first * 60 + second).where(sixtieths, first * 3600 + second * 60)
     )
     return (seconds + fraction).astype("float64").reindex(series.index)
+
+
+def _measured_numbers(
+    series: pd.Series, observed: pd.Series, sample: pd.Series
+) -> pd.Series | None:
+    """Read numbers that are each followed by the same unit as those numbers."""
+    if sample.str.fullmatch(_MEASURE).mean() < _NUMBER_SAMPLE_FRACTION:
+        return None
+    fields = observed.str.extract(_MEASURE)
+    units = (fields[1] + fields[2]).str.casefold().str.strip().str.rstrip(".")
+    units = units.where(units.str.len() < 2, units.str.removesuffix("s"))
+    units = units.where(~units.isin(_ORDINAL_UNITS), "th")
+    counts = units.value_counts()
+    if counts.empty or counts.iloc[0] < _NUMBER_FRACTION * len(observed):
+        return None
+    numbers = fields[0].where(units == counts.index[0]).str.replace(",", "", regex=False)
+    return pd.to_numeric(numbers).astype("float64").reindex(series.index)
 
 
 def table_format(path: Path) -> Literal["csv", "tsv", "parquet"] | None:

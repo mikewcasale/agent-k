@@ -26,8 +26,9 @@ Pydantic Graph defined in `agent_k.lycurgus`:
    archive in answer to a request for `train.csv`, is saved as that archive. Zip and tar archives
    are expanded, and each is removed once it is expanded. Tables are read from comma- or
    tab-separated text, gzip-compressed or not, and from Parquet. A `.csv` file separated by
-   semicolons is read as one, with its decimal commas as numbers. Spaces around a column name are
-   removed. A competition whose sample submission is missing, or cannot be matched to the prediction
+   semicolons, tabs, or vertical bars is read by the separator that divides its header and first
+   row alike, and a semicolon file's decimal commas are read as numbers. Spaces around a column
+   name are removed. A competition whose sample submission is missing, or cannot be matched to the prediction
    rows and columns, is rejected here, before any candidate trains. When neither table holds an
    identifier and the sample submission counts the prediction rows from zero or one, rows are
    identified by their position in each file. When only the prediction table and the sample hold an

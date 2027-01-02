@@ -328,7 +328,8 @@ def describe_hyperparameters(engine: CandidateEngine) -> str:
         "out-of-fold target statistics on train. Text columns become LightGBM "
         "categories, date or timestamp text becomes numeric calendar parts, and text "
         "that holds numbers, such as '25,649', '$12.50', or a column with a word for "
-        "an unknown value, becomes those numbers, unless the function replaces them."
+        "an unknown value, becomes those numbers, and a time of day such as '14:30' or "
+        "'2:05 PM' becomes its seconds, unless the function replaces them."
     )
 
 
@@ -606,8 +607,9 @@ def _prepare_lightgbm_features(
 
     Timestamp columns, including text that consistently parses as dates, become
     numeric calendar parts a tree can split on. Text that consistently holds
-    numbers, such as ``25,649`` or a column with ``Unknown`` among its values,
-    becomes those numbers. Other text stays categorical.
+    numbers, such as ``25,649``, a time of day such as ``14:30``, or a column
+    with ``Unknown`` among its values, becomes those numbers. Other text stays
+    categorical.
     """
     training: dict[str, pd.Series] = {}
     prediction: dict[str, pd.Series] = {}

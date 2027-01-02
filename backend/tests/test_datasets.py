@@ -635,6 +635,80 @@ def test_a_comma_separated_table_keeps_text_that_looks_like_a_decimal_comma(
     assert read_table(table)["Fare"].tolist() == ["7,25", "71,2833"]
 
 
+def test_a_csv_file_separated_by_vertical_bars_is_read_by_its_columns(tmp_path: Path) -> None:
+    # Real observations: the first guest appearances in the TidyTuesday table of
+    # Simpsons guest stars, which is named `.csv` and separated by vertical bars.
+    table = tmp_path / "simpsons-guests.csv"
+    table.write_text(
+        "season|number|production_code|episode_title|guest_star|role\n"
+        "1|002–102|7G02|Bart the Genius|Marcia Wallace|Edna Krabappel;  Ms. Melon\n"
+        "1|003–103|7G03|Homer's Odyssey|Sam McMurray|Worker\n"
+        "1|003–103|7G03|Homer's Odyssey|Marcia Wallace|Edna Krabappel\n",
+        encoding="utf-8",
+    )
+
+    guests = read_table(table)
+
+    assert list(guests.columns) == [
+        "season",
+        "number",
+        "production_code",
+        "episode_title",
+        "guest_star",
+        "role",
+    ]
+    assert guests["season"].tolist() == [1, 1, 1]
+    # A semicolon inside a field does not make the file a semicolon file.
+    assert guests["role"].iloc[0] == "Edna Krabappel;  Ms. Melon"
+
+
+def test_a_semicolon_file_whose_header_names_hold_commas_is_read_by_its_columns(
+    tmp_path: Path,
+) -> None:
+    # Real observations: two routes for September 2017 from SNCF's monthly TGV
+    # punctuality table, with six of its columns. One name lists causes between commas.
+    table = tmp_path / "regularite-mensuelle-tgv-aqst.csv"
+    table.write_text(
+        "Année;Mois;Gare de départ;Gare d'arrivée;Durée moyenne du trajet (min);"
+        "% trains en retard pour causes externes (météo, obstacles, colis suspects)\n"
+        "2017;9.0;PARIS EST;METZ;85,1337792642;0,25\n"
+        "2017;9.0;REIMS;PARIS EST;47,064516129;0,25\n",
+        encoding="utf-8",
+    )
+
+    routes = read_table(table)
+
+    assert routes.shape == (2, 6)
+    assert routes["Gare de départ"].tolist() == ["PARIS EST", "REIMS"]
+    assert routes["Durée moyenne du trajet (min)"].tolist() == [85.1337792642, 47.064516129]
+    assert routes.iloc[:, -1].tolist() == [0.25, 0.25]
+
+
+def test_a_csv_file_separated_by_tabs_is_read_by_its_columns(tmp_path: Path) -> None:
+    table = tmp_path / "train.csv"
+    _first_passengers().to_csv(table, sep="\t", index=False)
+
+    passengers = read_table(table, text_columns=("PassengerId",))
+
+    assert passengers.shape == (8, 6)
+    assert passengers["PassengerId"].iloc[0] == "001"
+    assert passengers["Name"].iloc[0] == "Braund, Mr. Owen Harris"
+
+
+def test_a_comma_file_stays_one_when_its_names_or_values_hold_another_separator(
+    tmp_path: Path,
+) -> None:
+    passengers = _first_passengers().rename(columns={"Name": "Last;First|Title"})
+    table = tmp_path / "train.csv"
+    passengers.to_csv(table, index=False)
+    single = tmp_path / "names.csv"
+    single.write_text("name\nBraund; Mr. Owen Harris\nHeikkinen; Miss. Laina\n", encoding="utf-8")
+
+    assert list(read_table(table).columns) == list(passengers.columns)
+    # One column that holds a semicolon in every row is still one column under the comma.
+    assert read_table(single).shape == (2, 1)
+
+
 def test_spaces_around_a_column_name_do_not_separate_it_from_the_same_column(
     tmp_path: Path,
 ) -> None:

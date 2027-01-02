@@ -6,7 +6,10 @@ Licensed under the MIT License.
 
 from __future__ import annotations as _annotations
 
+import csv
+import gzip
 import hashlib
+import itertools
 import math
 import re
 import warnings
@@ -39,6 +42,9 @@ __all__ = (
 
 _SEPARATORS: Final[dict[str, str]] = {"csv": ",", "tsv": "\t"}
 """Field separator of each delimited-text table format."""
+
+_WRITTEN_SEPARATORS: Final[tuple[str, ...]] = (",", ";", "\t", "|")
+"""Separators a ``.csv`` file is written with, whatever its name says."""
 
 _IMAGE_SUFFIXES: Final[frozenset[str]] = frozenset(
     {".bmp", ".gif", ".jpeg", ".jpg", ".png", ".tif", ".tiff", ".webp"}
@@ -597,11 +603,14 @@ def read_table(
     The same rule applies wherever the file is read, so a training value and
     the same prediction value stay equal.
 
-    A ``.csv`` file whose header holds one name with a semicolon in it is
-    separated by semicolons, as spreadsheets write it where the comma is the
-    decimal mark. Its columns of numbers written that way, such as ``7,4``,
-    are read as numbers. Spaces around a column name are removed when the
-    names stay distinct, so ``" Age"`` in one file is ``Age`` in another.
+    A ``.csv`` file is not always separated by commas: spreadsheets write
+    semicolons where the comma is the decimal mark, and exports write tabs or
+    vertical bars. The separator is the one that divides the header and the
+    first row into the same number of fields, two or more, and into the most
+    of them; the comma when none does. Columns of numbers a semicolon file
+    writes with a decimal comma, such as ``7,4``, are read as numbers. Spaces
+    around a column name are removed when the names stay distinct, so
+    ``" Age"`` in one file is ``Age`` in another.
 
     A delimited-text field that holds ``None`` is read as missing, like an
     empty field. In a class column that holds text it is read as the class
@@ -628,11 +637,10 @@ def _read_delimited(
     encoding: str,
 ) -> pd.DataFrame:
     """Read one delimited-text table, settling its separator and names from its header."""
+    if separator == ",":
+        separator = _written_separator(path, encoding)
+    semicolons = separator == ";"
     header = pd.read_csv(path, sep=separator, nrows=0, encoding=encoding)
-    semicolons = separator == "," and header.shape[1] == 1 and ";" in str(header.columns[0])
-    if semicolons:
-        separator = ";"
-        header = pd.read_csv(path, sep=separator, nrows=0, encoding=encoding)
     written = [str(column) for column in header.columns]
     names = [name.strip() for name in written]
     if len(set(names)) != len(names):
@@ -667,6 +675,40 @@ def _read_delimited(
             name = names[position]
             frame[name] = frame[name].where(~classes.isin(_LITERAL_CLASSES), classes)
     return frame
+
+
+def _written_separator(path: Path, encoding: str) -> str:
+    """Find the separator a ``.csv`` file is written with from its first two rows.
+
+    Args:
+        path: Delimited-text file, gzip-compressed or not.
+        encoding: Encoding to read it in.
+
+    Returns:
+        The separator that divides the header and the first row into the same
+        number of fields, at least two, and into more fields than any other
+        does. The comma when no separator divides both alike, as in a table of
+        one column.
+
+    Raises:
+        UnicodeDecodeError: The first rows are not text in ``encoding``.
+
+    A separator inside double quotes divides nothing. Counting the fields of
+    the first row as well keeps a comma file whose header names hold another
+    separator, such as ``id,first;last``, a comma file.
+    """
+    opener = gzip.open if path.name.lower().endswith(".gz") else open
+    best, most = ",", 1
+    for separator in _WRITTEN_SEPARATORS:
+        with opener(path, "rt", encoding=encoding, newline="") as stream:
+            rows = csv.reader(stream, delimiter=separator)
+            try:
+                leading = list(itertools.islice((row for row in rows if row), 2))
+            except csv.Error:
+                continue
+        if len(leading) == 2 and len(leading[0]) == len(leading[1]) > most:
+            best, most = separator, len(leading[0])
+    return best
 
 
 def _holds_text(values: pd.Series) -> bool:

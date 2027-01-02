@@ -877,6 +877,53 @@ def test_text_that_is_not_consistently_numbers_stays_text(values: list[str | Non
     assert parse_numbers(pd.Series(values, dtype=object)) is None
 
 
+@pytest.mark.parametrize(
+    ("written", "seconds"),
+    [
+        ("14:30", 52200.0),
+        ("00:14:00", 840.0),
+        ("17:05:23", 61523.0),
+        ("1:02PM", 46920.0),
+        ("8:36 pm", 74160.0),
+        ("12:00AM", 0.0),
+        ("12:30 p.m.", 45000.0),
+        ("2:09:50", 7790.0),
+        ("102:30:00", 369000.0),
+    ],
+)
+def test_a_time_of_day_is_read_as_its_seconds(written: str, seconds: float) -> None:
+    times = parse_numbers(pd.Series([written, None, written]))
+
+    assert times is not None
+    assert times.tolist()[::2] == [seconds, seconds]
+    assert times.isna().tolist() == [False, True, False]
+
+
+def test_lap_times_are_read_as_the_seconds_the_table_also_counts() -> None:
+    # Real observations: the first laps of the 2011 Australian Grand Prix from the
+    # Ergast Formula 1 tables, which write each lap as text and in milliseconds.
+    laps = pd.DataFrame(
+        {
+            "time": ["1:38.109", "1:33.006", "1:32.713", "1:32.803", "1:32.342", "1:32.605"],
+            "milliseconds": [98109, 93006, 92713, 92803, 92342, 92605],
+        }
+    )
+
+    seconds = parse_numbers(laps["time"])
+
+    assert seconds is not None
+    assert (seconds * 1000).round().astype(int).tolist() == laps["milliseconds"].tolist()
+
+
+@pytest.mark.parametrize(
+    "values",
+    # Ratios and scores, a time among words, and text around a time.
+    [["16:9", "4:3"], ["2:1", "0:0"], ["14:30", "noon", "late"], ["at 14:30", "14:30 sharp"]],
+)
+def test_text_that_only_resembles_a_time_stays_text(values: list[str]) -> None:
+    assert parse_numbers(pd.Series(values, dtype=object)) is None
+
+
 def test_thousands_written_with_commas_are_read_from_a_real_table() -> None:
     table = pd.read_csv(io.StringIO(COUNTY_LABOR))
 

@@ -147,6 +147,13 @@ _UNGROUPED_THOUSANDS: Final[str] = r"^[^.\d]*\d{4}"
 _NUMBER_DECORATION: Final[str] = r"[$€£¥,%\s]"
 """Characters of a written number that are not part of its value."""
 
+_CLOCK_TIME: Final[str] = (
+    r"(?i)^\s*(\d{1,3}):([0-5]\d)(?::([0-5]\d))?(\.\d+)?(?:\s*([ap])\.?m\.?)?\s*$"
+)
+"""A time of day or a duration counted in sixties, as in ``14:30``, ``2:05:09 PM``,
+and ``1:18.133``. Its groups are the first count, the second, an optional third, an
+optional fraction, and the first letter of ``AM`` or ``PM``."""
+
 _ID_NAMES: Final[frozenset[str]] = frozenset(
     {"id", "index", "row_id", "image_id", "text_id", "record_id", "sample_id"}
 )
@@ -579,11 +586,26 @@ def parse_numbers(series: pd.Series) -> pd.Series | None:
     A comma is read as separating thousands only when three digits follow each
     one and no value of four digits or more goes without, so a column of
     decimal commas, as in ``12,5``, stays text.
+
+    A time of day or a duration counted in sixties, as in ``14:30``,
+    ``2:05:09 PM``, and ``1:18.133``, is read as its number of seconds, so the
+    afternoon comes after the morning and a longer lap after a shorter one.
+    Three counts are hours, minutes, and seconds. Two are hours and minutes,
+    or minutes and seconds when a fraction follows them.
     """
     observed = series.dropna().astype(str)
     if observed.empty:
         return None
     sample = observed.iloc[:: max(1, len(observed) // _TIMESTAMP_SAMPLE)]
+    for read in (_written_numbers, _clock_seconds):
+        values = read(series, observed, sample)
+        if values is not None:
+            return values
+    return None
+
+
+def _written_numbers(series: pd.Series, observed: pd.Series, sample: pd.Series) -> pd.Series | None:
+    """Read numbers written with thousands commas, a currency symbol, or a percent sign."""
     if sample.str.fullmatch(_NUMBER_PATTERN).mean() < _NUMBER_SAMPLE_FRACTION:
         # Ordinary text is told apart from a sample, without matching every value.
         return None
@@ -597,6 +619,26 @@ def parse_numbers(series: pd.Series) -> pd.Series | None:
     text = series.astype("string").str.replace(_NUMBER_DECORATION, "", regex=True)
     parsed = pd.to_numeric(text, errors="coerce").astype("float64")
     return parsed.where(written.reindex(series.index, fill_value=False))
+
+
+def _clock_seconds(series: pd.Series, observed: pd.Series, sample: pd.Series) -> pd.Series | None:
+    """Read times of day and durations counted in sixties as seconds."""
+    if sample.str.fullmatch(_CLOCK_TIME).mean() < _NUMBER_SAMPLE_FRACTION:
+        return None
+    fields = observed.str.extract(_CLOCK_TIME)
+    written = fields[0].notna()
+    if written.sum() < _NUMBER_FRACTION * len(observed):
+        return None
+    first, second, third = (pd.to_numeric(fields[index]) for index in range(3))
+    fraction = pd.to_numeric(fields[3]).fillna(0.0)
+    meridiem = fields[4].str.lower()
+    # Twelve on a twelve-hour clock is the hour before one.
+    first = first.where(meridiem.isna(), first % 12 + 12 * (meridiem == "p"))
+    sixtieths = fields[3].notna() & meridiem.isna()
+    seconds = (first * 3600 + second * 60 + third).where(
+        third.notna(), (first * 60 + second).where(sixtieths, first * 3600 + second * 60)
+    )
+    return (seconds + fraction).astype("float64").reindex(series.index)
 
 
 def table_format(path: Path) -> Literal["csv", "tsv", "parquet"] | None:

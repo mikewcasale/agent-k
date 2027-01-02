@@ -2003,6 +2003,34 @@ def test_numbers_written_as_text_train_as_numbers(tmp_path: Path) -> None:
     assert score < 3.0
 
 
+def test_times_of_day_train_as_numbers() -> None:
+    # Real observations: six quarter hours of 1 May 2021 at one counting site on
+    # the A64, from National Highways' traffic flow reports, and kick-off times
+    # of the National Football League's 2000 season.
+    counted = pd.DataFrame(
+        {
+            "Time Period Ending": [
+                "00:14:00",
+                "00:29:00",
+                "08:59:00",
+                "12:14:00",
+                "17:44:00",
+                "23:59:00",
+            ],
+            "time": ["1:00PM", "1:01PM", "4:05PM", "4:15PM", "8:35PM", "9:00PM"],
+        }
+    )
+
+    train, predict, categorical = _prepare_lightgbm_features(counted.iloc[:4], counted.iloc[4:])
+
+    assert categorical == []
+    assert list(train.columns) == ["Time Period Ending", "time"]
+    assert train["Time Period Ending"].tolist() == [840.0, 1740.0, 32340.0, 44040.0]
+    assert train["time"].tolist() == [46800.0, 46860.0, 57900.0, 58500.0]
+    # The evening comes after the afternoon, which no category could say.
+    assert predict["time"].tolist() == [74100.0, 75600.0]
+
+
 def test_a_date_written_without_separators_becomes_calendar_parts() -> None:
     # Real sale dates: six homes from King County's 2014 to 2015 sales records,
     # which write each date as ISO 8601 allows, without separators and with its time.

@@ -148,8 +148,9 @@ other value is a missing moment. Where most values are whole dates, a year alone
 as in `2015` and `2015-06`, is the first moment of that year or month. Text that consistently
 holds numbers becomes those numbers: with commas between its thousands, as in `25,649`, with a
 currency symbol or a percent sign, or in a column where a word such as `Unknown` stands for a value
-that is not known, which becomes a missing number. At least 95% of a column's values must be
-numbers. Other text columns stay LightGBM categories.
+that is not known, which becomes a missing number. A time of day or a duration counted in sixties,
+as in `14:30`, `2:05:09 PM`, and `1:18.133`, becomes its number of seconds. At least 95% of a
+column's values must be numbers. Other text columns stay LightGBM categories.
 
 The seed program also carries an `engineer_features(train, predict, targets)` function that
 evolution may rewrite. It receives copies of the training features, prediction features, and

@@ -90,20 +90,43 @@ _MONTH_NAME: Final[str] = (
 )
 """An English month, whole or shortened to three letters, in either letter case."""
 
+_DAY_OF_MONTH: Final[str] = r"\d{1,2}(?:st|nd|rd|th)?"
+"""A day of the month, alone or counted, as in ``8`` and ``8th``."""
+
+_TIME_OF_DAY: Final[str] = r"\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:\s*[ap]\.?m\.?)?"
+"""Hours and minutes, with optional seconds and an optional ``AM`` or ``PM``."""
+
 _TIMESTAMP_PATTERN: Final[str] = (
     r"(?i)\s*(?:(?:\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}[-/.]\d{1,2}[-/.]\d{4}"
-    rf"|{_MONTH_NAME}[-\s]+\d{{1,2}},?[-\s]+\d{{4}}|\d{{1,2}}[-\s]+{_MONTH_NAME},?[-\s]+\d{{4}})"
-    r"(?:[T\s]+\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?)?"
+    rf"|{_MONTH_NAME}[-\s]+{_DAY_OF_MONTH},?[-\s]+\d{{4}}"
+    rf"|{_DAY_OF_MONTH}[-\s]+{_MONTH_NAME},?[-\s]+(?:\d{{4}}|\d{{2}})"
+    rf"|{_MONTH_NAME},?[-\s]+\d{{4}})"
+    rf"(?:[T\s]+{_TIME_OF_DAY})?"
     r"|(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])T[0-2]\d[0-5]\d(?:[0-5]\d)?)"
-    r"\s*(?:Z|[+-]\d{2}:?\d{2})?\s*"
+    r"\s*(?:Z|UTC|GMT|[+-]\d{2}:?\d{2})?\s*"
 )
-"""Dates with a four-digit year and an optional time and offset.
+"""Dates with an optional time and offset.
 
 The month is a number, as in ``2015-06-12`` and ``12/06/2015``, or an English
-name beside the day, as in ``Jun 12 2015``, ``June 12, 2015``, and ``12-Jun-2015``.
-A date written without separators is recognized only with its time after a
-``T``, as in ``20150612T143000``, because eight digits alone are a number.
+name, as in ``Jun 12 2015``, ``June 12th, 2015``, ``12-Jun-2015``, and
+``June 2015`` for the month as a whole. The year has four digits, except after
+a day and a month name, as in ``12-Jun-15``, where two cannot be taken for a
+day or a month. A time may end in ``AM`` or ``PM``, and the offset may be
+``UTC``. A date written without separators is recognized only with its time
+after a ``T``, as in ``20150612T143000``, because eight digits alone are a
+number.
 """
+
+_PARTIAL_DATE: Final[str] = r"\s*(?:1[6-9]|2[01])\d{2}(?:-(?:0[1-9]|1[0-2]))?\s*"
+"""A year alone or with its month, as in ``2015`` and ``2015-06``.
+
+It is a date only beside whole dates in the same column, where it gives the
+precision a date was known to. Alone it is a number or a season such as
+``2015-16``.
+"""
+
+_WHOLE_DATE_FRACTION: Final[float] = 0.5
+"""Share of a column's values that must be whole dates for its partial dates to count."""
 
 _NUMBER_FRACTION: Final[float] = 0.95
 """Share of a text column's values that must be numbers for it to be read as numbers."""
@@ -491,27 +514,46 @@ def parse_timestamps(series: pd.Series) -> pd.Series | None:
         series: Text values, which may include missing entries.
 
     Returns:
-        Timestamps in UTC when a sample matches a date layout and at least
-        95% of the values parse, and nothing for any other text.
+        Timestamps in UTC when at least 95% of the values are written as dates
+        and parse, with every other value missing, and nothing for any other text.
 
-    A date is recognized with its month as a number or as an English name,
-    and always with a four-digit year, because a two-digit year does not say
-    which century it is in. ISO 8601 also writes a date and its time without
-    separators, as in ``20150612T143000``, and that is recognized too.
+    A date is recognized with its month as a number or as an English name. Its
+    year has four digits, because two do not say which century they are in,
+    except after a day and a month name, as in ``12-Jun-15``: there the two
+    digits can be nothing else, and the years 69 to 99 are read as 1969 to
+    1999 and the rest as 2000 to 2068. ISO 8601 also writes a date and its
+    time without separators, as in ``20150612T143000``, and that is
+    recognized too.
+
+    A column is judged by the share of its values that are dates, so a few
+    that are not, such as ``TBA`` or ``March 18, 2008[34]``, are missing
+    moments and do not make every other value a category. Where most values
+    are whole dates, a year alone or with its month, as in ``2015`` and
+    ``2015-06``, is the first moment of that year or month.
     """
     observed = series.dropna().astype(str)
     if observed.empty:
         return None
     sample = observed.iloc[:: max(1, len(observed) // _TIMESTAMP_SAMPLE)]
-    if not sample.str.fullmatch(_TIMESTAMP_PATTERN).all():
+    dated = sample.str.fullmatch(_TIMESTAMP_PATTERN) | sample.str.fullmatch(_PARTIAL_DATE)
+    if dated.mean() < _NUMBER_SAMPLE_FRACTION:
+        # Ordinary text is told apart from a sample, without matching every value.
         return None
-    text = series.astype("string")
+    written = observed.str.fullmatch(_TIMESTAMP_PATTERN)
+    if written.mean() >= _WHOLE_DATE_FRACTION:
+        written |= observed.str.fullmatch(_PARTIAL_DATE)
     required = _TIMESTAMP_FRACTION * len(observed)
+    if written.sum() < required:
+        return None
+    # Each distinct spelling is parsed once; a column of dates repeats most of them.
+    spellings = pd.Series(pd.unique(observed[written]), dtype="string")
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)
         # One inferred format is fast; per-value inference covers inconsistent text.
         for layout in (None, "mixed"):
-            moments = pd.to_datetime(text, errors="coerce", format=layout, utc=True)
+            parsed = pd.to_datetime(spellings, errors="coerce", format=layout, utc=True)
+            moments = series.astype("string").map(dict(zip(spellings, parsed, strict=True)))
+            moments = pd.to_datetime(moments, utc=True)
             if moments.notna().sum() >= required:
                 return moments
     return None

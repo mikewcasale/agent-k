@@ -2034,6 +2034,56 @@ def test_a_date_written_without_separators_becomes_calendar_parts() -> None:
     assert predict["Date__month"].tolist() == [4.0, 3.0]
 
 
+def test_dates_with_a_counted_day_or_a_two_digit_year_become_calendar_parts() -> None:
+    # Real values: the days six coffees were graded, from the Coffee Quality
+    # Institute's reviews, and the days six horror films were released, from IMDb.
+    coffees = pd.DataFrame(
+        {
+            "grading_date": [
+                "April 4th, 2015",
+                "May 31st, 2010",
+                "March 26th, 2015",
+                "September 3rd, 2013",
+                "September 17th, 2012",
+                "September 2nd, 2010",
+            ],
+            "release_date": [
+                "26-Oct-12",
+                "13-Jan-17",
+                "21-Oct-17",
+                "23-Apr-13",
+                "10-Apr-15",
+                "2017",
+            ],
+        }
+    )
+
+    train, predict, categorical = _prepare_lightgbm_features(coffees.iloc[:4], coffees.iloc[4:])
+
+    assert categorical == []
+    assert list(train.columns) == [
+        f"{name}__{part}"
+        for name in ("grading_date", "release_date")
+        for part in ("elapsed_days", "year", "month", "day", "weekday")
+    ]
+    # 4 April 2015 was a Saturday, 16,529 days after 1970, and 26 October 2012 a Friday.
+    assert train.iloc[0].tolist() == [
+        16529.0,
+        2015.0,
+        4.0,
+        4.0,
+        5.0,
+        15639.0,
+        2012.0,
+        10.0,
+        26.0,
+        4.0,
+    ]
+    assert predict["grading_date__day"].tolist() == [17.0, 2.0]
+    # A film dated by its year alone is placed on the year's first day.
+    assert predict.iloc[1, 5:].tolist() == [17167.0, 2017.0, 1.0, 1.0, 6.0]
+
+
 def _write_countries(root: Path, table: pd.DataFrame, asked: pd.Series) -> DatasetManifest:
     root.mkdir()
     table[~asked].to_csv(root / "train.csv", index=False)

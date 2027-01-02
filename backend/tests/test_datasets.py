@@ -924,6 +924,68 @@ def test_text_that_only_resembles_a_time_stays_text(values: list[str]) -> None:
     assert parse_numbers(pd.Series(values, dtype=object)) is None
 
 
+@pytest.mark.parametrize(
+    ("written", "value"),
+    [
+        ("91 min", 91.0),
+        ("91min", 91.0),
+        ("91 Min.", 91.0),
+        ("91 mins", 91.0),
+        ("1,200 sq ft", 1200.0),
+        ("4.5 lbs", 4.5),
+        ("-3 °C", -3.0),
+    ],
+)
+def test_a_number_followed_by_its_unit_is_read_as_the_number(written: str, value: float) -> None:
+    numbers = parse_numbers(pd.Series([written, None, written]))
+
+    assert numbers is not None
+    assert numbers.tolist()[::2] == [value, value]
+    assert numbers.isna().tolist() == [False, True, False]
+
+
+def test_units_are_compared_without_their_case_or_plural_and_positions_as_one_unit() -> None:
+    # Real values: running times of horror films as IMDb lists them, and places in
+    # the Eurovision Song Contest as its results table counts them.
+    running = parse_numbers(pd.Series(["91 min", "82 Min", "80 mins", "93 min"]))
+    places = parse_numbers(pd.Series(["1st", "2nd", "3rd", "12th", "21st"]))
+
+    assert running is not None and places is not None
+    assert running.tolist() == [91.0, 82.0, 80.0, 93.0]
+    assert places.tolist() == [1.0, 2.0, 3.0, 12.0, 21.0]
+
+
+def test_a_value_in_another_unit_is_a_missing_number() -> None:
+    # Real values: bag weights from the Coffee Quality Institute's reviews, which
+    # are in kilograms for most coffees and in pounds, or in no unit, for a few.
+    weights = pd.Series(["60 kg"] * 30 + ["69 kg"] * 10 + ["2 lbs", "1"])
+
+    kilograms = parse_numbers(weights)
+
+    assert kilograms is not None
+    assert kilograms.tolist()[:40] == [60.0] * 30 + [69.0] * 10
+    assert kilograms.isna().tolist()[40:] == [True, True]
+    # With one bag in six weighed in pounds, the column counts no one thing.
+    assert parse_numbers(pd.Series(["60 kg"] * 5 + ["100 lbs"])) is None
+
+
+@pytest.mark.parametrize(
+    "values",
+    # Two units, codes that end in different letters, codes that begin with letters,
+    # and a unit that holds digits.
+    [
+        ["97 min", "1 Season", "86 min", "2 Seasons"],
+        ["1490 AM", "104.5 FM"],
+        ["39A", "24A", "37B", "13E"],
+        ["tt1183865", "tt2191671"],
+        ["E3", "SW10", "BR5"],
+        ["50 m2", "75 m2"],
+    ],
+)
+def test_text_that_counts_no_one_unit_stays_text(values: list[str]) -> None:
+    assert parse_numbers(pd.Series(values, dtype=object)) is None
+
+
 def test_thousands_written_with_commas_are_read_from_a_real_table() -> None:
     table = pd.read_csv(io.StringIO(COUNTY_LABOR))
 
